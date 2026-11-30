@@ -1,6 +1,6 @@
 {
   "name": "@iterx/builder",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Fast, light, open embedded toolchain: build, flash and simulate any Arduino-ecosystem board on Linux, macOS and Windows",
   "keywords": [
     "arduino",

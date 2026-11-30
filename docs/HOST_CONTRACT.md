@@ -18,7 +18,7 @@ iterb 只出数据，不碰宿主进程：
 ```js
 {
   schema: 'iterb.runtime/1', apiVersion: 1,
-  package: { name: '@iterx/builder', version: '0.2.4' },
+  package: { name: '@iterx/builder', version: '0.2.5' },
   implementation: { algorithm: 'sha256', scope: 'package-runtime/v1', digest: '<64位小写十六进制>' },
   features: ['build.lockedLibraries', 'home.windowsAscii', 'simulation.artifact', 'simulation.bus-gates', 'simulation.capabilities.v1', 'simulation.deepSleep', 'simulation.device-description.v1', 'simulation.lightSleep', 'simulation.restarts', 'simulation.seed', 'signal.abort']
 }
