@@ -1,0 +1,33 @@
+name: Feature or device model request
+description: Suggest a new capability, simulator improvement, or peripheral device model for iter-builder
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Peripheral device model / descriptor
+        - Simulation engine / board support
+        - Build / upload / monitor / debug
+        - Node API / HOST_CONTRACT
+        - CMake / toolchain integration
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / problem
+      description: What workflow, board, or peripheral are you trying to build, flash, or simulate?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Proposed behavior & references
+      description: For a new peripheral model, please link the vendor datasheet (name, revision, URL) and the common Arduino library used to drive it.
+    validations:
+      required: true

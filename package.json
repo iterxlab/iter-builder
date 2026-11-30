@@ -1,0 +1,69 @@
+{
+  "name": "@iterx/builder",
+  "version": "0.2.4",
+  "description": "Fast, light, open embedded toolchain: build, flash and simulate any Arduino-ecosystem board on Linux, macOS and Windows",
+  "keywords": [
+    "arduino",
+    "esp32",
+    "rp2040",
+    "stm32",
+    "avr",
+    "embedded",
+    "toolchain",
+    "compiler",
+    "flash",
+    "simulator",
+    "cli"
+  ],
+  "homepage": "https://github.com/iterxlab/iter-builder#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/iterxlab/iter-builder.git"
+  },
+  "bugs": {
+    "url": "https://github.com/iterxlab/iter-builder/issues"
+  },
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "iterb": "bin/iterb.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "main": "./src/index.mjs",
+  "files": [
+    "bin",
+    "src",
+    "!bin/**/AGENTS.md",
+    "!bin/**/CLAUDE.md",
+    "!src/**/AGENTS.md",
+    "!src/**/CLAUDE.md",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "test:e2e": "node scripts/e2e.mjs test/e2e/uno.test.mjs",
+    "test:e2e:data": "node scripts/e2e.mjs --test-concurrency=1 test/e2e/data.test.mjs",
+    "test:sim": "node scripts/e2e.mjs --test-concurrency=1 test/sim/firmware.test.mjs test/sim/models.firmware.test.mjs test/sim/host.firmware.test.mjs test/sim/sleep.firmware.test.mjs test/sim/speaker.firmware.test.mjs test/sim/ble-uuid.firmware.test.mjs test/sim/ble-central.firmware.test.mjs test/sim/bt-classic.firmware.test.mjs test/sim/boards.test.mjs test/sim/stm32.test.mjs test/sim/switch-actuator.firmware.test.mjs test/sim/qemu-storage.firmware.test.mjs test/sim/espemu-storage.firmware.test.mjs test/sim/e3-libraries.firmware.test.mjs test/sim/e3-peripherals.firmware.test.mjs test/sim/e3-closeout.firmware.test.mjs test/sim/adc.firmware.test.mjs test/sim/bus-gate.firmware.test.mjs test/sim/tof.firmware.test.mjs test/sim/hbridge-variants.firmware.test.mjs test/sim/low-side-motor.firmware.test.mjs test/sim/generic-a.firmware.test.mjs test/sim/stepper.firmware.test.mjs test/sim/ld2410.firmware.test.mjs test/sim/ir-receiver.firmware.test.mjs test/sim/dfplayer.firmware.test.mjs test/sim/mfrc522.firmware.test.mjs test/sim/pn532.firmware.test.mjs test/sim/published.firmware.test.mjs test/sim/described-spi.firmware.test.mjs test/sim/register-pins.firmware.test.mjs test/sim/invariants-power-clock.firmware.test.mjs test/sim/max6675.firmware.test.mjs test/sim/max31855.firmware.test.mjs test/sim/max31865.firmware.test.mjs test/sim/chip-models.firmware.test.mjs test/sim/lan-client.firmware.test.mjs test/sim/softap-client.firmware.test.mjs test/sim/mqtt.firmware.test.mjs test/sim/virtual-host.firmware.test.mjs test/sim/players.firmware.test.mjs test/sim/gas.firmware.test.mjs test/sim/ld2450.firmware.test.mjs test/sim/at-modem.firmware.test.mjs test/sim/uart-bridge.firmware.test.mjs test/sim/uart-event.firmware.test.mjs test/sim/fingerprint.firmware.test.mjs test/sim/amp.firmware.test.mjs test/sim/ad9833.firmware.test.mjs test/sim/mt6701.firmware.test.mjs test/sim/bme688.firmware.test.mjs test/sim/wm8960.firmware.test.mjs test/sim/mcp2515.firmware.test.mjs test/sim/esp-at.firmware.test.mjs test/sim/serial-hmi.firmware.test.mjs test/sim/transceiver.firmware.test.mjs test/sim/ook.firmware.test.mjs test/sim/net-replay.firmware.test.mjs test/sim/avr-startup.firmware.test.mjs test/sim/db-expander.firmware.test.mjs test/sim/db-humidity.firmware.test.mjs test/sim/db-light.firmware.test.mjs test/sim/db-magnetic.firmware.test.mjs test/sim/db-motion.firmware.test.mjs test/sim/db-ms5xxx.firmware.test.mjs test/sim/db-power.firmware.test.mjs test/sim/db-pressure.firmware.test.mjs test/sim/db-st-mems.firmware.test.mjs test/sim/db-thermal.firmware.test.mjs test/sim/db-thermo.firmware.test.mjs test/sim/db-thermocouple.firmware.test.mjs test/sim/i2s-clock.firmware.test.mjs test/sim/ledc-tb6612.firmware.test.mjs",
+    "verify:boards": "node scripts/verify-boards.mjs --clean",
+    "verify:sim": "node scripts/verify-boards.mjs --sim --clean",
+    "verify:gate": "node scripts/verify-gate.mjs",
+    "bench:esp": "node scripts/bench-esp/compare.mjs"
+  },
+  "optionalDependencies": {
+    "avr8js": "0.21.1",
+    "rp2040js": "1.3.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "author": "iterxlab"
+}

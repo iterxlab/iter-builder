@@ -1,0 +1,23 @@
+iter-builder (@iterx/builder, the `iterb` CLI)
+Copyright 2026 iterxlab
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This package includes adapted third-party source code under a permissive license:
+  - Renode STM32F1_I2C model (adapted as `IterbStm32I2c` in
+    `src/sim/engines/renode/bridge/IterbBridge.cs`) — MIT License,
+    Copyright (c) 2010-2026 Antmicro (https://github.com/renode/renode-infrastructure)
+    Full license text is preserved in `IterbBridge.cs` and `THIRD_PARTY_NOTICES.md`.
+
+Optional npm dependencies, installed separately by npm:
+  - avr8js   — MIT License, Copyright (c) Uri Shaked  (https://github.com/wokwi/avr8js)
+  - rp2040js — MIT License, Copyright (c) Uri Shaked  (https://github.com/wokwi/rp2040js)
+
+The in-process ESP image writer in src/native/ is an original clean-room
+implementation; its sources and method are recorded in src/native/PROVENANCE.md.
+Chip constants were taken from ESP-IDF (Apache-2.0, Copyright Espressif Systems
+(Shanghai) Co., Ltd.). The deterministic SplitMix64 PRNG follows Sebastiano
+Vigna's public-domain (CC0) algorithm specification.
+
+Toolchains, board platforms, libraries and simulators that iterb downloads at
+runtime keep their own licenses; see THIRD_PARTY_NOTICES.md.

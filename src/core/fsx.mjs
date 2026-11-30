@@ -1,0 +1,172 @@
+/**
+ * [INPUT]: 依赖 node:fs、node:path、node:os、node:crypto，./abort 的 throwIfAborted，./errors。
+ * [OUTPUT]: 对外提供 exists、readJson、writeJsonAtomic、writeFileAtomic、sha256File、sha256、walkFiles、rmrf、withLock（等锁可取消，超时抛 STORE_LOCK_BUSY，fix 可由调用方给出）、touch（修改时间置为现在，不存在或正被占用返回 false）、stagingPath、processAlive。
+ * [POS]: core 的文件原语；原子写、跨进程锁（记持有者 pid/主机，持有进程消失即回收并清它的解包暂存）与确定性目录遍历，被 store/build 全部复用。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { throwIfAborted } from './abort.mjs';
+import { EXIT, fail } from './errors.mjs';
+
+export async function exists(p) {
+  try { await fs.access(p); return true; } catch { return false; }
+}
+
+export async function readJson(p, fallback) {
+  try { return JSON.parse(await fs.readFile(p, 'utf8')); }
+  catch (e) { if (fallback !== undefined && e.code === 'ENOENT') return fallback; throw e; }
+}
+
+/* 原子写：先写同目录临时文件再 rename，读者永远看不到半截内容 */
+export async function writeFileAtomic(p, data) {
+  await fs.mkdir(path.dirname(p), { recursive: true });
+  const tmp = `${p}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, data);
+  await renameRetry(tmp, p);
+}
+
+export function writeJsonAtomic(p, value) {
+  return writeFileAtomic(p, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/* Windows 上杀毒软件/索引器会短暂占用文件，rename 需要有界重试 */
+export async function renameRetry(from, to) {
+  for (let i = 0; ; i++) {
+    try { return await fs.rename(from, to); }
+    catch (e) {
+      if (i >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      await new Promise((r) => setTimeout(r, 50 * (i + 1)));
+    }
+  }
+}
+
+/**
+ * 把文件或目录的修改时间置为现在（全局缓存的“最近使用”）。不存在、或此刻正被别的操作占用（Windows 上容量淘汰正在改名它：EPERM / EBUSY）
+ * 返回 false——调用方按“现在不能用”处理（缓存未命中），不在没标记的情况下去读。
+ */
+export async function touch(p) {
+  const now = new Date();
+  return fs.utimes(p, now, now).then(() => true, (e) => { if (['ENOENT', 'EPERM', 'EBUSY'].includes(e.code)) return false; throw e; });
+}
+
+export function sha256(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+export function sha256File(p) {
+  return new Promise((resolve, reject) => {
+    const h = createHash('sha256');
+    createReadStream(p).on('error', reject).on('data', (c) => h.update(c)).on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+/**
+ * 确定性递归遍历：按字节序排序，跳过点目录；返回绝对路径。
+ * @param {string} root
+ * @param {{recursive?: boolean, skipDirs?: (name: string) => boolean}} [opts]
+ */
+export async function walkFiles(root, opts = {}) {
+  const out = [];
+  const recursive = opts.recursive ?? true;
+  async function visit(dir) {
+    let entries;
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) {
+      if (e.name.startsWith('.')) continue;
+      const full = path.join(dir, e.name);
+      const isDir = e.isDirectory() || (e.isSymbolicLink() && (await isDirectory(full)));
+      if (!isDir) out.push(full);
+      else if (recursive && !opts.skipDirs?.(e.name)) await visit(full);
+    }
+  }
+  await visit(root);
+  return out;
+}
+
+async function isDirectory(p) {
+  try { return (await fs.stat(p)).isDirectory(); } catch { return false; }
+}
+
+export function rmrf(p) {
+  return fs.rm(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
+/* ------------------------------------------------------------------ *
+ *  跨进程锁：mkdir 原子性；锁目录里记持有者 {pid, host, id}。
+ *  同一主机上持有进程已不存在 = 锁可回收（顺带清掉它留下的解包暂存 <X>.extract-<pid>）；
+ *  记不到持有者（旧版本留下的锁、或别的主机上的持有者）退回按年龄 staleMs 判断。
+ *  回收本身用一个短命的 <锁>.reclaim 互斥，回收前重读持有者，避免把刚被别人重新拿到的锁删掉。
+ * ------------------------------------------------------------------ */
+const OWNER = 'owner.json';
+const RECLAIM_STALE_MS = 10_000;
+const POLL_MS = 200;
+
+/** 解包暂存目录的唯一命名：<目标>.extract-<pid>；锁回收与 gc 都按它找死进程的残留。 */
+export const stagingPath = (dest, pid = process.pid) => `${dest}.extract-${pid}`;
+
+/* 进程是否还在：信号 0 只做存在性检查；EPERM = 在但不归我们管 */
+export function processAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+const lockHolder = (lockPath) => readJson(path.join(lockPath, OWNER), null).catch(() => null);
+const ageOf = (p) => fs.stat(p).then((s) => Date.now() - s.mtimeMs, () => 0);
+
+async function holderGone(lockPath, holder, staleMs) {
+  if (holder?.host === os.hostname() && Number.isInteger(holder.pid)) return !processAlive(holder.pid);
+  return (await ageOf(lockPath)) > staleMs;
+}
+
+/* 回收：在 .reclaim 互斥里重读持有者，仍是同一个已消失的持有者才删锁与它的暂存 */
+async function reclaim(lockPath, holder) {
+  const mutex = `${lockPath}.reclaim`;
+  try { await fs.mkdir(mutex); } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    if ((await ageOf(mutex)) > RECLAIM_STALE_MS) await rmrf(mutex);
+    return;
+  }
+  try {
+    const again = await lockHolder(lockPath);
+    if ((again?.id ?? null) !== (holder?.id ?? null)) return;
+    if (holder?.pid !== undefined && lockPath.endsWith('.lock')) await rmrf(stagingPath(lockPath.slice(0, -'.lock'.length), holder.pid));
+    await rmrf(lockPath);
+  } finally { await rmrf(mutex); }
+}
+
+const sleep = (ms, signal) => new Promise((resolve) => {
+  const t = setTimeout(done, ms);
+  function done() { clearTimeout(t); signal?.removeEventListener('abort', done); resolve(); }
+  signal?.addEventListener('abort', done, { once: true });
+});
+
+/**
+ * @param {string} lockPath  约定为 <受保护目标>.lock
+ * @param {() => Promise<T>} fn
+ * @param {{staleMs?: number, waitMs?: number, signal?: AbortSignal, fix?: string}} [o]  signal：等锁期间取消即抛 ABORTED；fix：等锁超时（STORE_LOCK_BUSY）给用户的处理建议
+ */
+export async function withLock(lockPath, fn, { staleMs = 30 * 60_000, waitMs = 10 * 60_000, signal, fix = 'another iterb is installing the same component; wait for it, or stop it and retry' } = {}) {
+  await fs.mkdir(path.dirname(lockPath), { recursive: true });
+  const started = Date.now();
+  for (;;) {
+    throwIfAborted(signal, `waiting for ${lockPath}`);
+    try { await fs.mkdir(lockPath); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    const holder = await lockHolder(lockPath);
+    if (await holderGone(lockPath, holder, staleMs)) { await reclaim(lockPath, holder); continue; }
+    if (Date.now() - started > waitMs) {
+      throw fail('STORE_LOCK_BUSY', `${lockPath} is held by ${holder ? `process ${holder.pid} on ${holder.host}` : 'another process'}`, {
+        exit: EXIT.ENV, details: { path: lockPath, pid: holder?.pid ?? null, host: holder?.host ?? null },
+        fix,
+      });
+    }
+    await sleep(POLL_MS, signal);
+  }
+  try {
+    await fs.writeFile(path.join(lockPath, OWNER), JSON.stringify({ pid: process.pid, host: os.hostname(), id: randomBytes(8).toString('hex') }));
+    return await fn();
+  } finally { await rmrf(lockPath); }
+}

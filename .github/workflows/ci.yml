@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: ['22']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run offline unit tests
+        run: npm test
+
+      - name: Verify npm package payload
+        run: |
+          npm pack --dry-run --json | node -e "
+            const pack = JSON.parse(require('fs').readFileSync(0, 'utf8'))[0];
+            const paths = new Set(pack.files.map((f) => f.path));
+            for (const required of ['README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'CHANGELOG.md']) {
+              if (!paths.has(required)) throw new Error('Missing required file in tarball: ' + required);
+            }
+            for (const p of paths) {
+              if (/^README\..+\.md$/i.test(p)) throw new Error('Unexpected root README variant in tarball: ' + p);
+              if (/(^|\/)(AGENTS|CLAUDE)\.md$/.test(p)) throw new Error('Unexpected internal agent doc in tarball: ' + p);
+            }
+            console.log('Tarball OK:', pack.entryCount, 'files,', pack.size, 'bytes packed,', pack.unpackedSize, 'bytes unpacked');
+          "

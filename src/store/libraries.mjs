@@ -1,0 +1,298 @@
+/**
+ * [INPUT]: 依赖全局 fetch、node:zlib，./download、./extract，./indexes 的 compareVersions，core/config、core/fsx（withLock、renameRetry）。
+ * [OUTPUT]: 对外提供 libraryCommand(ctx, args)（search/install/list/update）、installLibrary（含版本约束 >= ^ ~ 与依赖闭包；dependencies:false 只装这一个）、
+ *           searchLibraries、satisfiesVersion、libraryIndexVersion（版本 → Arduino 库索引规范形）、parseLibraryPins（锁 → [{name, version}]）、
+ *           storeLibraries(ctx)（库存储里全部已发布版本，顺带迁移旧的平铺安装）、storeView(entries, pins)（构建可见的存储库：给了锁只有锁定版本，否则每个库名的最高版本）。
+ * [POS]: store 的库管理层；Arduino 官方 library_index（5 MB gzip，压缩为按名索引的精简缓存；配了 ITERB_MIRRORS 先取团队镜像里的同名缓存快照）。
+ *        库存储按版本分目录、发布后不可变（同 pnpm / Nix）：ITERB_HOME/libraries/<Name>/<规范版本>/。
+ *        安装 = 每个 名称+版本 一把锁（先到者装，后到者等锁后直接复用）→ 解包到暂存目录 → rename 发布；已发布的版本永不替换。
+ *        旧版平铺安装 libraries/<Name>/（library.properties 在名称目录下）按其 library.properties 版本确定性地搬进 <Name>/<规范版本>/，不需要联网。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { anySignal, throwIfAborted } from '../core/abort.mjs';
+import { dirs } from '../core/config.mjs';
+import { fail, EXIT } from '../core/errors.mjs';
+import { exists, readJson, renameRetry, rmrf, withLock, writeJsonAtomic } from '../core/fsx.mjs';
+import { teamMirrors } from '../core/mirror.mjs';
+import { parseProperties } from '../arduino/properties.mjs';
+import { download } from './download.mjs';
+import { extractArchive } from './extract.mjs';
+import { compareVersions } from './indexes.mjs';
+
+const LIB_INDEX = 'https://downloads.arduino.cc/libraries/library_index.json.gz';
+const indexFile = (env) => path.join(dirs(env).indexes, 'libraries.json');
+const folderName = (name) => {
+  const folder = name.replace(/[^A-Za-z0-9._-]/g, '_');
+  return folder === '.' || folder === '..' ? `_${folder.length}_dots` : folder;
+};
+
+/* ------------------------------------------------------------------ *
+ *  版本等同：Arduino 库索引按宽松 semver 解析 library.properties 的 version，规范成 MAJOR.MINOR.PATCH 登记
+ *  （缺的次版本/修订号补 0，预发布与构建元数据原样保留；Bounce2 的 library.properties 写 2.71，索引登记 2.71.0）。
+ *  不符合宽松 semver 数字核心的版本原样返回，只与完全相同的字符串相等。与宿主库版本规范化规则一致。
+ * ------------------------------------------------------------------ */
+export function libraryIndexVersion(version) {
+  const trimmed = String(version ?? '').trim();
+  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?((?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(trimmed);
+  if (!m) return trimmed;
+  const [, major, minor = '0', patch = '0', suffix = ''] = m;
+  return `${major}.${minor}.${patch}${suffix}`;
+}
+
+/* 版本目录名：规范版本（文件系统不接受的字符换成 _；没有版本的旧安装记为 0.0.0） */
+const versionFolder = (version) => folderName(libraryIndexVersion(version) || '0.0.0');
+/** 库名等同：不分大小写，文件系统不接受的字符按名称目录的写法折叠 */
+export const sameLibraryName = (a, b) => folderName(String(a)).toLowerCase() === folderName(String(b)).toLowerCase();
+const sameName = sameLibraryName;
+/* 存储根与名称目录里不是库的条目：锁、回收互斥、解包暂存、迁移暂存 */
+const AUX = /\.(lock|reclaim|extract-\d+|migrate-\d+)$/;
+
+/* 团队镜像里 `iterb mirror export` 导出的精简缓存快照（indexes/libraries.json，与本机缓存同形） */
+async function libraryIndexSnapshot(ctx) {
+  for (const base of teamMirrors(ctx.env)) {
+    try {
+      const res = await (ctx.fetch ?? globalThis.fetch)(`${base}/indexes/libraries.json`, { signal: anySignal([ctx.signal, AbortSignal.timeout(120_000)]) });
+      if (!res.ok) continue;
+      const snapshot = await res.json();
+      if (snapshot?.byName && typeof snapshot.byName === 'object') return snapshot.byName;
+    } catch (e) {
+      if (ctx.signal?.aborted) throw e;
+    }
+  }
+  return null;
+}
+
+async function updateLibraryIndex(ctx) {
+  const mirrored = await libraryIndexSnapshot(ctx);
+  if (mirrored) {
+    await writeJsonAtomic(indexFile(ctx.env), { fetchedAt: new Date().toISOString(), byName: mirrored });
+    return Object.keys(mirrored).length;
+  }
+  ctx.log.step('download Arduino library index');
+  const res = await (ctx.fetch ?? globalThis.fetch)(LIB_INDEX, { signal: anySignal([ctx.signal, AbortSignal.timeout(120_000)]) });
+  if (!res.ok) throw fail('INDEX_UNAVAILABLE', `library index: HTTP ${res.status}`, { exit: EXIT.ENV });
+  const raw = JSON.parse(zlib.gunzipSync(Buffer.from(await res.arrayBuffer())).toString('utf8'));
+  const byName = {};
+  for (const l of raw.libraries) {
+    (byName[l.name] ??= []).push({
+      version: l.version, url: l.url, fileName: l.archiveFileName, checksum: l.checksum, size: l.size,
+      sentence: l.sentence, architectures: l.architectures, dependencies: l.dependencies ?? [],
+    });
+  }
+  await writeJsonAtomic(indexFile(ctx.env), { fetchedAt: new Date().toISOString(), byName });
+  return Object.keys(byName).length;
+}
+
+async function libraryIndex(ctx) {
+  const cached = await readJson(indexFile(ctx.env), null);
+  if (cached) return cached.byName;
+  await updateLibraryIndex(ctx);
+  return (await readJson(indexFile(ctx.env))).byName;
+}
+
+const latest = (versions) => versions.reduce((a, b) => (compareVersions(b.version, a.version) > 0 ? b : a));
+
+/* ------------------------------------------------------------------ *
+ *  版本约束（library.properties depends= 与索引 dependencies 的写法）：
+ *  "1.2.3" 精确；">=0.4.2"、"<2"、"^1.2"（同主版本）、"~1.2"（同次版本），空格或逗号组合
+ * ------------------------------------------------------------------ */
+function satisfies(version, constraint) {
+  return String(constraint).split(/[\s,]+/).filter(Boolean).every((c) => {
+    const m = /^(>=|<=|>|<|=|\^|~)?\s*v?(.+)$/.exec(c);
+    const [op = '=', want] = [m[1], m[2]];
+    const d = compareVersions(version, want);
+    const [maj, min] = want.split('.');
+    if (op === '^') return d >= 0 && version.split('.')[0] === maj;
+    if (op === '~') return d >= 0 && version.split('.').slice(0, 2).join('.') === `${maj}.${min ?? '0'}`;
+    return { '>=': d >= 0, '<=': d <= 0, '>': d > 0, '<': d < 0, '=': d === 0 }[op];
+  });
+}
+
+function pickVersion(versions, constraint) {
+  if (!constraint) return latest(versions);
+  const exact = versions.find((v) => libraryIndexVersion(v.version) === libraryIndexVersion(constraint));
+  if (exact) return exact;
+  const ok = versions.filter((v) => satisfies(v.version, constraint));
+  return ok.length ? latest(ok) : null;
+}
+
+export async function searchLibraries(ctx, q) {
+  const needle = q.toLowerCase();
+  const out = [];
+  for (const [name, versions] of Object.entries(await libraryIndex(ctx))) {
+    const l = latest(versions);
+    if (`${name} ${l.sentence ?? ''}`.toLowerCase().includes(needle)) out.push({ name, version: l.version, sentence: l.sentence });
+  }
+  const rank = (l) => { const n = l.name.toLowerCase(); return n === needle ? 0 : n.startsWith(needle) ? 1 : n.includes(needle) ? 2 : 3; };
+  return out.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).slice(0, 50);
+}
+
+/* "Name@version" → {name, version}；版本取最后一个 @ 之后（库名本身不含 @），没有 @ 时 version 为 undefined */
+function parseSpec(spec) {
+  const at = String(spec).lastIndexOf('@');
+  return at > 0 ? { name: spec.slice(0, at), version: spec.slice(at + 1) || undefined } : { name: String(spec), version: undefined };
+}
+
+/**
+ * 锁 → [{name, version}]：接受 "Name@version" 字符串或 {name, version} 对象（iterb.lock.json 的形状）；每项必须写明版本。
+ * @returns {Array<{name: string, version: string}>|null} 没给锁时为 null（不是空数组：空锁 = 存储里的库一个都不可见）
+ */
+export function parseLibraryPins(list) {
+  if (list == null) return null;
+  if (!Array.isArray(list)) throw fail('USAGE', 'lockedLibraries must be an array of "Name@version"', { exit: EXIT.USAGE });
+  const pins = [];
+  for (const item of list) {
+    const { name, version } = typeof item === 'string' ? parseSpec(item) : { name: item?.name, version: item?.version };
+    if (typeof name !== 'string' || !name.trim() || ['.', '..'].includes(name) || typeof version !== 'string'
+      || !/^\d+(?:\.\d+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+      throw fail('USAGE', `locked library ${JSON.stringify(item)} must name an exact version (Name@version)`, { exit: EXIT.USAGE });
+    }
+    const previous = pins.find((p) => sameName(p.name, name));
+    if (previous && libraryIndexVersion(previous.version) !== libraryIndexVersion(version)) {
+      throw fail('USAGE', `conflicting locked versions for ${name}: ${previous.version}, ${version}`, { exit: EXIT.USAGE });
+    }
+    if (!previous) pins.push({ name, version });
+  }
+  return pins;
+}
+
+/* 每个调用独立等锁与取消；持有者取消后另一个项目可继续安装，不共享首个调用的 signal。 */
+async function publishVersion(ctx, entry, dir) {
+  throwIfAborted(ctx.signal, 'install library');
+  if (await exists(dir)) return;
+  await withLock(`${dir}.lock`, async () => {
+    if (await exists(dir)) return;
+    const archive = await download(entry, ctx);
+    ctx.log?.step?.(`install ${path.relative(dirs(ctx.env).libraries, dir)}`);
+    await extractArchive(archive, dir, { signal: ctx.signal });
+  }, { signal: ctx.signal });
+}
+
+/**
+ * 安装库与其依赖。精确版本目录已发布即复用；依赖没写版本、或已装的某个版本满足约束时用已装的（离线可用、不顺手升级），否则装满足约束的最新版。
+ * @param {{dependencies?: boolean}} [o]  dependencies:false 只装这一个（锁里已经列全闭包时）
+ */
+export async function installLibrary(ctx, spec, seen = new Set(), { dependencies = true } = {}) {
+  throwIfAborted(ctx.signal, 'install library');
+  const { name, version } = parseSpec(spec);
+  const index = await libraryIndex(ctx);
+  const versions = index[name] ?? index[Object.keys(index).find((n) => sameName(n, name))];
+  if (!versions) throw fail('LIBRARY_UNKNOWN', `library "${name}" not in the Arduino library index`, { exit: EXIT.USAGE, fix: `iterb lib search ${name}` });
+  const entry = pickVersion(versions, version);
+  if (!entry) throw fail('LIBRARY_VERSION_UNKNOWN', `${name}@${version} not found`, { exit: EXIT.USAGE, details: { versions: versions.map((v) => v.version) } });
+  const realName = Object.keys(index).find((n) => index[n] === versions);
+  const nameDir = path.join(dirs(ctx.env).libraries, folderName(realName));
+  await migrateName(nameDir, ctx.signal);
+  const dir = path.join(nameDir, versionFolder(entry.version));
+  seen.add(realName);
+  await publishVersion(ctx, entry, dir);
+  if (dependencies) {
+    for (const dep of entry.dependencies) {
+      if (seen.has(dep.name)) continue;
+      const have = (await storeLibraries(ctx)).some((l) => sameName(l.folder, dep.name) && (!dep.version || satisfies(libraryIndexVersion(l.version), dep.version)));
+      if (have) { seen.add(dep.name); continue; }
+      await installLibrary(ctx, dep.version ? `${dep.name}@${dep.version}` : dep.name, seen);
+    }
+  }
+  return { name: realName, version: entry.version, dir };
+}
+
+async function readInstalled(dir) {
+  const f = path.join(dir, 'library.properties');
+  if (!(await exists(f))) return null;
+  const p = parseProperties(await fs.readFile(f, 'utf8'));
+  return { name: p.get('name'), version: p.get('version'), sentence: p.get('sentence'), dir };
+}
+
+/* ------------------------------------------------------------------ *
+ *  旧布局迁移：libraries/<Name>/ 本身就是库（library.properties 在名称目录下）→ 搬进 <Name>/<规范版本>/。
+ *  名称目录锁内两步 rename（<Name> → <Name>.migrate-<pid> → <Name>/<版本>），只看本地 library.properties，不联网；
+ *  进程在两步之间中断留下的 .migrate-<pid>，下一次进锁时接着搬完（同一版本已发布则丢弃这份重复的）。
+ * ------------------------------------------------------------------ */
+async function leftovers(nameDir) {
+  const parent = path.dirname(nameDir); const base = path.basename(nameDir);
+  return (await fs.readdir(parent).catch(() => [])).filter((n) => n.startsWith(`${base}.migrate-`)).sort().map((n) => path.join(parent, n));
+}
+
+async function migrateName(nameDir, signal) {
+  if (!(await exists(path.join(nameDir, 'library.properties'))) && !(await leftovers(nameDir)).length) return;
+  await withLock(`${nameDir}.lock`, async () => {
+    if (await exists(path.join(nameDir, 'library.properties'))) {
+      const parked = `${nameDir}.migrate-${process.pid}`;
+      await rmrf(parked);
+      await renameRetry(nameDir, parked);
+    }
+    for (const parked of await leftovers(nameDir)) {
+      const lib = await readInstalled(parked);
+      if (!lib) { await rmrf(parked); continue; }
+      const target = path.join(nameDir, versionFolder(lib.version));
+      await fs.mkdir(nameDir, { recursive: true });
+      if (await exists(target)) await rmrf(parked); // 同一版本已发布：不可变，不替换
+      else await renameRetry(parked, target);
+    }
+  }, { signal });
+}
+
+/**
+ * 库存储里全部已发布的版本（旧的平铺安装先迁移），按名称目录、再按版本排序。
+ * @returns {Promise<Array<{name: string, version: string, sentence?: string, dir: string, folder: string}>>}
+ *   name/version/sentence 取自该版本的 library.properties；folder 是名称目录名（构建里的库目录名）
+ */
+export async function storeLibraries(ctx) {
+  const root = dirs(ctx.env).libraries;
+  const names = (await fs.readdir(root).catch(() => [])).filter((n) => !n.startsWith('.') && !/\.(lock|reclaim)$/.test(n));
+  const out = [];
+  for (const folder of [...new Set(names.map((n) => n.replace(/\.(migrate|extract)-\d+$/, '')))].sort()) {
+    const nameDir = path.join(root, folder);
+    await migrateName(nameDir, ctx.signal);
+    const versions = (await fs.readdir(nameDir, { withFileTypes: true }).catch(() => []))
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !AUX.test(e.name)).map((e) => e.name)
+      .sort((a, b) => compareVersions(a, b) || (a < b ? -1 : a > b ? 1 : 0));
+    for (const v of versions) {
+      const lib = await readInstalled(path.join(nameDir, v));
+      if (lib) out.push({ ...lib, name: lib.name ?? folder, version: lib.version ?? '', folder });
+    }
+  }
+  return out;
+}
+
+/**
+ * 构建可见的存储库。
+ * - 没给锁（pins 为 null）：每个库名一个版本——最高版本；
+ * - 给了锁：只有锁定的 名称+版本（版本按索引规范形比较），没锁的库、锁定库的其他版本都不可见。
+ * @returns {{libraries: object[], missing: Array<{name, version}>}} 按名称目录排序；missing：锁里有、存储里没有的
+ */
+export function storeView(entries, pins) {
+  const byFolder = (a, b) => (a.folder < b.folder ? -1 : a.folder > b.folder ? 1 : 0);
+  if (!pins) {
+    const best = new Map();
+    for (const e of entries) {
+      const prev = best.get(e.folder);
+      if (!prev || compareVersions(path.basename(e.dir), path.basename(prev.dir)) > 0) best.set(e.folder, e);
+    }
+    return { libraries: [...best.values()].sort(byFolder), missing: [] };
+  }
+  const libraries = []; const missing = [];
+  for (const pin of pins) {
+    const hit = entries.find((e) => (sameName(e.name, pin.name) || sameName(e.folder, pin.name))
+      && path.basename(e.dir) === versionFolder(pin.version) && libraryIndexVersion(e.version) === libraryIndexVersion(pin.version));
+    if (!hit) missing.push(pin);
+    else if (!libraries.includes(hit)) libraries.push(hit);
+  }
+  return { libraries: libraries.sort(byFolder), missing };
+}
+
+const listLibraries = async (ctx) => (await storeLibraries(ctx)).map(({ name, version, sentence, dir }) => ({ name, version, sentence, dir }));
+
+export { satisfies as satisfiesVersion };
+
+export async function libraryCommand(ctx, [action, ...rest]) {
+  if (action === 'search') return searchLibraries(ctx, rest.join(' '));
+  if (action === 'install' && rest[0]) return installLibrary(ctx, rest.join(' '));
+  if (action === 'list') return listLibraries(ctx);
+  if (action === 'update') return { libraries: await updateLibraryIndex(ctx) };
+  throw fail('USAGE', 'usage: iterb lib search <text> | install <name[@version]> | list | update', { exit: EXIT.USAGE });
+}

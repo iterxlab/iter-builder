@@ -1,0 +1,176 @@
+/**
+ * [INPUT]: 无依赖（设备把 io.uart 的写函数与 io.after 交进来）。
+ * [OUTPUT]: 对外提供 SILENT、RESULT_CODES、atCommandLine（ITU-T V.250 命令行引擎：回显、S3/S4/S5、A/ 重复、基本命令与扩展命令拼接、V0/V1 结果码格式）
+ *           与 splitArgs（扩展命令参数按逗号切开，引号内的逗号不切）。
+ * [POS]: sim/devices/uart 的共用 AT 层：at-modem 与 uart-bridge 的 AT 配置态都只写命令表，命令行的切分、回显与结果码格式只在这里写一次。
+ *        依据 ITU-T V.250 (07/2003)：§5.2.1 命令行以 "AT"/"at" 开头、以 S3（缺省 CR）结束；§5.2.2 S5（缺省 BS）删去上一个字符；
+ *        §5.2.4 "A/" 重复上一条命令行（不需要 S3）；§5.3 基本命令是一个字母（或 & + 字母）后跟可选数字，D 吃掉本行剩下的全部字符；
+ *        扩展命令以 "+" 开头，多条扩展命令之间用 ";" 分隔；§5.7.1 结果码：V1 为 <S3><S4>文本<S3><S4>、V0 为数字<S3>；
+ *        信息文本 V1 为 <S3><S4>文本<S3><S4>、V0 为 文本<S3><S4>。§6.2.4 E0/E1 回显。
+ *        命令表给每条命令一个处理函数，返回 { info?: [行], result: 'OK' | 'ERROR' | {text, code} | null } 或 undefined（命令表外）：
+ *        result null 表示命令自己稍后给出最终结果（异步，如 CMGS 的 '>' 提示、拨号）；SILENT 表示设备已自己计了 unmodeled、这次不应答；undefined 表示模型不认识这条命令（交给 onUnknown，
+ *        本行剩下的命令不再执行、不发结果码——HOST_CONTRACT §9.1 unmodeled 的取舍由设备写在自己的文件头）。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+
+const CR = 0x0d; const LF = 0x0a;
+/* 命令表认识这条命令、但这一次模型给不出真片的反应（已由设备自己计 unmodeled）：不应答，本行剩下的命令不执行，也不再交给 onUnknown */
+export const SILENT = Object.freeze({ silent: true });
+
+/* V.250 表 1：数字结果码 */
+export const RESULT_CODES = { OK: 0, CONNECT: 1, RING: 2, 'NO CARRIER': 3, ERROR: 4, 'NO DIALTONE': 6, BUSY: 7, 'NO ANSWER': 8 };
+
+/** 扩展命令参数：逗号分隔，引号内的逗号与空格保留，外层引号去掉；空串 → [] */
+export function splitArgs(text) {
+  const out = []; let cur = ''; let quoted = false; let any = false;
+  for (const ch of text) {
+    if (ch === '"') { quoted = !quoted; any = true; continue; }
+    if (ch === ',' && !quoted) { out.push(cur); cur = ''; any = true; continue; }
+    cur += ch; any = true;
+  }
+  if (any) out.push(cur);
+  return out.map((s) => s.trim());
+}
+
+/* 一条命令行 → 命令序列 [{name, op, args, raw}]：name 规范为大写（'E'、'&F'、'+CSQ'、'D'），op 为 '' | '?' | '=?' | '=' */
+function parseLine(body) {
+  const cmds = []; let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === ' ' || c === ';') { i++; continue; }
+    if (c === '+' || c === '^' || c === '*' || c === '$' || c === '#') {
+      /* 扩展命令：名字到 '=' / '?' / ';' 为止；参数到不在引号内的 ';' 为止 */
+      let j = i + 1;
+      while (j < body.length && /[A-Za-z0-9!%\-./:_]/.test(body[j])) j++;
+      const name = body.slice(i, j).toUpperCase();
+      /* 只有前缀没有名字：不合语法 */
+      if (name.length === 1) { cmds.push({ name: null, op: '', args: '', raw: body.slice(i) }); break; }
+      let op = ''; let args = '';
+      if (body.startsWith('=?', j)) { op = '=?'; j += 2; } else if (body[j] === '?') { op = '?'; j++; } else if (body[j] === '=') { op = '='; j++; }
+      let k = j; let quoted = false;
+      while (k < body.length && (quoted || body[k] !== ';')) { if (body[k] === '"') quoted = !quoted; k++; }
+      args = body.slice(j, k);
+      cmds.push({ name, op, args, raw: body.slice(i, k) });
+      i = k;
+      continue;
+    }
+    if (/[A-Za-z&%\\]/.test(c)) {
+      let name = c.toUpperCase(); let j = i + 1;
+      if ((c === '&' || c === '%' || c === '\\') && j < body.length) { name += body[j].toUpperCase(); j++; }
+      if (name === 'D') { cmds.push({ name, op: '=', args: body.slice(j), raw: body.slice(i) }); break; }
+      if (name === 'S') {
+        /* Sn? / Sn=v */
+        let k = j; while (k < body.length && /\d/.test(body[k])) k++;
+        const reg = body.slice(j, k);
+        if (body[k] === '?') { cmds.push({ name: 'S' + reg, op: '?', args: '', raw: body.slice(i, k + 1) }); i = k + 1; continue; }
+        if (body[k] === '=') { let m = k + 1; while (m < body.length && /\d/.test(body[m])) m++; cmds.push({ name: 'S' + reg, op: '=', args: body.slice(k + 1, m), raw: body.slice(i, m) }); i = m; continue; }
+        cmds.push({ name: 'S' + reg, op: '', args: '', raw: body.slice(i, k) }); i = k; continue;
+      }
+      let k = j; while (k < body.length && /\d/.test(body[k])) k++;
+      if (body[k] === '?') { cmds.push({ name, op: '?', args: '', raw: body.slice(i, k + 1) }); i = k + 1; continue; }
+      cmds.push({ name, op: '', args: body.slice(j, k), raw: body.slice(i, k) });
+      i = k;
+      continue;
+    }
+    /* 命令行里不合语法的字符：整行 ERROR（V.250 §5.2.1） */
+    cmds.push({ name: null, op: '', args: '', raw: body.slice(i) });
+    break;
+  }
+  return cmds;
+}
+
+/**
+ * 命令行引擎。o = { write(bytes)（结果码、信息文本、URC、提示符）, echo?(bytes)（回显，缺省同 write）, whenQuiet?(fn)（命令行的应答何时开始，见 ../reply.mjs；不给则立即）,
+ *                  commands: {name: handler}, onUnknown(cmd), onLine?(line), onBusy?(byte)（异步命令执行中收到的字节）, echo = true, verbose = true, rawInput?: () => (byte) => boolean }。
+ * 一条命令行（S3 结束或 A/）的应答——信息文本、结果码、提示符，以及应答发出之前产生的 URC——先留着，等 whenQuiet 再按顺序写出：
+ * V.250 §5.6.1 说主机会在 S3 之后追加 LF 等字符，应答不能压在主机还在发的终止序列上。回显随收随发。
+ * rawInput 返回一个字节处理函数时，该字节交给它（如 CMGS 的正文输入），处理函数返回 false 表示退出原始输入。
+ * handler(cmd, ctx) 的 ctx：{ final(result)（异步命令稍后给出最终结果）, settings }。
+ */
+export function atCommandLine(o) {
+  const settings = { echo: o.echo ?? true, verbose: o.verbose ?? true, s3: CR, s4: LF, s5: 0x08 };
+  let line = []; let last = null; let sawA = false; let busy = false; let raw = null; let justEnded = false;
+  /* 命令行的应答在终止序列结束前留在 held 里 */
+  let holding = false; let held = [];
+  const send = (b) => { if (holding) held.push(...b); else o.write(b); };
+  const release = () => { if (!holding) return; holding = false; const out = held; held = []; if (out.length) o.write(out); };
+  const answer = (body) => { holding = true; run(body); if (o.whenQuiet) o.whenQuiet(release); else release(); };
+  const bytes = (s) => [...Buffer.from(s, 'latin1')];
+  const crlf = () => String.fromCharCode(settings.s3, settings.s4);
+  const info = (text) => (settings.verbose ? `${crlf()}${text}${crlf()}` : `${text}${crlf()}`);
+  const finalText = (result) => {
+    const text = typeof result === 'string' ? result : result.text;
+    if (settings.verbose) return `${crlf()}${text}${crlf()}`;
+    const code = typeof result === 'string' ? RESULT_CODES[text] : result.code;
+    /* 没有数字形式的结果码（+CME ERROR 等）在 V0 下仍是文本（3GPP TS 27.007 §9.1） */
+    return code === undefined ? `${text}${crlf()}` : `${code}${String.fromCharCode(settings.s3)}`;
+  };
+  const api = {
+    settings,
+    /** 主动结果码（URC）与信息行：按当前 V 格式加行尾 */
+    urc: (text) => send(bytes(info(text))),
+    /** 原样字节（提示符、正文） */
+    raw: (s) => send(typeof s === 'string' ? bytes(s) : s),
+    final: (result) => { busy = false; send(bytes(finalText(result))); },
+    /** 异步命令结束但模型给不出最终结果（设备已计 unmodeled）：不发结果码，重新受理命令行 */
+    idle: () => { busy = false; },
+    /** 正在执行异步命令：期间不受理新命令行（V.250 §5.6.1 由 DCE 决定，模型取“忽略”） */
+    get busy() { return busy; },
+    enterRaw(handler) { raw = handler; },
+    receive,
+  };
+
+  function run(body) {
+    const cmds = parseLine(body);
+    const out = [];
+    for (let n = 0; n < cmds.length; n++) {
+      const cmd = cmds[n];
+      if (cmd.name === null) { send(bytes(out.join('') + finalText('ERROR'))); return; }
+      const handler = o.commands[cmd.name];
+      const r = handler ? handler(cmd, api) : undefined;
+      if (r === undefined || r === SILENT) {
+        if (out.length) send(bytes(out.join('')));
+        if (r === undefined) o.onUnknown(cmd);
+        return;
+      }
+      for (const text of r.info ?? []) out.push(info(text));
+      if (r.result === null) { if (out.length) send(bytes(out.join(''))); busy = true; return; }
+      if (r.result !== 'OK') { send(bytes(out.join('') + finalText(r.result))); return; }
+    }
+    send(bytes(out.join('') + finalText('OK')));
+  }
+
+  function receive(byte) {
+    /* 主机按 CR LF 结束命令行（TinyGSM 的 AT_NL）：紧跟 S3 的 LF 属于上一行的结束符，不进下一行，也不进 '>' 之后的正文 */
+    const afterS3 = justEnded; justEnded = false;
+    if (afterS3 && byte === settings.s4) { if (settings.echo) (o.echo ?? o.write)([byte]); return; }
+    if (raw) { if (raw(byte) === false) raw = null; return; }
+    /* 异步命令执行中收到的字节不进命令行；设备可以如实回应（ESP8266 AT 的 busy p...），缺省忽略 */
+    if (busy) { o.onBusy?.(byte); return; }
+    if (settings.echo) (o.echo ?? o.write)([byte]);
+    /* A/：重复上一行，不需要 S3（V.250 §5.2.4） */
+    if (line.length === 0 && (byte === 0x41 || byte === 0x61)) { sawA = true; line.push(byte); return; }
+    if (sawA && line.length === 1 && byte === 0x2f) {
+      line = []; sawA = false;
+      if (last !== null) answer(last);
+      return;
+    }
+    sawA = false;
+    if (byte === settings.s5) { line.pop(); return; }
+    if (byte === settings.s3) {
+      justEnded = true;
+      const text = Buffer.from(line).toString('latin1'); line = [];
+      /* 行首的 "AT" 之前的字符是噪声（V.250 §5.2.1：DCE 一直在找 "AT"） */
+      const at = text.search(/at/i);
+      if (at < 0) return;
+      const body = text.slice(at + 2);
+      o.onLine?.(text.slice(at));
+      last = body;
+      answer(body);
+      return;
+    }
+    line.push(byte);
+    if (line.length > 1024) line = [];
+  }
+  return api;
+}

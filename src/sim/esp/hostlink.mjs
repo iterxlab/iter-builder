@@ -1,0 +1,244 @@
+/**
+ * [INPUT]: 依赖 McuPort（电平、总线、1-Wire 逻辑时隙 askRead('onewire')、总线活动括号、ADC、定时器、I2S 枢纽、BLE 控制器、文字层 port.text：../world/text-frames 的 textFrameOps（GFX C 帧、U8g2 Y 帧、TFT_eSPI E 帧、清屏 K 帧、擦除 X 帧、括号 [ ]）、射频事实 port.radio：V 帧、启动事实 port.boot：Z 帧（带 esp_reset_reason）与 ! 帧（panic）、随机数种子 port.random：r 帧、深度睡眠 port.sleep（../esp/sleep.mjs）：y/z/b/j 帧、引脚保持：k 帧）、./pulses 的 PwmTrains、RmtTrains、bytesToSymbols。
+ * [OUTPUT]: 对外提供 createHostlink({port, write, onConsole, window?}) → {feed(text), console(bytes), reset({releaseRmtPins?}), sleep(), keepHolds(pins), releaseHolds(), waveforms()}（waveforms：此刻还在跑的主机 PWM / RMT 波形所在的脚；sleep：入睡时停下 LEDC/RMT 波形；keepHolds / releaseHolds：深睡唤醒后只留仍保持的脚 / 关电解除全部保持）、hostInput(write, window?) → {line, raw, credit, reset}（主机 → 固件字节流的限流）、UART_RX_FIFO_BYTES（ESP32 族 UART 接收 FIFO，128）。
+ * [POS]: sim/esp 的主机侧行协议；n / m 帧是固件软 AP 的数据面（交给 port.softAp，见 ./softap-peer）；R 帧标志字节 bit1（经典 ESP32 / QEMU 的替身给）：这一帧在主机时间放完时回复一字节，复位、入睡作废未回的确认；把固件替身的 HAL 调用翻译成 McuPort 上的事实，操作码查表；回复以完整十六进制行一次编码，设备不感知固件通道。
+ *        引脚保持（gpio_hold_en）：保持期间 P / L 帧只记下来、不改变驱动，解除时按当时的配置落定；固件自己复位不解除，关电解除。
+ *        不接管深睡的端口（没有 port.sleep：QEMU）对 z、b 帧回 [0]，替身退回 IDF 原实现、不是唤醒；l 帧（浅睡请求）同样回 [0]、e 帧（浅睡返回）忽略；接管深睡的端口在模拟器自己睡眠时（port.sleep.enter 给出回复）同样回 [0]。
+ *        window（QEMU 给 UART_RX_FIFO_BYTES）：回复行与控制台字节同一条有序流，一段不超过固件接收 FIFO，长回复每段末尾放 '+'、等固件的 '+' 帧再写下一段（QEMU 的 Windows 标准输入在 FIFO 满时丢字节）。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import { textFrameOps } from '../world/text-frames.mjs';
+import { PwmTrains, RmtTrains, bytesToSymbols } from './pulses.mjs';
+
+const MARK = '\x1e';
+/* R 帧 p[5] 的位（与 esp32_shim.cpp 的 RMT_END / RMT_END_ACK 相同） */
+const RMT_END = 1; const RMT_END_ACK = 2;
+const gpioName = (n) => `GPIO${n}`;
+const signed = (b) => (b === 0xff ? -1 : b);
+
+/* Arduino-ESP32 pinMode 取值：bit1 输出、bit2 上拉、bit3 下拉（公开常量 INPUT/OUTPUT/PULLUP/PULLDOWN） */
+const pinModeFacts = (mode) => ({ output: Boolean(mode & 2), pull: mode & 4 ? 1 : mode & 8 ? 0 : null });
+
+/* ESP32 族 UART 的接收 FIFO：128 字节（IDF soc_caps.h 的 SOC_UART_FIFO_LEN，ESP32/S3/C3/C5/C6/H2/P4 相同；替身里有 static_assert 对照） */
+export const UART_RX_FIFO_BYTES = 128;
+/* 段尾的暂停符：固件读到它就回一个 '+' 帧（此时这一段已全部读走），主机才写下一段；不是十六进制数字，也不是帧标记或行尾 */
+const PAUSE = Buffer.from('+', 'ascii');
+
+/**
+ * 主机 → 固件的字节流，按 window 限流（不给 = 不限：esp-emu 上 255 字节的 HCI 事件、200 字节的 I2S 读这类长回复在端到端用例里一直完整到达，不分段，时序与以前相同）。
+ * QEMU 的标准输入后端在 Windows 上把固件 UART 接收 FIFO 满时到达的字节直接丢掉（char-win-stdio，实测：一次写 600 字节，固件一直轮询也只收到 470~540 个），
+ * 固件读 FIFO 的快慢又取决于 QEMU 的 vCPU 线程此刻有没有被宿主调度：回复一长、宿主一忙，HCI 事件就缺字节或丢了行尾，BLE 协议栈停在等命令完成。
+ * 所以一段最多 window 字节（FIFO 容量）：回复行更长时每段末尾放 PAUSE，固件读到它回 '+'（FIFO 此刻已空）才写下一段，任何调度下都装得下。
+ * 控制台字节排在还没写完的回复之后，不会插进回复行中间。
+ */
+export function hostInput(write, window = Infinity) {
+  const queue = []; let waiting = false;
+  const pump = () => {
+    while (!waiting && queue.length) {
+      const { bytes, pause } = queue.shift();
+      write(bytes);
+      waiting = pause;
+    }
+  };
+  return {
+    line(bytes) {
+      for (let at = 0; at < bytes.length;) {
+        const last = bytes.length - at <= window;
+        const take = last ? bytes.length - at : window - PAUSE.length;
+        queue.push({ bytes: last ? bytes.subarray(at) : Buffer.concat([bytes.subarray(at, at + take), PAUSE]), pause: !last });
+        at += take;
+      }
+      pump();
+    },
+    raw(bytes) { queue.push({ bytes, pause: false }); pump(); },
+    credit() { waiting = false; pump(); },
+    reset() { queue.length = 0; waiting = false; },
+  };
+}
+
+export function createHostlink({ port, write, onConsole, window }) {
+  const i2cPins = new Map(); let spiPins = null; let partial = ''; let rmtPending = []; let hciIn = []; let apIn = [];
+  const levels = new Map(); const modes = new Map(); const uarts = new Map();
+  /* 被 gpio_hold_en 锁住的脚（GPIO 号）：保持期间 pinMode / digitalWrite 只记下来、不改变驱动，gpio_hold_dis 时按当时的配置落定；
+   * 固件自己复位时保持照旧（IDF：看门狗、软件复位不解除保持），关电解除，深睡唤醒只留下唤醒后仍保持的脚（keepHolds） */
+  const held = new Set();
+  const trains = new PwmTrains(port);
+  const rmt = new RmtTrains(port);
+  /* 待回复的 RMT 结束确认（定时器的取消函数）：复位、入睡时作废，迟到的回复不能落进下一次启动的串口 */
+  const rmtAcks = new Set();
+  const dropRmtAcks = () => { for (const cancel of rmtAcks) cancel(); rmtAcks.clear(); };
+  const input = hostInput(write, window);
+  const reply = (bytes) => input.line(Buffer.from(`${MARK}${Buffer.from(bytes).toString('hex')}\n`, 'ascii'));
+  const applyPin = (pin) => {
+    if (held.has(pin)) return;
+    const mode = modes.get(pin) ?? { output: false, pull: null };
+    port.driver(gpioName(pin), mode.output ? (levels.get(pin) ?? 0) : null, mode.pull);
+  };
+  const i2cBusOf = (num) => { const pair = i2cPins.get(num); return pair ? port.i2cBus(pair.sda, pair.scl) : null; };
+  /* 一次主机事务：write 段 + 可选重复起始 + read 段；任何一步无应答都回 NACK：地址头无应答回 [1]；
+     数据字节无应答时与真驱动一样就此中止、发停止位（IDF i2c_master.h：disable_ack_check 为 0 时“the transaction will be stopped and API returns error when nack is detected”，Arduino 3.x 的 esp32-hal-i2c-ng 设为 0），
+     回 [2, n 低, n 高]，n = 已上线的数据字节数（含被 NACK 的那个），替身据此算线上时长并让 endTransmission 报错 */
+  const i2cExchange = (p) => {
+    const num = p[0]; const address = p.readUInt16LE(1); const readLength = p.readUInt16LE(3); const data = p.subarray(5);
+    const bus = i2cBusOf(num);
+    if (!bus) return reply([1]);
+    bus.start();
+    if (!bus.connect(address, data.length > 0 || readLength === 0)) { bus.stop(); return reply([1]); }
+    for (let i = 0; i < data.length; i++) if (!bus.write(data[i])) { bus.stop(); return reply([2, (i + 1) & 0xff, (i + 1) >> 8]); }
+    if (!readLength) { bus.stop(); return reply([0]); }
+    if (data.length) { bus.start(); if (!bus.connect(address, false)) { bus.stop(); return reply([1]); } }
+    const out = [0];
+    for (let i = 0; i < readLength; i++) out.push(bus.read(i < readLength - 1));
+    bus.stop();
+    return reply(out);
+  };
+  /* 第二路串口：引脚由固件配置，-1 表示这次不变；线路就是设备接在同一对引脚上的那条 */
+  const configureUart = (p) => {
+    const line = uarts.get(p[0]) ?? { rx: -1, tx: -1, link: null };
+    if (signed(p[1]) >= 0) line.rx = p[1];
+    if (signed(p[2]) >= 0) line.tx = p[2];
+    line.link = port.uartLink(gpioName(line.tx), gpioName(line.rx));
+    line.link.opened = true;
+    if (p.readUInt32LE(3)) line.link.setBaud(p.readUInt32LE(3));
+    uarts.set(p[0], line);
+  };
+  const askPulse = (p) => {
+    const us = port.askRead('pulse', gpioName(p[0]), p[1], p.readUInt32LE(2));
+    if (us === undefined || us === null) return reply([0, 0, 0, 0, 0]);
+    const out = Buffer.alloc(5); out[0] = 1; out.writeUInt32LE(us, 1);
+    return reply(out);
+  };
+  /* SPI 按 SCK 归属；MOSI 可以没有（固件 SPI.begin 给 -1），每次传输带上 MCU 此刻驱动 MOSI 的引脚，器件据此判断自己听到什么 */
+  const spiBus = () => (spiPins && spiPins.sck >= 0 ? port.spiBus(gpioName(spiPins.sck)) : null);
+  const spiMosi = () => (spiPins.mosi >= 0 ? gpioName(spiPins.mosi) : null);
+  const spiWrite = () => ({ mode: spiPins.mode, duplex: false, mosi: spiMosi() });
+  const OPS = {
+    P: (p) => { modes.set(p[0], pinModeFacts(p[1])); applyPin(p[0]); },
+    p: askPulse,
+    D: (p) => reply(port.askRead('dht', gpioName(p[0])) ?? []),
+    /* 1-Wire 逻辑时隙：[gpio, 操作, 值] → [有模型, 结果]；操作 0 复位、1 时隙、2 写字节、3 读字节（设备 answer('onewire')） */
+    o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); reply(r === undefined || r === null ? [0, 0] : [1, r & 0xff]); },
+    U: configureUart,
+    /* 固件写出的字节：替身只交来“写了什么”，线上的字节时间由 UartLink 按波特率排期 */
+    u: (p) => uarts.get(p[0])?.link.send(p.subarray(1)),
+    a: (p) => reply(uarts.get(p[0])?.link.rx.splice(0, p.readUInt16LE(1)) ?? []),
+    /* flush(false)：固件丢掉已收到、还没读走的字节（uart_flush_input）；线上还在路上的照常到达 */
+    q: (p) => { uarts.get(p[0])?.link.rx.splice(0); },
+    /* 直接写电平就是把这只脚从 PWM 外设收回来 */
+    L: (p) => { levels.set(p[0], p[1]); trains.stop(gpioName(p[0])); applyPin(p[0]); },
+    G: (p) => reply([port.level(gpioName(p[0])) === 1 ? 1 : 0]),
+    A: (p) => {
+      const pin = gpioName(p[0]);
+      if (p.length === 2) { port.adc.rejected(pin, p[1]); return; }
+      if (p.length !== 1) throw new Error('invalid ADC frame');
+      const out = Buffer.alloc(4);
+      out.writeUInt32LE(port.adc.millivolts(pin, port.analogs.get(pin) ?? 0));
+      reply(out);
+    },
+    W: (p) => trains.set(gpioName(p[0]), p.readUInt32LE(1), p.readUInt32LE(5), p[9]),
+    /* p[5]：bit0 结束帧（放这一串符号）；bit1 放完这一帧时回复（墙钟引擎 QEMU 上替身等这条回复再返回，固件不会跑到灯带前面） */
+    R: (p) => {
+      rmtPending.push(p.subarray(6));
+      if (!(p[5] & RMT_END)) return;
+      const pin = gpioName(p[0]);
+      const endUs = rmt.play(pin, p.readUInt32LE(1), Buffer.concat(rmtPending));
+      rmtPending = [];
+      if (p[5] & RMT_END_ACK) {
+        const cancel = port.at(endUs, () => { rmtAcks.delete(cancel); reply([1]); });
+        rmtAcks.add(cancel);
+      }
+    },
+    B: (p) => rmtPending.push(bytesToSymbols(p.readUInt32LE(1), p.readUInt32LE(5), p[9], p.subarray(10))),
+    I: (p) => i2cPins.set(p[0], { sda: gpioName(signed(p[1])), scl: gpioName(signed(p[2])) }),
+    w: i2cExchange,
+    x: i2cExchange,
+    /* SPI 引脚与模式：替身在引脚或模式（SPI_MODE0..3）变化时整组上报；字节已是线上顺序（LSB 先行在替身里倒序） */
+    S: (p) => {
+      if (p.length !== 4 || p[3] > 3) throw new Error('invalid SPI pin frame');
+      spiPins = { mosi: signed(p[0]), miso: signed(p[1]), sck: signed(p[2]), mode: p[3] };
+    },
+    /* 只写流（s、F）的 MISO 不交回固件；t 是同步收发，结果原样回给固件 */
+    s: (p) => { const bus = spiBus(); if (bus) for (const b of p) bus.transfer(b, spiWrite()); },
+    F: (p) => {
+      const width = p[0];
+      if (p.length < 4 || !width || width > 4 || p.length !== width + 3) throw new Error('invalid SPI repeat frame');
+      const count = p.readUInt16LE(1); const bus = spiBus();
+      if (bus) for (let n = 0; n < count; n++) for (const byte of p.subarray(3)) bus.transfer(byte, spiWrite());
+    },
+    t: (p) => { const bus = spiBus(); reply(bus ? [...p].map((b) => bus.transfer(b, { mode: spiPins.mode, duplex: true, mosi: spiMosi() })) : new Array(p.length).fill(0xff)); },
+    N: (p) => port.i2sHub(gpioName(p[1]), gpioName(p[2])).configure({ tx: Boolean(p[0]), rate: p.readUInt32LE(3), bits: p[7], channels: p[8], slotBits: p[9] }),
+    /* I2S 通道 enable / disable：DMA 开始 / 停止按配置出时钟；BCLK = 采样率 × 槽宽 × 2（标准模式一帧两个槽），WS = 采样率，占空比 50% */
+    M: (p) => {
+      const { rate, slotBits } = port.i2sHub(gpioName(p[1]), gpioName(p[2])).config; const on = Boolean(p[3]) && rate > 0;
+      /* 没接的脚（I2S_GPIO_UNUSED = -1）没有时钟 */
+      if (signed(p[1]) >= 0) port.clock(port.pinName(gpioName(p[1])), on ? { hz: rate * slotBits * 2, dutyPct: 50, source: 'i2s-bclk' } : null);
+      if (signed(p[2]) >= 0) port.clock(port.pinName(gpioName(p[2])), on ? { hz: rate, dutyPct: 50, source: 'i2s-ws' } : null);
+    },
+    O: (p) => port.i2sHub(gpioName(p[0]), gpioName(p[1])).write(p.subarray(2)),
+    Q: (p) => reply(port.i2sHub(gpioName(p[0]), gpioName(p[1])).read(p.readUInt16LE(2))),
+    H: (p) => { hciIn.push(p.subarray(1)); if (p[0]) { port.ble.fromHost(Buffer.concat(hciIn)); hciIn = []; } },
+    h: () => reply(port.ble.nextEvent()),
+    /* 固件软 AP 的数据面（./softap-peer）：n 帧是 AP 接口发出的以太网帧（分块，首字节 1 = 末块），m 帧取一帧给 AP 接口（回复首字节 0 没有虚拟手机 / 1 现在没有 / 2 后跟一帧） */
+    n: (p) => { apIn.push(p.subarray(1)); if (p[0]) { const frame = Buffer.concat(apIn); apIn = []; port.softAp?.fromFirmware(frame); } },
+    m: () => reply(port.softAp?.poll() ?? [0]),
+    T: () => { const out = Buffer.alloc(8); out.writeBigUInt64LE(BigInt(Math.round(port.nowUs()))); reply(out); },
+    /* 屏上文字：[ ] C E Y K X 帧（world/text-frames，与 RP2040 的 BKPT 通道同一套载荷） */
+    ...textFrameOps(port),
+    V: (p) => port.radio.fact(p),
+    /* Arduino 核心的 loopTask 调用 setup() 的那一刻（替身接管 _Z5setupv）：固件走完了启动与全局构造函数；载荷是这次启动的 esp_reset_reason() */
+    Z: (p) => port.boot.setup(p),
+    /* 生命周期（esp/sleep.mjs、esp/boot.mjs）：panic 钩子、引脚保持、深睡（RTC 段上传 y、睡眠请求 z）、每次启动在全局构造函数之前问是不是深睡唤醒（b）与按块取回 RTC 段（j）。
+     * 不接管深睡的端口（QEMU，没有 port.sleep）对 z 回 [0]，替身退回 IDF 的原实现；对 b 回 [0]（不是唤醒） */
+    '!': (p) => port.boot.panic(p),
+    /* GPIO 中断服务没装上（attachInterrupt 什么也没挂上）：IDF 错误码与调度器是否已启动，见 port.mjs 的 isrServiceWarnings */
+    J: (p) => port.isrServiceFailed(p),
+    k: (p) => { if (p[1]) held.add(p[0]); else { held.delete(p[0]); applyPin(p[0]); } },
+    y: (p) => port.sleep?.upload(p),
+    /* 接管深睡的端口：主机接管时不回复（CPU 停在等回复处），交给模拟器自己睡（esp/sleep.mjs 的原生睡眠）时回 [0] */
+    z: (p) => { const answer = port.sleep ? port.sleep.enter(p) : [0]; if (answer) reply(answer); },
+    b: () => reply(port.sleep?.wakeReply() ?? [0]),
+    /* 浅睡（esp_light_sleep_start）：l 是入睡请求——能如实仿真时回 [0]（固件走 IDF 原实现，模拟器自己睡、自己叫醒），不能时不回复、运行停在这一刻（esp/sleep.mjs 的 lightEnter）；
+     * 不接管睡眠的端口（QEMU）回 [0]、替身照原样调用 IDF。e 是返回（IDF 返回值、唤醒原因） */
+    l: (p) => { const answer = port.sleep ? port.sleep.lightEnter(p) : [0]; if (answer) reply(answer); },
+    e: (p) => port.sleep?.lightExit(p),
+    j: (p) => reply(port.sleep?.chunk(p) ?? []),
+    /* 硬件随机数：替身紧接着 Z 帧取本次启动的种子（64 位小端），之后固件的 esp_random / esp_fill_random 由它决定 */
+    r: () => reply(port.random.bootSeedBytes()),
+    /* 固件读完了一段限流的回复（hostInput）：写下一段 */
+    '+': () => input.credit(),
+  };
+  const frame = (line) => OPS[line[0]]?.(Buffer.from(line.slice(1), 'hex'));
+  return {
+    /* 输入是串口流：帧从流里摘走，其余原样是用户串口；行可能跨批次到达 */
+    feed(text) {
+      let rest = partial + text; partial = ''; let at;
+      while ((at = rest.indexOf(MARK)) >= 0) {
+        if (at) onConsole(rest.slice(0, at));
+        const end = rest.indexOf('\n', at);
+        if (end < 0) { partial = rest.slice(at); return; }
+        frame(rest.slice(at + 1, end));
+        rest = rest.slice(end + 1);
+      }
+      if (rest) onConsole(rest);
+    },
+    /* 宿主给固件的控制台字节：与回复同一条流，排在没写完的回复之后 */
+    console: (bytes) => input.raw(Buffer.from(bytes)),
+    /* 入睡：LEDC / RMT 的波形停下（外设断电）；引脚怎么放由 esp/sleep.mjs 决定 */
+    sleep() { trains.stopAll(); rmtPending = []; dropRmtAcks(); rmt.stopAll(); },
+    /* 此刻还在跑的主机合成波形（LEDC 的 PWM、RMT 的帧）所在的脚，排序 */
+    waveforms: () => [...new Set([...trains.trains.keys(), ...rmt.trains.keys()])].sort(),
+    /* 深睡唤醒复位之后只有这些脚（GPIO 号）仍保持 */
+    keepHolds(pins) { for (const pin of [...held]) if (!pins.has(pin)) held.delete(pin); },
+    /* 关电解除全部保持 */
+    releaseHolds() { held.clear(); },
+    reset({ releaseRmtPins = true } = {}) {
+      input.reset();
+      partial = ''; rmtPending = []; apIn = []; port.softAp?.reset(); dropRmtAcks(); levels.clear(); modes.clear(); i2cPins.clear(); spiPins = null; trains.stopAll(); rmt.stopAll((name) => releaseRmtPins && !held.has(Number(name.slice(4))));
+      port.activity.clear(); port.text.reset();
+      /* 固件重启（含深睡唤醒）外设复位：I2S 通道没了，时钟随之停 */
+      for (const [pin, { source }] of [...port.clocks]) if (source.startsWith('i2s-')) port.clock(pin, null);
+      for (const { link } of uarts.values()) { link.reset(); link.rx.length = 0; }
+      uarts.clear();
+    },
+  };
+}

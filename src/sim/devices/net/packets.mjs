@@ -1,0 +1,284 @@
+/**
+ * [INPUT]: 无依赖；报文格式依据 RFC 791/768/793/826/792/1035，NTP 依据 RFC 5905，TLS 记录与 ClientHello 依据 RFC 8446 §4.1.2 / RFC 6066 §3（SNI），HTTP 请求行依据 RFC 9112 §3 / RFC 9110 §5.6.2，MQTT CONNECT 依据 MQTT 3.1.1 §2–3.1 / MQTT 5.0 §2–3.1。
+ * [OUTPUT]: 对外提供 parseFrame、arpReply、arpFrame（请求 / 应答 / 免费 ARP）、arpSenderMac、ipv4Frame、udpPayload、tcpPayload（可给接收窗口与 SYN 的 MSS 选项）、mssOption(tcpBytes)（SYN 里的 MSS 选项，没有为 null）、icmpEchoRequest、icmpEchoReply、dnsQuery(id, name)、dnsReply(bytes)（客户端一侧）、dnsAnswer(query, lookup)、ntpReply(request, utcUs)、ntpTimestamp、tlsClientHello(bytes)、httpRequestStart(bytes)、httpUpgrade(head)（请求头里 Upgrade 要求的协议，小写；没有为 null）、mqttConnect(bytes)、clientProtocol(bytes)（首段字节认协议，认不出为 null）、MAC/IP 工具。
+ * [POS]: sim/devices/net 的报文纯函数；只做字节编解码与校验和，不持有连接状态。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+export const ETH = { IP: 0x0800, ARP: 0x0806 };
+export const PROTO = { ICMP: 1, TCP: 6, UDP: 17 };
+export const TCP_FLAG = { FIN: 1, SYN: 2, RST: 4, PSH: 8, ACK: 16 };
+const ETH_HEADER = 14;
+const IP_HEADER = 20;
+const TCP_HEADER = 20;
+const UDP_HEADER = 8;
+
+export const ipText = (b) => [...b].join('.');
+export const ipBytes = (text) => Buffer.from(text.split('.').map(Number));
+
+function checksum(...buffers) {
+  let sum = 0;
+  for (const buf of buffers) {
+    for (let i = 0; i + 1 < buf.length; i += 2) sum += buf.readUInt16BE(i);
+    if (buf.length % 2) sum += buf[buf.length - 1] << 8;
+  }
+  while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+  return ~sum & 0xffff;
+}
+
+/* 校验和要按整段字节算：奇数长度只能出现在最后一段，所以先拼起来 */
+const transportChecksum = (src, dst, proto, segment) => {
+  const pseudo = Buffer.alloc(12);
+  src.copy(pseudo, 0); dst.copy(pseudo, 4); pseudo[9] = proto; pseudo.writeUInt16BE(segment.length, 10);
+  return checksum(Buffer.concat([pseudo, segment]));
+};
+
+export function parseFrame(frame) {
+  const type = frame.readUInt16BE(12);
+  const base = { dstMac: frame.subarray(0, 6), srcMac: frame.subarray(6, 12), type };
+  if (type === ETH.ARP) return { ...base, arp: { op: frame.readUInt16BE(20), senderIp: frame.subarray(28, 32), targetIp: frame.subarray(38, 42) } };
+  if (type !== ETH.IP) return base;
+  const headerLength = (frame[14] & 0x0f) * 4; const total = frame.readUInt16BE(16);
+  const ip = { proto: frame[23], src: frame.subarray(26, 30), dst: frame.subarray(30, 34), payload: frame.subarray(ETH_HEADER + headerLength, ETH_HEADER + total) };
+  return { ...base, ip };
+}
+
+export function parseUdp(payload) {
+  return { srcPort: payload.readUInt16BE(0), dstPort: payload.readUInt16BE(2), data: payload.subarray(UDP_HEADER) };
+}
+
+export function parseTcp(payload) {
+  const dataOffset = (payload[12] >> 4) * 4;
+  return { srcPort: payload.readUInt16BE(0), dstPort: payload.readUInt16BE(2), seq: payload.readUInt32BE(4), ack: payload.readUInt32BE(8), flags: payload[13], data: payload.subarray(dataOffset) };
+}
+
+/* MSS 选项（kind 2，长度 4）：SYN-ACK 里对方能收的最大段 */
+export function mssOption(tcp) {
+  const header = (tcp[12] >> 4) * 4;
+  for (let at = 20; at < header;) {
+    const kind = tcp[at];
+    if (kind === 0) break;
+    if (kind === 1) { at++; continue; }
+    if (kind === 2 && tcp[at + 1] === 4) return tcp.readUInt16BE(at + 2);
+    at += Math.max(2, tcp[at + 1]);
+  }
+  return null;
+}
+
+export function arpReply(request, requestFrame, hostMac) {
+  const out = Buffer.alloc(42);
+  requestFrame.copy(out, 0, 6, 12); hostMac.copy(out, 6); out.writeUInt16BE(ETH.ARP, 12);
+  requestFrame.copy(out, 14, 14, 20); out.writeUInt16BE(2, 20);
+  hostMac.copy(out, 22); request.targetIp.copy(out, 28);
+  requestFrame.copy(out, 32, 22, 28); request.senderIp.copy(out, 38);
+  return out;
+}
+
+export function ipv4Frame({ dstMac, srcMac, src, dst, proto, payload }) {
+  const header = Buffer.alloc(IP_HEADER);
+  header[0] = 0x45; header.writeUInt16BE(IP_HEADER + payload.length, 2); header[8] = 64; header[9] = proto;
+  src.copy(header, 12); dst.copy(header, 16);
+  header.writeUInt16BE(checksum(header), 10);
+  const eth = Buffer.alloc(ETH_HEADER);
+  dstMac.copy(eth, 0); srcMac.copy(eth, 6); eth.writeUInt16BE(ETH.IP, 12);
+  return Buffer.concat([eth, header, payload]);
+}
+
+export function udpPayload({ src, dst, srcPort, dstPort, data }) {
+  const segment = Buffer.alloc(UDP_HEADER + data.length);
+  segment.writeUInt16BE(srcPort, 0); segment.writeUInt16BE(dstPort, 2); segment.writeUInt16BE(segment.length, 4);
+  data.copy(segment, UDP_HEADER);
+  segment.writeUInt16BE(transportChecksum(src, dst, PROTO.UDP, segment), 6);
+  return segment;
+}
+
+/* window 是本端通告的接收窗口（缺省 8192，虚拟主机一直用这个值）；mss 给出时在头里带 MSS 选项（kind 2，长度 4，RFC 9293 §3.2；只在 SYN 上有意义） */
+export function tcpPayload({ src, dst, srcPort, dstPort, seq, ack, flags, data = Buffer.alloc(0), window = 8192, mss = null }) {
+  const header = TCP_HEADER + (mss === null ? 0 : 4);
+  const segment = Buffer.alloc(header + data.length);
+  segment.writeUInt16BE(srcPort, 0); segment.writeUInt16BE(dstPort, 2);
+  segment.writeUInt32BE(seq >>> 0, 4); segment.writeUInt32BE(ack >>> 0, 8);
+  segment[12] = (header / 4) << 4; segment[13] = flags; segment.writeUInt16BE(window, 14);
+  if (mss !== null) { segment[20] = 2; segment[21] = 4; segment.writeUInt16BE(mss, 22); }
+  data.copy(segment, header);
+  segment.writeUInt16BE(transportChecksum(src, dst, PROTO.TCP, segment), 16);
+  return segment;
+}
+
+/* ARP 请求 / 应答（RFC 826，以太网 + IPv4）：op 1 请求（目标 MAC 全 0、以太网广播），op 2 应答（发给 targetMac）；发送方地址与目标地址相同的请求是免费 ARP 宣告（RFC 5227 §3） */
+export function arpFrame({ op, senderMac, senderIp, targetMac = Buffer.alloc(6), targetIp }) {
+  const out = Buffer.alloc(42);
+  (op === 1 ? Buffer.alloc(6, 0xff) : targetMac).copy(out, 0); senderMac.copy(out, 6); out.writeUInt16BE(ETH.ARP, 12);
+  out.writeUInt16BE(1, 14); out.writeUInt16BE(ETH.IP, 16); out[18] = 6; out[19] = 4; out.writeUInt16BE(op, 20);
+  senderMac.copy(out, 22); senderIp.copy(out, 28); targetMac.copy(out, 32); targetIp.copy(out, 38);
+  return out;
+}
+/* parseFrame 只取 ARP 的 op 与两个 IP；站点回应答时还要发送方 MAC */
+export const arpSenderMac = (frame) => frame.subarray(22, 28);
+
+/* ICMP 回显请求（RFC 792 type 8）：标识、序号与数据由调用方给出 */
+export function icmpEchoRequest({ id, seq, data = Buffer.alloc(0) }) {
+  const out = Buffer.alloc(8 + data.length);
+  out[0] = 8; out.writeUInt16BE(id, 4); out.writeUInt16BE(seq, 6); data.copy(out, 8);
+  out.writeUInt16BE(checksum(out), 2);
+  return out;
+}
+
+export function icmpEchoReply(payload) {
+  const out = Buffer.from(payload);
+  out[0] = 0; out.writeUInt16BE(0, 2);
+  out.writeUInt16BE(checksum(out), 2);
+  return out;
+}
+
+function dnsName(query) {
+  const labels = [];
+  for (let at = 12; query[at]; at += query[at] + 1) labels.push(query.subarray(at + 1, at + 1 + query[at]).toString());
+  return labels.join('.');
+}
+
+/* 标准递归查询（RFC 1035 §4.1：头 12 字节，RD = 1，一个问题，QTYPE A、QCLASS IN） */
+export function dnsQuery(id, name) {
+  const labels = name.split('.').filter(Boolean).map((l) => Buffer.concat([Buffer.from([Buffer.byteLength(l)]), Buffer.from(l)]));
+  const header = Buffer.alloc(12);
+  header.writeUInt16BE(id, 0); header[2] = 0x01; header.writeUInt16BE(1, 4);
+  return Buffer.concat([header, ...labels, Buffer.from([0, 0, 1, 0, 1])]);
+}
+
+/* 应答 → {id, rcode, address}：address 是答案段里第一条 A 记录（IN）的地址，没有为 null；名字按 §4.1.4 压缩指针跳过 */
+export function dnsReply(reply) {
+  if (reply.length < 12) return null;
+  const skipName = (at) => { while (at < reply.length) { const n = reply[at]; if (n === 0) return at + 1; if ((n & 0xc0) === 0xc0) return at + 2; at += n + 1; } return reply.length; };
+  const id = reply.readUInt16BE(0); const rcode = reply[3] & 0x0f;
+  let at = 12;
+  for (let q = 0; q < reply.readUInt16BE(4); q++) at = skipName(at) + 4;
+  for (let a = 0; a < reply.readUInt16BE(6) && at + 10 <= reply.length; a++) {
+    at = skipName(at);
+    const type = reply.readUInt16BE(at); const klass = reply.readUInt16BE(at + 2); const len = reply.readUInt16BE(at + 8); at += 10;
+    if (type === 1 && klass === 1 && len === 4 && at + 4 <= reply.length) return { id, rcode, address: ipText(reply.subarray(at, at + 4)) };
+    at += len;
+  }
+  return { id, rcode, address: null };
+}
+
+/* 只回 A 记录：lookup(name) 给出地址就作答，没有就 NXDOMAIN；响应直接复用问题段 */
+export function dnsAnswer(query, lookup) {
+  const name = dnsName(query); const address = lookup(name);
+  let end = 12;
+  while (query[end]) end += query[end] + 1;
+  const question = query.subarray(12, end + 5);
+  const header = Buffer.alloc(12);
+  query.copy(header, 0, 0, 2); header[2] = 0x81; header[3] = address ? 0x80 : 0x83; header.writeUInt16BE(1, 4); header.writeUInt16BE(address ? 1 : 0, 6);
+  if (!address) return { name, answer: null, reply: Buffer.concat([header, question]) };
+  const record = Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, ...ipBytes(address)]);
+  return { name, answer: address, reply: Buffer.concat([header, question, record]) };
+}
+
+
+
+/* ------------------------------------------------------------------ *
+ *  NTP（RFC 5905）：48 字节头；时间戳 = 1900-01-01 起的秒（32 位）+ 2^-32 秒的小数（32 位）
+ * ------------------------------------------------------------------ */
+const NTP_HEADER = 48;
+const NTP_EPOCH_OFFSET_S = 2208988800n; // 1900-01-01 → 1970-01-01
+export const NTP_MODE = { CLIENT: 3, SERVER: 4 };
+
+/** Unix 微秒 → 8 字节 NTP 时间戳；整数运算，同一输入永远同一字节。 */
+export function ntpTimestamp(utcUs) {
+  const us = BigInt(Math.round(utcUs));
+  const out = Buffer.alloc(8);
+  out.writeUInt32BE(Number((us / 1_000_000n + NTP_EPOCH_OFFSET_S) & 0xffffffffn), 0);
+  out.writeUInt32BE(Number(((us % 1_000_000n) << 32n) / 1_000_000n), 4);
+  return out;
+}
+
+export const parseNtp = (data) => (data.length >= NTP_HEADER ? { version: (data[0] >> 3) & 7, mode: data[0] & 7, poll: data[2], transmit: data.subarray(40, 48) } : null);
+
+/**
+ * 客户端模式请求 → 服务器模式应答（RFC 5905 §7.3）：版本号照抄请求，层级 1（主参考源，refid 4 字节 ASCII "SIM"），
+ * origin = 请求的 transmit（客户端据此认出是自己那一问），reference = receive = transmit = utcUs（应答在同一仿真时刻发出）。
+ * 不是客户端模式的报文返回 null（不作答）。
+ */
+export function ntpReply(request, utcUs) {
+  const q = parseNtp(request);
+  if (!q || q.mode !== NTP_MODE.CLIENT) return null;
+  const out = Buffer.alloc(NTP_HEADER);
+  const now = ntpTimestamp(utcUs);
+  out[0] = (q.version << 3) | NTP_MODE.SERVER; out[1] = 1; out[2] = q.poll; out.writeInt8(-20, 3); // 精度 2^-20 s ≈ 1 µs
+  out.write('SIM', 12, 'latin1');
+  now.copy(out, 16); q.transmit.copy(out, 24); now.copy(out, 32); now.copy(out, 40);
+  return out;
+}
+
+/* ------------------------------------------------------------------ *
+ *  TLS：只认出 ClientHello 并取 SNI，不做任何 TLS 应答
+ * ------------------------------------------------------------------ */
+const TLS_HANDSHAKE = 0x16;
+const CLIENT_HELLO = 1;
+const SNI_EXTENSION = 0;
+
+/**
+ * 字节流开头不是 TLS 握手记录里的 ClientHello 时返回 null；记录还没收全时 {complete: false}；
+ * 收全后 {complete: true, sni}（server_name 扩展里的主机名，没带时为 null）。
+ * 判定只看已经到达的字节：记录类型（第 1 字节）、主版本 3（第 2 字节）、握手类型（第 6 字节）。不足 6 字节而已到的字节都相符时仍可能是 ClientHello，返回 {complete: false}。
+ */
+export function tlsClientHello(bytes) {
+  if (bytes[0] !== TLS_HANDSHAKE || (bytes.length > 1 && bytes[1] !== 3) || (bytes.length > 5 && bytes[5] !== CLIENT_HELLO)) return null;
+  if (bytes.length < 6) return { complete: false };
+  const end = 5 + bytes.readUInt16BE(3);
+  if (bytes.length < end) return { complete: false };
+  let at = 5 + 4 + 2 + 32; // 记录头 5、握手头 4、版本 2、random 32
+  const skip = (lenBytes) => { if (at + lenBytes > end) return false; at += lenBytes + bytes.readUIntBE(at, lenBytes); return at <= end; };
+  if (!skip(1) || !skip(2) || !skip(1) || at + 2 > end) return { complete: true, sni: null }; // session id、cipher suites、compression methods
+  const extEnd = Math.min(end, at + 2 + bytes.readUInt16BE(at)); at += 2;
+  while (at + 4 <= extEnd) {
+    const type = bytes.readUInt16BE(at); const len = bytes.readUInt16BE(at + 2); at += 4;
+    /* server_name_list：列表长度 2、名字类型 1（0 = host_name）、名字长度 2、名字 */
+    if (type === SNI_EXTENSION && at + 5 <= extEnd && bytes[at + 2] === 0) return { complete: true, sni: bytes.toString('latin1', at + 5, Math.min(extEnd, at + 5 + bytes.readUInt16BE(at + 3))) };
+    at += len;
+  }
+  return { complete: true, sni: null };
+}
+
+/* ------------------------------------------------------------------ *
+ *  客户端先说话的协议：从连接上的首段字节认出固件在说什么
+ * ------------------------------------------------------------------ */
+/* RFC 9110 §5.6.2 的 tchar（token 字符） */
+const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const SP = 0x20;
+
+/**
+ * 字节流开头与 HTTP/1.1 请求行（RFC 9112 §3：method SP request-target SP HTTP-version）相符：method 是 token、后接空格；
+ * 空格还没到时已到的字节全是 tchar 也算相符（请求行可能被分段）。
+ */
+/* HTTP 请求头里要求的协议升级（RFC 9110 §7.8 Upgrade 头，取第一个协议名、小写；没有为 null）：只看已收齐的请求头 */
+export function httpUpgrade(head) {
+  const text = head.toString('latin1');
+  const end = text.indexOf('\r\n\r\n');
+  const m = /\r\nupgrade:[ \t]*([^\r\n,/ \t]+)/i.exec(end < 0 ? text : text.slice(0, end + 2));
+  return m ? m[1].toLowerCase() : null;
+}
+
+export function httpRequestStart(bytes) {
+  const space = bytes.indexOf(SP);
+  return TOKEN.test(bytes.toString('latin1', 0, space < 0 ? bytes.length : space));
+}
+
+const MQTT_CONNECT = 0x10; // 控制报文类型 1（CONNECT），低 4 位标志必须为 0
+const MQTT_LENGTH_BYTES = 4; // 剩余长度变长编码最多 4 字节
+/* 协议名 → 合法的协议级别：MQTT 3.1.1（§3.1.2.1–2，级别 4）与 MQTT 5.0（级别 5）用 "MQTT"；MQTT 3.1 用 "MQIsdp"（级别 3） */
+const MQTT_LEVELS = { MQTT: [4, 5], MQIsdp: [3] };
+
+/* MQTT CONNECT：固定头首字节 0x10、剩余长度（1–4 字节，最高位是续位）、可变头开头的协议名（2 字节长度 + 名字）与协议级别都对上才算 */
+export function mqttConnect(bytes) {
+  let at = 1;
+  while (at < bytes.length && at <= MQTT_LENGTH_BYTES && bytes[at] & 0x80) at++;
+  if (bytes[0] !== MQTT_CONNECT || at > MQTT_LENGTH_BYTES || at + 3 > bytes.length) return false;
+  const nameAt = at + 3; const nameEnd = nameAt + bytes.readUInt16BE(at + 1);
+  if (nameEnd >= bytes.length) return false;
+  const name = bytes.toString('latin1', nameAt, nameEnd);
+  return Object.hasOwn(MQTT_LEVELS, name) && MQTT_LEVELS[name].includes(bytes[nameEnd]);
+}
+
+/* 能从首段字节确定认出的协议；认不出返回 null，不猜 */
+const RECOGNIZERS = [['mqtt', mqttConnect]];
+export const clientProtocol = (bytes) => RECOGNIZERS.find(([, is]) => is(bytes))?.[0] ?? null;

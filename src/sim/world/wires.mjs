@@ -1,0 +1,148 @@
+/**
+ * [INPUT]: 依赖 core/errors，./bus 的 SpiBus/UartLink，McuPort。
+ * [OUTPUT]: 对外提供 i2cFor、spiFor(port, sck, mosi?)、uartFor：把一组引脚解析成设备可用的总线（SPI 按 SCK 归属，MOSI 可选）；端口提供 watchI2cPins 时，I2C 引脚对同时按电平解码（world/i2c-pins）。
+ * [POS]: sim/world 的接线层；硬件外设走事务，同一组引脚上的位翻转（shiftOut、SoftwareSerial、软件 SPI）走位流解码并汇入同一条总线，设备不区分两者；
+ *        位流 SPI 按外设逐个解码（自己的片选、MOSI 脚与数据手册的时钟相位），声明了 next() 的外设在 MISO 脚上逐位驱动。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import { fail, EXIT } from '../../core/errors.mjs';
+import { SpiBus, UartLink } from './bus.mjs';
+
+export function i2cFor(port, sda, scl) {
+  const bus = port.i2cBus(sda, scl);
+  if (!bus) {
+    throw fail('SIM_BUS_UNSUPPORTED', `${sda}/${scl} are not a hardware I2C pair on this ${port.engine} target`, {
+      exit: EXIT.USAGE, fix: 'wire the device to the board\'s hardware SDA/SCL pins',
+    });
+  }
+  /* 引擎声明了引脚级 I2C（固件会绕开外设直接翻这对引脚，如 arduino-pico 的零长度探测）时，同一条总线也按电平解码 */
+  port.watchI2cPins?.(sda, scl, bus);
+  return bus;
+}
+
+/* 位流 SPI：固件直接翻 SCK（软件 SPI、shiftOut）时按外设逐个解码，每个外设看自己的片选与自己的 MOSI 脚（没接为 null）。
+ * 外设声明了时钟相位 clock {cpha, cpol: 0 | 1 | 'auto'}（数据手册的移出 / 采样边沿；'auto' = 片选有效时 SCK 的电平即空闲电平）时按它的边沿工作：
+ *   前沿 = 离开空闲电平的边沿、后沿 = 回到空闲电平的边沿；CPHA 0：片选有效即移出第一位，前沿采样、每个后沿移出下一位；CPHA 1：每个前沿移出下一位、后沿采样。
+ *   一个时钟周期 = 前沿 + 随后的后沿：片选有效时 SCK 停在非空闲电平（上一笔留下的），它回到空闲电平的那个边沿前面没有前沿，不算周期，不移位不采样
+ *   （Adafruit MAX6675 库每次读完把 SCK 留在高电平，下一次读的第一个 SCK 下降沿不让 MAX6675 丢掉 D15）。
+ *   外设带 next()（下一个要移出的字节，undefined = 不驱动；{value, hiz} 的 hiz 位高阻）且接了 miso 时，MISO 按位驱动到它的脚上，片选释放时放开。
+ * 没有声明时钟相位的外设照旧：上升沿采样 MOSI（模式 0 与模式 3 共用），不驱动 MISO（字节层的应答到不了位翻转的固件）。
+ * 满 8 位交给外设的 byte(mosi, null)；seen 的 MISO 是外设自己 miso 脚在采样边沿的电平（没接或悬空为 null）。 */
+function attachBitstream(port, bus, sck) {
+  const state = new Map();
+  const fresh = () => ({ bits: 0, mosi: 0, miso: 0, misoKnown: true, out: null, outBit: 0, driving: false, cpol: null, lead: false });
+  const drive = (peer, s, level) => { s.driving = level !== null; peer.bits.drive(level); };
+  /* 移出 s.outBit 位；位 0 是一个新字节，先向外设要它 */
+  const emit = (peer, s) => {
+    if (s.outBit === 0) {
+      const next = peer.bits.next();
+      s.out = next === undefined ? null : typeof next === 'number' ? { value: next, hiz: 0 } : { value: next.value, hiz: next.hiz ?? 0 };
+    }
+    const mask = 0x80 >> s.outBit;
+    const level = s.out === null || (s.out.hiz & mask) ? null : (s.out.value & mask ? 1 : 0);
+    if (level !== null || s.driving) drive(peer, s, level);
+  };
+  const advance = (peer, s) => { if (!peer.bits.next) return; s.outBit = (s.outBit + 1) % 8; emit(peer, s); };
+  const sample = (peer, s) => {
+    s.mosi = (s.mosi << 1) | (peer.bits.mosi() === 1 ? 1 : 0);
+    const line = peer.bits.miso();
+    if (line === 0 || line === 1) s.miso = (s.miso << 1) | line; else s.misoKnown = false;
+    if (++s.bits < 8) return;
+    const mosi = peer.bits.mosi() === undefined ? null : s.mosi & 0xff;
+    const miso = s.misoKnown ? s.miso & 0xff : null;
+    Object.assign(s, { bits: 0, mosi: 0, miso: 0, misoKnown: true });
+    peer.byte(mosi, null);
+    peer.seen?.(mosi, miso, null);
+  };
+  bus.bitstream = {
+    select(peer, on) {
+      const was = state.get(peer);
+      const s = fresh();
+      state.set(peer, s);
+      /* 片选释放：输出高阻 */
+      if (!on) { if (was?.driving) drive(peer, s, null); return; }
+      const clock = peer.bits.clock;
+      if (!clock) return;
+      s.cpol = clock.cpol === 'auto' ? (port.level(sck) === 1 ? 1 : 0) : clock.cpol;
+      /* CPHA 0 片选有效即移出第一位；CPHA 1 等第一个前沿 */
+      if (clock.cpha === 0) { if (peer.bits.next) emit(peer, s); } else s.outBit = 7;
+    },
+  };
+  port.onPin(sck, (level) => {
+    if (level !== 0 && level !== 1) return;
+    for (const peer of bus.peers) {
+      if (!peer.selected()) continue;
+      if (!state.has(peer)) state.set(peer, fresh());
+      const s = state.get(peer);
+      const clock = peer.bits.clock;
+      if (!clock) { if (level === 1) sample(peer, s); continue; }
+      /* 没有片选的外设：第一个边沿之前的电平就是空闲电平 */
+      if (s.cpol === null) { s.cpol = clock.cpol === 'auto' ? 1 - level : clock.cpol; if (clock.cpha === 1) s.outBit = 7; else if (peer.bits.next) emit(peer, s); }
+      const leading = level !== s.cpol;
+      if (!leading && !s.lead) continue;
+      s.lead = leading;
+      if (clock.cpha === 0) { if (leading) sample(peer, s); else advance(peer, s); } else if (leading) advance(peer, s); else sample(peer, s);
+    }
+  });
+}
+
+/* SPI 总线按时钟线归属：引擎声明这根 SCK（与给出的 MOSI，若接了）属于某个硬件外设实例就用它的总线，否则是只走位流的软件总线；
+ * 同一根 SCK 上的器件共用一条总线，各自的 MOSI 脚只决定它听到什么（没接 MOSI 的只读器件照样挂得上） */
+export function spiFor(port, sck, mosi) {
+  port.softSpi ??= new Map();
+  const hardware = port.spiBus(sck, mosi);
+  const key = hardware ?? `soft|${sck}`;
+  const known = port.softSpi.get(key);
+  if (known) return known;
+  const bus = hardware ?? new SpiBus();
+  attachBitstream(port, bus, sck);
+  port.softSpi.set(key, bus);
+  return bus;
+}
+
+/* 位流 UART（8N1）：起始位下降沿后 1.5 位处采样第一位，MCU 接收脚空闲为高。
+ * 交付时刻与硬件 USART 相同（./bus.mjs 的约定）：字节在停止位结束时（起始位 + 10 位）到达外设，fromMcu 带起始位时刻。
+ * 起始位检测在停止位中点采样之后重新打开：ATmega328P 数据手册（DS40002061B §20.8.2 Asynchronous Data Recovery，Atmel 8025 §17.8.2 同文）
+ * “A new high to low transition indicating the start bit of a new frame can come right after the last of the bits used for majority voting”，
+ * 所以停止位略短的位翻转发送器（SoftwareSerial 的 tunedDelay 取整）背靠背发的下一个字节不会丢；上一个字节仍在它自己的停止位结束时交付 */
+function softUart(port, tx, rx) {
+  const link = new UartLink((us, fn) => port.after(us, fn), port);
+  port.drive(rx, 1);
+  link.feed = (byte) => { sendFrame(port, rx, byte, link.byteUs / 10); return true; };
+  /* 只发不收的外设（uart-event：只接了模块 TX → MCU RX）：MCU TX 没接，没有要采样的位流 */
+  if (tx === undefined) return link;
+  /* sampling：正在采样一帧（起始位检测关闭）；inFlight：起始位已上线、还没交付的字节数——外设据此知道 MCU 正在发（应答时刻规则，devices/reply.mjs） */
+  let sampling = false; let inFlight = 0;
+  link.mcuSending = () => inFlight > 0;
+  port.onPin(tx, (level, us) => {
+    if (level !== 0 || sampling) return;
+    sampling = true; inFlight++;
+    const startUs = us ?? port.nowUs();
+    sampleFrame(port, tx, startUs, link.byteUs / 10, () => { sampling = false; }, (byte) => { inFlight--; link.fromMcu(byte, startUs); });
+  });
+  return link;
+}
+
+function sendFrame(port, rx, byte, bitUs) {
+  const bits = [0, ...Array.from({ length: 8 }, (_, i) => (byte >> i) & 1), 1];
+  bits.forEach((bit, i) => port.after(i * bitUs, () => port.drive(rx, bit)));
+}
+
+/* 位中点采样（起始位 + 1.5 … 8.5 位），停止位中点（9.5 位）采样完 sampled()，停止位结束（10 位）delivered(byte)；全部按起始位的绝对时刻排 */
+function sampleFrame(port, tx, startUs, bitUs, sampled, delivered) {
+  let byte = 0;
+  for (let i = 0; i < 8; i++) {
+    port.at(startUs + bitUs * (1.5 + i), () => { byte |= (port.level(tx) === 1 ? 1 : 0) << i; });
+  }
+  port.at(startUs + bitUs * 9.5, sampled);
+  port.at(startUs + bitUs * 10, () => delivered(byte));
+}
+
+export function uartFor(port, tx, rx) {
+  port.softUarts ??= new Map();
+  const key = `${tx}|${rx}`;
+  const hardware = port.uartLink(tx, rx);
+  if (hardware) return hardware;
+  if (!port.softUarts.has(key)) port.softUarts.set(key, softUart(port, tx, rx));
+  return port.softUarts.get(key);
+}

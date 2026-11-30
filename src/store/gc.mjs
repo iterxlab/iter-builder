@@ -1,0 +1,259 @@
+/**
+ * [INPUT]: 依赖 core/config 的 dirs，core/fsx 的 rmrf，./install 的 dependedTools，node:fs。
+ * [OUTPUT]: 对外提供 collectGarbage(ctx, {all}) → {freedBytes, removed[]}、trimCaches(ctx, {limit, now, writtenBy}) → {totalBytes, freedBytes, removed[]}（全局目标文件 + 依赖发现缓存 + 缺省位置的构建目录按最近最少使用淘汰到容量上限；
+ *           writtenBy = 调用方缓存写入全部结束的时刻：同一进程里同一缓存与上限的淘汰正在进行、且在它之后才开始扫描时直接共用那一次的结果）、
+ *           buildDirLock(dir)（构建目录唯一的锁路径 <dir>.lock）、useBuildDir(env, dir) → release()（仿真运行期间读用 cache/builds/<键>：占用中不被淘汰或 gc 移走；别处的目录不管）、USE_GRACE_MS。
+ * [POS]: store 的空间回收；清理可再生的缓存（构建目录、全局 core 缓存、目标文件缓存与依赖发现缓存、残留下载与已不存在进程留下的解包暂存——平台/工具与库存储里的都算）与被取代的工具版本，已装平台与已发布的库版本永不触碰。
+ *        容量上限（cfg.cacheLimit，ITERB_CACHE_LIMIT / config.json 的 cacheLimit，缺省 2 GiB）：淘汰单位是缓存键目录（cache/objects 与 cache/discovery 下的 <xx>/<键>）与缺省位置的构建目录（cache/builds/<键>），
+ *        读者与发布者先 core/fsx 的 touch（修改时间 = 最近使用），淘汰从最久未用的开始，USE_GRACE_MS 之内用过的不动；先改名到 .evict-* 再核对修改时间，
+ *        改名前一刻被用过的还原，正被打开的（Windows 上改名失败）跳过；构建目录的唯一互斥是 <键>.lock（buildDirLock）：构建整次持有，淘汰不等待地拿、拿不到就跳过，
+ *        仿真读用在同一把锁下登记占用标记，构建中与占用中的目录多久都不动。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import { randomBytes } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { dirs } from '../core/config.mjs';
+import { processAlive, rmrf, touch, withLock } from '../core/fsx.mjs';
+import { dependedTools } from './install.mjs';
+
+async function sizeOf(p) {
+  const st = await fs.lstat(p).catch(() => null);
+  if (!st) return 0;
+  if (!st.isDirectory()) return st.size;
+  const names = await fs.readdir(p).catch(() => []);
+  let total = 0;
+  for (const n of names) total += await sizeOf(path.join(p, n));
+  return total;
+}
+
+/* 解包中断留下的 <dir>.extract-<pid> 暂存：只收已不存在的进程留下的，正在解包的进程的暂存不动 */
+async function staleStaging(root, depth = 4) {
+  if (depth < 0) return [];
+  const out = [];
+  for (const e of await fs.readdir(root, { withFileTypes: true }).catch(() => [])) {
+    const p = path.join(root, e.name);
+    const staging = /\.extract-(\d+)$/.exec(e.name);
+    if (staging) { if (!processAlive(Number(staging[1]))) out.push(p); }
+    else if (e.isDirectory()) out.push(...(await staleStaging(p, depth - 1)));
+  }
+  return out;
+}
+
+/* 被取代的工具版本：已装平台依赖同名工具、却没有一个依赖这个版本（如删掉 esp32@3.3.12 后留下的 esp32-libs/3.3.12）。
+ * 只看自家根；没有任何平台依赖的工具（仿真引擎、按名引用的工具）一律不动 */
+async function supersededTools(ctx, root) {
+  const deps = await dependedTools(ctx); const out = [];
+  for (const packager of await fs.readdir(root).catch(() => [])) {
+    for (const name of await fs.readdir(path.join(root, packager, 'tools')).catch(() => [])) {
+      const wanted = deps.get(`${packager}:${name}`);
+      if (!wanted) continue;
+      for (const v of await fs.readdir(path.join(root, packager, 'tools', name)).catch(() => [])) if (!wanted.has(v)) out.push(path.join(root, packager, 'tools', name, v));
+    }
+  }
+  return out;
+}
+
+/** 默认清构建目录（正在用的除外）与残留，并把全局缓存淘汰到容量上限；--all 额外清全局 core 缓存、目标文件缓存、依赖发现缓存与下载缓存。 */
+export async function collectGarbage(ctx, { all = false } = {}) {
+  const d = dirs(ctx.env);
+  const targets = [...(await staleStaging(d.packages)), ...(await staleStaging(d.libraries, 2)), ...(await supersededTools(ctx, d.packages))];
+  if (all) targets.push(path.join(d.cache, 'core'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
+  targets.push(...(await staleEvictions(d.cache)), ...(await staleUseMarkers(d.cache)));
+  let freedBytes = 0;
+  for (const t of targets) { freedBytes += await sizeOf(t); await rmrf(t); }
+  const removed = [...targets, ...(await releaseStaleBuildLocks(d.cache))];
+  /* 构建目录：gc 显式清理，不看最近使用；正在构建（持有 <buildDir>.lock）或被仿真占用的不动 */
+  for (const u of await buildDirs(d.cache)) {
+    if (!(await evictBuild(u, { anyAge: true }))) continue;
+    freedBytes += u.size; removed.push(u.dir);
+  }
+  const trimmed = all ? null : await trimCaches(ctx);
+  return { freedBytes: freedBytes + (trimmed?.freedBytes ?? 0), removed: [...removed, ...(trimmed?.removed ?? [])] };
+}
+
+/* ------------------------------------------------------------------ *
+ *  全局缓存的容量上限：目标文件缓存、依赖发现缓存与缺省位置的构建目录（cache/builds/<键>）合计，按最近最少使用淘汰。
+ *  - 单位是缓存键目录（同一编译单元 / 同一源文件的全部条目；构建目录则是整个 <键> 目录），它的修改时间就是最近使用时间：
+ *    查缓存（objcache.lookup、discover 的全局查找）与发布条目之前都先 touch（core/fsx）；构建与仿真占用构建目录时（useBuildDir）开始与结束各 touch 一次；
+ *  - 构建目录按 sketch 路径分键：临时目录里的 sketch 每次都是新键，不计入上限就只增不减；
+ *    每个构建目录只有一把锁 <键>.lock（buildDirLock）：构建整次持有它；淘汰与 gc 不等待地拿它（拿不到 = 正在构建，跳过），
+ *    在锁内核对仿真占用标记（同级的 .use-<键>-<pid>-*，进程还在）与修改时间后才改名；仿真运行在同一把锁下登记标记。
+ *    所以一个构建目录要么在构建 / 占用开始前已被移走（构建从空目录开始），要么整个构建 / 占用期间都在；
+ *  - 合计超过上限时从最久未用的键目录删起，删到不超过为止；USE_GRACE_MS 之内用过的不删（本次构建刚用的、别的构建正在读或发布的），
+ *    所以合计可以暂时超出上限；
+ *  - 删除先把键目录改名为同级的 .evict-<pid>-<随机>（读者与发布者都不看点开头的名字），再看修改时间：改名前一刻被 touch 过就改回去；
+ *    Windows 上有文件正被打开时改名失败，跳过。之后才整目录删除。改名后才来的读者找不到这个键，按未命中照常编译。
+ * ------------------------------------------------------------------ */
+const LRU_CACHES = ['objects', 'discovery'];
+const BUILDS = 'builds';
+/** 构建目录的锁：build / buildCmake 整次构建持有（同一目录的并行构建排队），容量淘汰与 gc 移走目录、仿真运行登记占用也都在它下面——一个目录只有这一把锁 */
+export const buildDirLock = (dir) => `${path.resolve(dir)}.lock`;
+/* 构建目录旁的非目录项：锁 <键>.lock（及回收互斥 <键>.lock.reclaim）不是构建目录 */
+const LOCK_NAME = /\.lock(?:\.reclaim)?$/;
+/* 占用标记：cache/builds/.use-<键>-<pid>-<随机>（点开头：不是构建目录，也不进淘汰扫描） */
+const USE_MARKER = /^\.use-(.+)-(\d+)-[0-9a-f]+$/;
+/** 最近这么久之内用过的键目录不淘汰：远长于一次查找 / 发布本身（毫秒级），覆盖时钟与文件系统时间戳粒度 */
+export const USE_GRACE_MS = 10 * 60 * 1000;
+
+async function keyDirs(root) {
+  const out = [];
+  for (const shard of await fs.readdir(root).catch(() => [])) {
+    if (shard.startsWith('.')) continue;
+    for (const key of await fs.readdir(path.join(root, shard)).catch(() => [])) {
+      if (key.startsWith('.')) continue;
+      const dir = path.join(root, shard, key);
+      const st = await fs.stat(dir).catch(() => null);
+      if (st?.isDirectory()) out.push({ dir, used: st.mtimeMs, size: await sizeOf(dir) });
+    }
+  }
+  return out;
+}
+
+/* 改名到 .evict-* 之后再核对：改名前被 touch 过（正在用）就改回 */
+async function evictKey({ dir, used }) {
+  const trash = path.join(path.dirname(dir), `.evict-${process.pid}-${randomBytes(4).toString('hex')}`);
+  try { await fs.rename(dir, trash); } catch { return false; } // 正被打开（Windows）、已被别的构建删掉或改名
+  const st = await fs.stat(trash).catch(() => null);
+  if (st && st.mtimeMs !== used) {
+    await fs.rename(trash, dir).catch(() => {}); // 还原失败（同名键目录已被重新建出）：留给 staleEvictions 收走
+    return false;
+  }
+  await rmrf(trash);
+  return true;
+}
+
+/* 缺省位置的构建目录：cache/builds 下每个 <键> 目录一个单位 */
+async function buildDirs(cache) {
+  const root = path.join(cache, BUILDS); const out = [];
+  for (const key of await fs.readdir(root).catch(() => [])) {
+    if (key.startsWith('.') || LOCK_NAME.test(key)) continue;
+    const dir = path.join(root, key);
+    const st = await fs.stat(dir).catch(() => null);
+    if (st?.isDirectory()) out.push({ dir, used: st.mtimeMs, size: await sizeOf(dir), build: true });
+  }
+  return out;
+}
+
+/* 构建目录正被占用：有进程还在的 .use-<键>-<pid>-* 标记 */
+async function buildInUse(root, key) {
+  for (const name of await fs.readdir(root).catch(() => [])) {
+    const m = USE_MARKER.exec(name);
+    if (m && m[1] === key && processAlive(Number(m[2]))) return true;
+  }
+  return false;
+}
+
+/* 淘汰一个构建目录：拿这个目录的锁（不等：正在构建的持有它，跳过），锁内核对“没有仿真占用、扫描之后没被用过”（anyAge：gc 显式清理，不看修改时间）再改名，锁外删除。
+ * 持有者进程已不在的锁由 withLock 当场回收 */
+async function evictBuild({ dir, used }, { anyAge = false } = {}) {
+  const root = path.dirname(dir);
+  const trash = path.join(root, `.evict-${process.pid}-${randomBytes(4).toString('hex')}`);
+  const moved = await withLock(buildDirLock(dir), async () => {
+    if (await buildInUse(root, path.basename(dir))) return false;
+    const st = await fs.stat(dir).catch(() => null);
+    if (!st || (!anyAge && st.mtimeMs !== used)) return false;
+    return fs.rename(dir, trash).then(() => true, () => false); // 有文件正被打开（Windows）：跳过
+  }, { waitMs: 0 }).catch((e) => { if (e.code === 'STORE_LOCK_BUSY') return false; throw e; }); // 正在构建：这个目录这次不淘汰
+  if (moved) await rmrf(trash);
+  return moved;
+}
+
+/**
+ * 读用一个构建目录（仿真运行读固件期间；构建本身持有目录锁，不用这个）：只管缺省位置 cache/builds/<键>（别处的目录由调用方自己管理，返回空操作）。
+ * 在目录锁下留一个占用标记（与正在进行的构建只在登记这一刻互斥，读用期间同一目录照常可以重建），占用期间容量淘汰与 gc 都不动它；
+ * 开始与结束各 touch 一次（最近使用 = 结束时刻，之后 USE_GRACE_MS 内也不淘汰）。
+ * @returns {Promise<() => Promise<void>>} 结束占用
+ */
+export async function useBuildDir(env, dir, { signal } = {}) {
+  const root = path.join(dirs(env).cache, BUILDS);
+  const abs = path.resolve(dir);
+  if (path.dirname(abs) !== path.resolve(root)) return async () => {};
+  const marker = path.join(root, `.use-${path.basename(abs)}-${process.pid}-${randomBytes(4).toString('hex')}`);
+  await withLock(buildDirLock(abs), async () => {
+    await fs.writeFile(marker, '');
+    await touch(abs);
+  }, { signal, waitMs: 60 * 60_000, fix: `another iterb is building into ${abs}; wait for it, or stop it and retry` });
+  return async () => { await touch(abs); await rmrf(marker); };
+}
+
+/** 构建目录已不在、持有者进程也已不在的锁 <键>.lock（构建中途被杀；目录还在的由淘汰 / 下一个构建拿锁时回收）。
+ *  不直接删锁目录：经 withLock 不等待地拿一次——它在 .reclaim 互斥里核对持有者确已不在才回收，再拿到、释放（删除）；
+ *  这期间被别的进程重新拿到的锁（持有者活着）拿不到，原样留下 */
+async function releaseStaleBuildLocks(cache) {
+  const root = path.join(cache, BUILDS); const out = [];
+  for (const name of await fs.readdir(root).catch(() => [])) {
+    if (!name.endsWith('.lock')) continue;
+    const dir = path.join(root, name.slice(0, -'.lock'.length));
+    if (await fs.stat(dir).then(() => true, () => false)) continue;
+    /* 只碰记得到持有者、持有者在本机且已不在的：刚 mkdir 还没写 owner.json 的锁正被拿着 */
+    const owner = await fs.readFile(path.join(root, name, 'owner.json'), 'utf8').then(JSON.parse, () => null);
+    if (owner?.host !== os.hostname() || !Number.isInteger(owner.pid) || processAlive(owner.pid)) continue;
+    const released = await withLock(buildDirLock(dir), async () => true, { waitMs: 0 })
+      .catch((e) => { if (e.code === 'STORE_LOCK_BUSY') return false; throw e; });
+    if (released) out.push(path.join(root, name));
+  }
+  return out;
+}
+
+/** 已不存在的进程留下的占用标记 */
+async function staleUseMarkers(cache) {
+  const root = path.join(cache, BUILDS); const out = [];
+  for (const name of await fs.readdir(root).catch(() => [])) {
+    const m = USE_MARKER.exec(name);
+    if (m && !processAlive(Number(m[2]))) out.push(path.join(root, name));
+  }
+  return out;
+}
+
+/** 淘汰中断留下的 .evict-*（进程已不存在的） */
+async function staleEvictions(cache) {
+  const out = [];
+  for (const name of await fs.readdir(path.join(cache, BUILDS)).catch(() => [])) {
+    const m = /^\.evict-(\d+)-/.exec(name);
+    if (m && !processAlive(Number(m[1]))) out.push(path.join(cache, BUILDS, name));
+  }
+  for (const c of LRU_CACHES) {
+    for (const shard of await fs.readdir(path.join(cache, c)).catch(() => [])) {
+      for (const name of await fs.readdir(path.join(cache, c, shard)).catch(() => [])) {
+        const m = /^\.evict-(\d+)-/.exec(name);
+        if (m && !processAlive(Number(m[1]))) out.push(path.join(cache, c, shard, name));
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 全局目标文件 + 依赖发现缓存 + 缺省位置的构建目录淘汰到容量上限（limit 缺省 ctx.cfg.cacheLimit；0 = 不设上限）。
+ * @returns {Promise<{totalBytes: number, freedBytes: number, removed: string[]}>} totalBytes：淘汰之后的合计
+ */
+export async function trimCaches(ctx, { limit = ctx.cfg.cacheLimit, now = Date.now(), writtenBy } = {}) {
+  const d = dirs(ctx.env);
+  /* 同一进程里并行的构建（设备版与仿真版）几乎同时编完、各自调用：同一缓存、同一上限的淘汰正在进行，且它在调用方的缓存写入全部结束（writtenBy）之后才开始扫描，
+   * 它看见的就是调用方自己扫描会看见的全部条目，加入它而不再整棵缓存再扫一遍（大缓存一次扫描十几秒，并行两次互相抢磁盘）。没给 writtenBy 的调用（gc 命令、单测）总是自己做 */
+  const id = `${path.resolve(d.cache)}\n${limit}`;
+  const running = trimming.get(id);
+  if (running && writtenBy !== undefined && running.started >= writtenBy) return running.result;
+  const job = { started: Date.now(), result: trimOnce(d, limit, now) };
+  trimming.set(id, job);
+  try { return await job.result; } finally { if (trimming.get(id) === job) trimming.delete(id); }
+}
+
+/* 进程内正在进行的淘汰：缓存目录 + 上限 → {started（开始扫描的时刻）, result} */
+const trimming = new Map();
+
+async function trimOnce(d, limit, now) {
+  const units = (await Promise.all([...LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c))), buildDirs(d.cache)])).flat();
+  let total = units.reduce((n, u) => n + u.size, 0);
+  const removed = []; let freedBytes = 0;
+  if (!limit || total <= limit) return { totalBytes: total, freedBytes, removed };
+  for (const u of units.sort((a, b) => a.used - b.used)) {
+    if (total <= limit) break;
+    if (now - u.used < USE_GRACE_MS) break; // 之后的都更新：都在宽限期内
+    if (!(await (u.build ? evictBuild(u) : evictKey(u)))) continue; // 构建目录正在构建、被仿真占用、刚被用过或有文件正被打开：跳过
+    total -= u.size; freedBytes += u.size; removed.push(u.dir);
+  }
+  return { totalBytes: total, freedBytes, removed };
+}

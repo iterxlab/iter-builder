@@ -1,0 +1,164 @@
+/**
+ * [INPUT]: 依赖 arduino/properties 的 splitQuoted/recipeKeys，core/proc 的 run，native 的 builtin（内置 mergehex 等），./search 的 runSearched。
+ * [OUTPUT]: 对外提供 recipeCommand(props, key, vars)（带 useNativeTools 的 iterb.native.* 标记）、runCommand(cmd, opts)（opts.slots 给了就在子进程运行期间占一个并发槽；带 cmd.search 的编译命令按缩短的 include 搜索链执行，结果与原命令相同；先问 native 的 builtin：mergehex，Windows 构建的 esptool、cmd /c 钩子与 gen_esp32part 记忆）、commandError(cmd, r, label)、COMMAND_TIMEOUT_MS、runRecipe、runHooks、quoteList、pool、responseFileDigests(lines, cwd)、buildRecipeContext（Windows 非 ASCII 构建目录：工具以构建目录为 cwd、file 映射输入输出路径、relative: true；否则在 RECIPE_CWD 属性给的固定工作目录执行）、RECIPE_CWD、recipeCwd(cacheDir)。
+ * [POS]: build 的执行原语；配方 → 参数数组 → 子进程（不经 shell），钩子按字典序执行，失败带完整 stderr 与可执行 fix。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fail, EXIT } from '../core/errors.mjs';
+import { sha256 } from '../core/fsx.mjs';
+import { run } from '../core/proc.mjs';
+import { recipeKeys, splitQuoted } from '../arduino/properties.mjs';
+import { builtin } from '../native/index.mjs';
+import { runSearched } from './search.mjs';
+
+/** 单条配方命令（编译、发现阶段预处理、链接…）的超时。 */
+export const COMMAND_TIMEOUT_MS = 15 * 60_000;
+
+/* ------------------------------------------------------------------ *
+ *  配方子进程的固定工作目录（属性 RECIPE_CWD，build 设为 recipeCwd(env) = <ITERB_HOME>/cache/cwd）。
+ *  调用方从哪个目录启动 iterb（哪个工作树、哪个宿主进程）不是构建输入，可 GCC 把自己的 cwd 写进 -g 的 DW_AT_comp_dir（LTO 链接同样），
+ *  继承它就让同一编译单元的目标文件逐字节随调用方而变：全局目标文件缓存只能在同一 cwd 下命中，core.a 与 ELF 也随之不同。
+ *  平台配方里的路径都是绝对路径（arduino-cli 的 cwd 本就是调用方随意的目录，配方不能依赖它），固定下来只改变这一个字段。
+ *  没设时（烧录、调试等构建之外的配方）照旧继承调用方的 cwd；Windows 非 ASCII 构建目录另有自己的 cwd（下面的 relative 模式）。
+ * ------------------------------------------------------------------ */
+export const RECIPE_CWD = 'iterb.recipe.cwd';
+
+/** 构建配方的固定工作目录（建好）。 */
+export async function recipeCwd(cacheDir) {
+  const dir = path.join(cacheDir, 'cwd');
+  await fs.mkdir(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * Windows GCC's response-file link and binutils' file readers disagree about
+ * the encoding of non-ASCII absolute paths. Pass the build directory through
+ * Node's Unicode cwd API, and expand non-ASCII paths relative to it instead.
+ * Keep ASCII toolchain paths absolute: prepending a deep cwd to ../ paths can
+ * exceed legacy GCC's MAX_PATH buffer even when the normalized path is short.
+ * Keep the original properties for artifact collection and cache keys. Hooks
+ * use the same context, including Python tools that print their output paths.
+ * relative: true only in that mode (paths in the command are relative to cwd).
+ * Otherwise the recipe runs in the fixed RECIPE_CWD when the build set one.
+ */
+export function buildRecipeContext(props, opts = {}) {
+  const buildPath = props.resolve('build.path');
+  if (process.platform !== 'win32' || !/[^\x00-\x7f]/.test(buildPath)) {
+    const cwd = props.get(RECIPE_CWD);
+    return { props, opts: cwd ? { ...opts, cwd } : opts, file: (value) => value, relative: false };
+  }
+  const cwd = path.resolve(buildPath);
+  const file = (value) => path.isAbsolute(value) && /[^\x00-\x7f]/.test(value) ? path.relative(cwd, value) || '.' : value;
+  const local = props.clone();
+  local.set('build.path', '.');
+  for (const key of ['build.source.path', 'sketch_path']) {
+    if (props.has(key)) local.set(key, file(props.resolve(key)));
+  }
+  return { props: local, opts: { ...opts, cwd }, file, relative: true };
+}
+
+/** 命令里 @file 引用的响应文件及其内容摘要：编译选项可能藏在文件里（STM32 的 build_opt.h），命令文本不变也算变了。 */
+export async function responseFileDigests(lines, cwd = process.cwd()) {
+  const files = [...new Set(lines.join(' ').match(/@"?[^\s"]+/g) ?? [])].map((a) => a.replace(/^@"?/, ''));
+  return Promise.all(files.map(async (file) => [file, sha256(await fs.readFile(path.resolve(cwd, file)).catch(() => ''))]));
+}
+
+/** 多个路径 → `"a" "b"`，与 Arduino 的 {includes}/{object_files} 形状一致。 */
+export const quoteList = (items, prefix = '') => items.map((x) => `"${prefix}${x}"`).join(' ');
+
+/** 展开一条配方（vars 临时覆盖，不污染共享属性表）。 */
+export function recipeCommand(props, key, vars = {}) {
+  const local = props.clone();
+  for (const [k, v] of Object.entries(vars)) local.set(k, v);
+  const raw = local.get(key);
+  if (raw === undefined || raw === '') {
+    throw fail('RECIPE_MISSING', `platform does not define ${key}`, { exit: EXIT.ENV, fix: 'the platform is incomplete or unsupported; try another version' });
+  }
+  const line = local.expand(raw);
+  const argv = splitQuoted(line);
+  return { key, line, argv, ...nativeTools(local) };
+}
+
+/* useNativeTools 在 Windows 构建里写的标记：builtin 据此进程内执行真 esptool、cmd /c 钩子，记忆 gen_esp32part 结果 */
+function nativeTools(props) {
+  const native = { esptool: props.get('iterb.native.esptool'), cmd: props.get('iterb.native.cmd') === '1', memo: props.get('iterb.native.memo') };
+  return native.esptool || native.cmd || native.memo ? { native } : {};
+}
+
+/* slots：子进程并发上限（build 传进程唯一的 processJobLimit）；只在真正起子进程时占一个槽，进程结束（含超时、取消被杀）即归还。
+ * 进程内执行的 builtin 不占槽。烧录等不传 slots 的调用不受限。 */
+export async function runCommand(cmd, { log, signal, cwd, label, stream, slots } = {}) {
+  cwd ??= cmd.cwd;
+  log?.verbose(cmd.line);
+  const done = await builtin(cmd, { cwd });
+  if (done === true) return { code: 0, stdout: '', stderr: '' };
+  const tee = stream ? (s) => process.stderr.write(s) : undefined;
+  const release = slots ? await slots.acquire(signal, label ?? cmd.key) : null;
+  let r;
+  try {
+    /* cmd.search（编译单元）：按缩短的 include 搜索链执行，结果与原命令逐字节相同（./search） */
+    r = await runSearched(cmd, (argv) => run(argv[0], argv.slice(1), { signal, cwd, timeoutMs: COMMAND_TIMEOUT_MS, onStdout: tee, onStderr: tee }), { signal });
+  } finally {
+    release?.();
+  }
+  if (r.code !== 0) throw commandError(cmd, r, label);
+  if (typeof done === 'function') await done(); // 真工具成功之后才记下结果
+  return r;
+}
+
+/** 子进程失败 → IterError（超时/起不来/退出码，带完整命令与输出尾部、宿主问题的 fix）；runCommand 与依赖发现共用。 */
+export function commandError(cmd, r, label) {
+  const reason = r.timedOut ? 'timed out' : r.spawnError ? `cannot start ${cmd.argv[0]}` : r.signal ? `killed by ${r.signal}` : `exit ${r.code}`;
+  return fail(hostCode(r), `${label ?? cmd.key} failed (${reason})`, {
+    details: { command: cmd.line, stdout: r.stdout.slice(-8000), stderr: r.stderr.slice(-8000) },
+    exit: r.spawnError || /ENOENT|EBADARCH|-86/.test(r.stderr) ? EXIT.ENV : EXIT.ERROR, fix: hostFix(cmd.argv[0], r),
+  });
+}
+
+/* 宿主问题翻译成可执行的修复：找不到命令（平台要求的宿主工具）、架构不符（只有 32 位/x86 二进制） */
+function hostCode(r) {
+  if (/ENOENT/.test(r.stderr)) return 'HOST_TOOL_MISSING';
+  if (/EBADARCH|error -86/.test(r.stderr)) return 'HOST_UNSUPPORTED';
+  return 'COMMAND_FAILED';
+}
+
+function hostFix(exe, r) {
+  if (/ENOENT/.test(r.stderr)) {
+    const name = exe.split(/[\\/]/).pop();
+    return name === 'python' ? 'this platform calls "python": install Python 3 and make "python" resolve to it (e.g. brew install python && ln -s $(which python3) /usr/local/bin/python)'
+      : `this platform requires "${name}" on PATH (e.g. pip install ${name} for adafruit-nrfutil)`;
+  }
+  if (/EBADARCH|error -86/.test(r.stderr)) {
+    /* Apple 芯片上 x86_64 工具（Arduino 官方 AVR/SAMD 工具链就是）需要 Rosetta；真 32 位程序则无解 */
+    return process.platform === 'darwin' && process.arch === 'arm64'
+      ? 'this Intel (x86_64) toolchain needs Rosetta: softwareupdate --install-rosetta --agree-to-license  (32-bit tools cannot run at all: use a newer platform version)'
+      : 'the toolchain binary is built for another CPU architecture; use a newer platform version or another host';
+  }
+  return undefined;
+}
+
+export function runRecipe(props, key, vars, opts) {
+  return runCommand(recipeCommand(props, key, vars), opts);
+}
+
+/** recipe.hooks.<stage>.*.pattern 按字典序依次执行。 */
+export async function runHooks(props, stage, opts) {
+  const context = buildRecipeContext(props, opts);
+  for (const key of recipeKeys(props, `recipe.hooks.${stage}.`)) await runRecipe(context.props, key, {}, { ...context.opts, label: key });
+}
+
+/** 有界并发：n 个 worker 拉取任务；首个失败立即中止其余（不吞错）。 */
+export async function pool(tasks, n) {
+  const results = new Array(tasks.length); let next = 0; let failed = null;
+  const worker = async () => {
+    while (!failed && next < tasks.length) {
+      const i = next++;
+      try { results[i] = await tasks[i](); } catch (e) { failed ??= e; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(n, tasks.length)) }, worker));
+  if (failed) throw failed;
+  return results;
+}

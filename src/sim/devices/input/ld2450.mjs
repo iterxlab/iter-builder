@@ -1,0 +1,211 @@
+/**
+ * [INPUT]: 依赖 ../reply 的 replyPort，../define 的 chipsByParam、int、flag、oneOf、text、inputs、observe、observeInputs、publishes、publisher，./ld2410 的 LD2410_BAUDS。
+ * [OUTPUT]: 对外提供 ld2450（海凌科 HLK-LD2450 / 安信可 Rd-03D 24 GHz 多目标轨迹雷达）设备定义与 signMagnitude(v)（上报帧的坐标编码）。
+ * [POS]: sim/devices/input 的 UART 协议模型；依据《LD2450 Serial Communication Protocol》V1.03（2023-10-17）与安信可《Rd-03D 多目标轨迹追踪用户手册》V1.0.0（2023-09-14）：
+ *        默认 256000 8N1、每秒 10 帧上报 AA FF 03 00 + 3 个目标 × [X int16, Y int16, 速度 int16, 距离分辨率 uint16] + 55 CC，小端；
+ *        X、Y（mm）与速度（cm/s）是“最高位 1 为正、0 为负，其余 15 位为绝对值”的符号-数值编码（手册例子 0E 03 → −782、B1 86 → 1713、10 00 → −16），
+ *        不存在的目标整段为 0；分辨率是单个距离门的毫米数（LD2450 例子 320，Rd-03D 例子 360，按型号取 resolutionMm）。没有 OUT 脚。
+ *        命令帧与 LD2410 相同（FD FC FB FA + 长度 + 命令字 + 值 + 04 03 02 01，ACK 命令字 | 0x0100 + 状态）：0x00FF 使能配置（回协议版本 0x0001、缓冲区 0x0040）、
+ *        0x00FE 结束配置、0x0080 单目标、0x0090 多目标（出厂）、0x0091 查询（1 单 / 2 多）、0x00A0 固件（类型 0x0000、V1.02.22062416）、0x00A1 波特率（表 6，重启生效）、
+ *        0x00A2 恢复出厂（重启生效）、0x00A3 重启、0x00A4 蓝牙开关、0x00A5 MAC、0x00C1 读区域过滤、0x00C2 设区域过滤（类型 0 关 / 1 只测区域内 / 2 不测区域内，
+ *        3 个矩形各以两个对角顶点给出，坐标是普通补码 int16，全 0 表示不用；立即生效、断电保留）。“其余命令须在使能配置之后，否则无效”：模式外回失败 ACK。
+ *        Rd-03D 手册只给上报帧、不给命令协议（单/多目标命令只见于第三方库），model 'rd-03d' 收到的命令帧一律不执行、不应答，计 unmodeled。
+ *        取舍（手册未写）：单目标模式上报场景里第一个通过区域过滤的目标、放在目标 1，其余为 0；区域判定含边界；配置模式期间停止上报（与 ld2410 同一取舍）；
+ *        应答在收完帧尾、端口安静一个字符时间后开始（../reply.mjs 的统一规则，手册没给应答时延）；未知命令不应答、计 unmodeled；手册没给目标判定的距离门与灵敏度，场景里的目标按给出的坐标直接上报（只经区域过滤与单目标选择）。
+ *        set 改三个目标（t1..t3：在场、X mm、Y mm、速度 cm/s）。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import { replyPort } from '../reply.mjs';
+import { chipsByParam, flag, int, oneOf, text, inputs, observe, observeInputs, publishes, publisher } from '../define.mjs';
+import { LD2410_BAUDS } from './ld2410.mjs';
+
+const CONFIG_HEAD = [0xfd, 0xfc, 0xfb, 0xfa];
+const CONFIG_TAIL = [0x04, 0x03, 0x02, 0x01];
+const REPORT_HEAD = [0xaa, 0xff, 0x03, 0x00];
+const REPORT_TAIL = [0x55, 0xcc];
+const CMD = { enable: 0x00ff, end: 0x00fe, single: 0x0080, multi: 0x0090, mode: 0x0091, firmware: 0x00a0, baud: 0x00a1, factory: 0x00a2, restart: 0x00a3, bluetooth: 0x00a4, mac: 0x00a5, readZones: 0x00c1, zones: 0x00c2 };
+const ACK_BIT = 0x0100;
+const BUFFER_SIZE = 0x0040;
+const FIRMWARE = { type: 0x0000, major: 0x0102, minor: 0x22062416 };
+const DEFAULT_BAUD_INDEX = 7;
+const REPORT_US = 100_000;
+const TARGETS = 3;
+const MODELS = { ld2450: { chips: ['HLK-LD2450'], resolutionMm: 320, commands: true }, 'rd-03d': { chips: ['Rd-03D'], resolutionMm: 360, commands: false } };
+
+/** 上报帧坐标编码：最高位 1 = 正，其余 15 位为绝对值。 */
+export const signMagnitude = (v) => (v >= 0 ? 0x8000 | Math.min(0x7fff, v) : Math.min(0x7fff, -v));
+
+const SCENE = Object.fromEntries([1, 2, 3].flatMap((n) => [
+  [`t${n}`, flag(false)], [`t${n}x`, int(-32767, 32767, 0)], [`t${n}y`, int(-32767, 32767, 1000)], [`t${n}speed`, int(-32767, 32767, 0)],
+]));
+const SCENE_INPUTS = inputs(SCENE, Object.fromEntries([1, 2, 3].flatMap((n) => [
+  [`t${n}`, [null, `Target ${n} is in the scene.`]],
+  [`t${n}x`, ['mm', `Target ${n} X coordinate (sideways; the sign follows the radar's axis).`]],
+  [`t${n}y`, ['mm', `Target ${n} Y coordinate (distance in front of the radar).`]],
+  [`t${n}speed`, ['cm/s', `Target ${n} speed (signed, as the radar reports it).`]],
+])));
+
+const OUTPUTS = publishes('tracking', {
+  targets: ['number', 'Targets in the last report (non-zero slots).'],
+  tracking: ['string', 'Tracking mode: multi (factory) or single (0x0080).'],
+  zoneType: ['number', 'Zone filter type set by 0x00C2: 0 off, 1 only inside the zones, 2 not inside the zones.'],
+  baud: ['number', 'Serial baud rate the radar runs at (0x00A1 takes effect after a restart).', 'baud'],
+});
+
+const le16 = (v) => [v & 0xff, (v >> 8) & 0xff];
+const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+const u16 = (b, i) => b[i] | (b[i + 1] << 8);
+const s16 = (b, i) => (u16(b, i) << 16) >> 16;
+const endsWith = (bytes, tail) => tail.every((b, i) => bytes[bytes.length - tail.length + i] === b);
+
+export const ld2450 = {
+  type: 'ld2450', ...chipsByParam('model', MODELS), needs: ['uart'], pins: ['tx', 'rx'], actions: ['set'],
+  params: {
+    ...SCENE, model: oneOf(Object.keys(MODELS), 'ld2450'), mac: text('^[0-9A-Fa-f]{12}$', '8F272EB80F65', '12 hex digits'),
+    baud: oneOf(Object.values(LD2410_BAUDS).map(String), String(LD2410_BAUDS[DEFAULT_BAUD_INDEX])),
+  },
+  setParams: SCENE_INPUTS,
+  observations: [
+    ...observeInputs(SCENE_INPUTS),
+    ...observe({ boolean: 'configMode bluetooth', number: 'frames commands ignored unmodeled badFrames', string: 'model', array: 'reported zones' }),
+    ...OUTPUTS,
+  ],
+  create(io) {
+    const model = MODELS[io.params.model];
+    const scene = Object.fromEntries(Object.keys(SCENE).map((key) => [key, io.params[key]]));
+    const initialIndex = Number(Object.keys(LD2410_BAUDS).find((index) => String(LD2410_BAUDS[index]) === io.params.baud));
+    const FACTORY = { baudIndex: DEFAULT_BAUD_INDEX, single: false, bluetooth: true, zoneType: 0, zones: new Array(12).fill(0) };
+    let saved = { ...FACTORY, zones: [...FACTORY.zones], baudIndex: initialIndex };
+    let pending = { baudIndex: null, factory: false, bluetooth: null };
+    let activeBaud = LD2410_BAUDS[initialIndex];
+    let configMode = false; let rx = []; let reported = [];
+    let frames = 0; let commands = 0; let ignored = 0; let unmodeled = 0; let badFrames = 0;
+    const timers = new Set();
+    const later = (us, fn) => {
+      const cancel = () => { stop(); timers.delete(cancel); };
+      const stop = io.after(Math.max(0, us), () => { timers.delete(cancel); fn(); });
+      timers.add(cancel);
+      return cancel;
+    };
+    const cancelAll = () => { for (const cancel of [...timers]) cancel(); wire.cancel(); };
+    const wire = replyPort(io, activeBaud, (byte) => receive(byte), later);
+    const macBytes = io.params.mac.match(/../g).map((h) => parseInt(h, 16));
+
+    /* 区域过滤：矩形按两个对角顶点，全 0 的区域不用；含边界 */
+    const inZone = (x, y) => [0, 1, 2].some((z) => {
+      const [x1, y1, x2, y2] = saved.zones.slice(z * 4, z * 4 + 4);
+      if (!x1 && !y1 && !x2 && !y2) return false;
+      return x >= Math.min(x1, x2) && x <= Math.max(x1, x2) && y >= Math.min(y1, y2) && y <= Math.max(y1, y2);
+    });
+    const passes = (t) => saved.zoneType === 0 || (saved.zoneType === 1 ? inZone(t.x, t.y) : !inZone(t.x, t.y));
+    const targets = () => {
+      const present = [1, 2, 3].filter((n) => scene[`t${n}`]).map((n) => ({ x: scene[`t${n}x`], y: scene[`t${n}y`], speed: scene[`t${n}speed`] })).filter(passes);
+      const slots = saved.single ? present.slice(0, 1) : present.slice(0, TARGETS);
+      return [...slots, ...new Array(TARGETS - slots.length).fill(null)];
+    };
+    const report = () => {
+      const slots = targets();
+      reported = slots.map((t) => (t ? { ...t, resolutionMm: model.resolutionMm } : null));
+      const data = slots.flatMap((t) => (t ? [...le16(signMagnitude(t.x)), ...le16(signMagnitude(t.y)), ...le16(signMagnitude(t.speed)), ...le16(model.resolutionMm)] : new Array(8).fill(0)));
+      wire([...REPORT_HEAD, ...data, ...REPORT_TAIL]);
+      frames++; io.mark();
+    };
+    const tick = (k, startUs) => {
+      if (!configMode) report();
+      later(startUs + (k + 1) * REPORT_US - io.nowUs(), () => tick(k + 1, startUs));
+    };
+
+    const ack = (command, status, values = [], then = null) => {
+      const data = [...le16(command | ACK_BIT), ...le16(status), ...values];
+      const bytes = [...CONFIG_HEAD, ...le16(data.length), ...data, ...CONFIG_TAIL];
+      wire.afterSent(bytes, then);
+    };
+    const ok = (command, values) => ack(command, 0, values);
+    const failed = (command) => ack(command, 1);
+    const run = {
+      [CMD.end]: () => { configMode = false; return ok(CMD.end); },
+      [CMD.single]: () => { saved.single = true; return ok(CMD.single); },
+      [CMD.multi]: () => { saved.single = false; return ok(CMD.multi); },
+      [CMD.mode]: () => ok(CMD.mode, le16(saved.single ? 1 : 2)),
+      [CMD.firmware]: () => ok(CMD.firmware, [...le16(FIRMWARE.type), ...le16(FIRMWARE.major), ...le32(FIRMWARE.minor)]),
+      [CMD.baud]: (value) => {
+        const index = value.length === 2 ? u16(value, 0) : 0;
+        if (!(index in LD2410_BAUDS)) return failed(CMD.baud);
+        pending.baudIndex = index; return ok(CMD.baud);
+      },
+      [CMD.factory]: () => { pending.factory = true; return ok(CMD.factory); },
+      [CMD.restart]: () => ack(CMD.restart, 0, [], restart),
+      [CMD.bluetooth]: (value) => {
+        const v = value.length === 2 ? u16(value, 0) : -1;
+        if (v !== 0x0100 && v !== 0x0000) return failed(CMD.bluetooth);
+        pending.bluetooth = v === 0x0100; return ok(CMD.bluetooth);
+      },
+      [CMD.mac]: (value) => (value.length === 2 && u16(value, 0) === 0x0001 ? ok(CMD.mac, macBytes) : failed(CMD.mac)),
+      [CMD.readZones]: () => ok(CMD.readZones, [...le16(saved.zoneType), ...saved.zones.flatMap((v) => le16(v & 0xffff))]),
+      [CMD.zones]: (value) => {
+        if (value.length !== 26 || u16(value, 0) > 2) return failed(CMD.zones);
+        saved.zoneType = u16(value, 0);
+        saved.zones = Array.from({ length: 12 }, (_, i) => s16(value, 2 + 2 * i));
+        return ok(CMD.zones);
+      },
+    };
+    const execute = (command, value) => {
+      commands++;
+      const known = model.commands && (command === CMD.enable || command in run);
+      const allowed = command === CMD.enable || command === CMD.end || configMode;
+      io.emit('command', { command, value, handled: known && allowed });
+      if (!known) { unmodeled++; io.emit('unmodeled', { reason: model.commands ? 'command word not in the protocol' : 'the Rd-03D manual documents no command protocol', command }); return; }
+      if (!allowed) { ignored++; failed(command); return; }
+      if (command === CMD.enable) {
+        if (value.length !== 2 || u16(value, 0) !== 0x0001) { failed(CMD.enable); return; }
+        configMode = true;
+        ok(CMD.enable, [...le16(0x0001), ...le16(BUFFER_SIZE)]);
+        return;
+      }
+      run[command](value);
+      io.mark();
+    };
+    const receive = (byte) => {
+      rx.push(byte);
+      for (;;) {
+        const at = rx.findIndex((_, i) => CONFIG_HEAD.every((b, j) => rx[i + j] === b || i + j >= rx.length));
+        if (at < 0) { rx = []; return; }
+        rx = rx.slice(at);
+        if (rx.length < CONFIG_HEAD.length + 2) return;
+        const length = u16(rx, CONFIG_HEAD.length);
+        if (length < 2 || length > BUFFER_SIZE) { badFrames++; rx = rx.slice(1); continue; }
+        const total = CONFIG_HEAD.length + 2 + length + CONFIG_TAIL.length;
+        if (rx.length < total) return;
+        const frame = rx.slice(0, total);
+        if (!endsWith(frame, CONFIG_TAIL)) { badFrames++; io.emit('bad-frame', { bytes: frame }); rx = rx.slice(1); continue; }
+        rx = rx.slice(total);
+        const body = frame.slice(CONFIG_HEAD.length + 2, CONFIG_HEAD.length + 2 + length);
+        execute(u16(body, 0), body.slice(2));
+      }
+    };
+
+    const boot = () => {
+      if (pending.factory) saved = { ...FACTORY, zones: [...FACTORY.zones] };
+      if (pending.baudIndex !== null) saved.baudIndex = pending.baudIndex;
+      if (pending.bluetooth !== null) saved.bluetooth = pending.bluetooth;
+      pending = { baudIndex: null, factory: false, bluetooth: null };
+      activeBaud = LD2410_BAUDS[saved.baudIndex];
+      wire.setBaud(activeBaud);
+      configMode = false; rx = [];
+      tick(0, io.nowUs());
+    };
+    const restart = () => { cancelAll(); io.emit('restart', {}); boot(); };
+    boot();
+
+    const state = () => ({
+      ...scene, model: io.params.model, targets: reported.filter(Boolean).length, reported, tracking: saved.single ? 'single' : 'multi',
+      zoneType: saved.zoneType, zones: [...saved.zones], bluetooth: saved.bluetooth, configMode, baud: activeBaud, frames, commands, ignored, unmodeled, badFrames,
+    });
+    return {
+      state,
+      publish: publisher(OUTPUTS, state),
+      power(on) { cancelAll(); rx = []; reported = []; if (on) boot(); },
+      actions: { set(args) { for (const key of Object.keys(SCENE)) if (args[key] !== undefined) scene[key] = args[key]; io.mark(); } },
+    };
+  },
+};

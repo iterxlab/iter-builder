@@ -1,0 +1,225 @@
+/**
+ * [INPUT]: 依赖 ../define 的 address、int、dcSpi，../../world/frame 的 encodeFrame/framePublisher；命令集依据公开数据手册：
+ *          Solomon SSD1306（Rev 1.1, Apr 2008，§9/§10 命令表）、SSD1315（Rev 1.1, Apr 2017，Appendix IV 命令表）、SSD1309（Rev 1.1, Jul 2011，§9 命令表），Sino Wealth SH1106。
+ * [OUTPUT]: 对外提供 ssd1306、ssd1306Spi、ssd1315、ssd1315Spi、ssd1309、ssd1309Spi、sh1106、sh1106Spi 设备定义（chips = 逐条对照过命令表的芯片型号）。
+ * [POS]: sim/devices/display 的单色 OLED；控制器差异是数据（参数表、显存宽、默认列偏移、寻址模式、列到头是否回绕、列地址位宽、命令表），I2C 与 SPI 只是同一模型的两种接线。
+ *        帧是显存内容；显示开关 / 反色 / 全亮是面板状态，随帧事件一起发布（frame.data.on / inverted / allOn），不改写像素。
+ *        面板是显存里的一个窗口：SSD13xx 显存固定 128 列（三份手册 GDDRAM 128 x 64 位），SH1106 132 列；xOffset 是 A1 时面板最左列对应的 RAM 列（模组接线，0.42" 72x40 = 28、0.49" 64x32 = 32）。
+ *        SSD13xx 的命令表完整列出：表外操作码（手册“Patterns other than those given in the Command Table are prohibited”）与有显示效果但不渲染的命令
+ *        （连续滚动 2Fh、SSD1315 的淡出/闪烁 23h、放大 D6h、内容滚动 2Ch/2Dh）计 unmodeled 并发事件；SH1106 的命令表没有逐条列出，不做这项判定。
+ *        SSD1309 没有电荷泵命令 8Dh（外接 VCC），收到时计 unmodeled，后一字节按命令解码；FDh 命令锁按手册挡住除 FDh 以外的命令与显存写。
+ *        像素与编码只在显存或面板映射变化后重建；每次读取返回独立帧对象，调用者修改不污染缓存。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import { encodeFrame, framePublisher } from '../../world/frame.mjs';
+import { address, dcSpi, int, observe } from '../define.mjs';
+
+/* 三款 SSD13xx 的命令表（操作码 → 参数字节数）：SSD1306 Rev 1.1 §9；SSD1315 在其上加 23h/ADh/D6h/2Ch/2Dh，29h/2Ah 多两个列地址参数；
+   SSD1309 没有 8Dh，加 DCh（GPIO）/FDh（命令锁），26h/27h/29h/2Ah/2Ch/2Dh 都是 7 个参数 */
+const range = (lo, hi, n = 0) => Object.fromEntries(Array.from({ length: hi - lo + 1 }, (_, i) => [lo + i, n]));
+const SSD1306_TABLE = {
+  ...range(0x00, 0x1f), 0x20: 1, 0x21: 2, 0x22: 2, 0x26: 6, 0x27: 6, 0x29: 5, 0x2a: 5, 0x2e: 0, 0x2f: 0, ...range(0x40, 0x7f),
+  0x81: 1, 0x8d: 1, 0xa0: 0, 0xa1: 0, 0xa3: 2, 0xa4: 0, 0xa5: 0, 0xa6: 0, 0xa7: 0, 0xa8: 1, 0xae: 0, 0xaf: 0, ...range(0xb0, 0xb7),
+  0xc0: 0, 0xc8: 0, 0xd3: 1, 0xd5: 1, 0xd9: 1, 0xda: 1, 0xdb: 1, 0xe3: 0,
+};
+const { 0x18: _a, 0x19: _b, 0x1a: _c, 0x1b: _d, 0x1c: _e, 0x1d: _f, 0x1e: _g, 0x1f: _h, ...SSD1315_BASE } = SSD1306_TABLE; // SSD1315 只列 10h~17h
+const SSD1315_TABLE = { ...SSD1315_BASE, 0x23: 1, 0x29: 7, 0x2a: 7, 0x2c: 6, 0x2d: 6, 0xad: 1, 0xd6: 1 };
+const { 0x8d: _noPump, ...SSD1309_BASE } = SSD1306_TABLE;
+const SSD1309_TABLE = { ...SSD1309_BASE, 0x26: 7, 0x27: 7, 0x29: 7, 0x2a: 7, 0x2c: 7, 0x2d: 7, 0xdc: 1, 0xfd: 1 };
+const argCounts = (table) => Object.fromEntries(Object.entries(table).filter(([, n]) => n > 0));
+
+/* 有显示效果、这里不渲染的命令：返回原因则计 unmodeled */
+const SCROLL = { 0x2f: () => 'continuous scroll (2Fh) is not rendered; the frame shows RAM unscrolled' };
+const SSD1315_EFFECTS = {
+  ...SCROLL,
+  0x23: ([a]) => (a & 0x30 ? 'fade-out / blinking (23h) is not rendered' : null),
+  0xd6: ([a]) => (a & 1 ? 'zoom-in (D6h) is not rendered' : null),
+  0x2c: () => 'content scroll (2Ch) is not rendered; RAM is not shifted',
+  0x2d: () => 'content scroll (2Dh) is not rendered; RAM is not shifted',
+};
+const SSD1309_EFFECTS = {
+  ...SCROLL,
+  0x2c: () => 'content scroll (2Ch) is not rendered; RAM is not shifted',
+  0x2d: () => 'content scroll (2Dh) is not rendered; RAM is not shifted',
+};
+
+const CONTROLLERS = {
+  ssd1306: { chips: ['SSD1306'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, argCount: argCounts(SSD1306_TABLE), table: SSD1306_TABLE, effects: SCROLL },
+  ssd1315: { chips: ['SSD1315'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, argCount: argCounts(SSD1315_TABLE), table: SSD1315_TABLE, effects: SSD1315_EFFECTS },
+  ssd1309: { chips: ['SSD1309'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0xff, argCount: argCounts(SSD1309_TABLE), table: SSD1309_TABLE, effects: SSD1309_EFFECTS, lock: 0xfd },
+  sh1106: {
+    chips: ['SH1106'], ramWidth: 132, xOffset: 2, wrapColumn: false, modes: false, colMask: 0x7f, table: null, effects: {},
+    argCount: { 0x81: 1, 0xa8: 1, 0xad: 1, 0xd3: 1, 0xd5: 1, 0xd9: 1, 0xda: 1, 0xdb: 1 },
+  },
+};
+const MODE = { HORIZONTAL: 0, VERTICAL: 1, PAGE: 2 };
+
+/* 复位值按手册命令表：列窗口到显存最后一列（SSD13xx RESET = 127d）、页窗口 0..7（RESET = 7d），与面板尺寸无关 */
+function freshRegisters(ramWidth) {
+  return {
+    col: 0, page: 0, colStart: 0, colEnd: ramWidth - 1, pageStart: 0, pageEnd: 7, mode: MODE.PAGE,
+    contrast: 0x7f, on: false, inverted: false, allOn: false, remap: false, comFlip: false, startLine: 0, offset: 0, scrolling: false,
+  };
+}
+
+/* 命令表：[低, 高, 动作]，按操作码范围命中；控制器差异只在 argCount 决定吞几个参数 */
+const COMMANDS = [
+  [0x00, 0x0f, (r, c) => { r.col = (r.col & 0xf0) | (c & 0x0f); }],
+  [0x10, 0x1f, (r, c) => { r.col = (r.col & 0x0f) | ((c & 0x0f) << 4); }],
+  [0x20, 0x20, (r, c, [m], k) => { if (k.modes) r.mode = m & 3; }],
+  [0x21, 0x21, (r, c, [a, b], k) => { r.colStart = a & k.colMask; r.colEnd = b & k.colMask; r.col = r.colStart; }],
+  [0x22, 0x22, (r, c, [a, b]) => { r.pageStart = a & 7; r.pageEnd = b & 7; r.page = r.pageStart; }],
+  [0x2e, 0x2e, (r) => { r.scrolling = false; }],
+  [0x2f, 0x2f, (r) => { r.scrolling = true; }],
+  [0x40, 0x7f, (r, c) => { r.startLine = c & 0x3f; }],
+  [0x81, 0x81, (r, c, [v]) => { r.contrast = v; }],
+  [0xa0, 0xa1, (r, c) => { r.remap = Boolean(c & 1); }],
+  [0xa4, 0xa5, (r, c) => { r.allOn = Boolean(c & 1); }],
+  [0xa6, 0xa7, (r, c) => { r.inverted = Boolean(c & 1); }],
+  [0xae, 0xaf, (r, c) => { r.on = Boolean(c & 1); }],
+  [0xb0, 0xb7, (r, c) => { r.page = c & 7; }],
+  [0xc0, 0xcf, (r, c) => { r.comFlip = Boolean(c & 8); }],
+  [0xd3, 0xd3, (r, c, [v]) => { r.offset = v & 0x3f; }],
+];
+
+function advance(r, k) {
+  if (r.mode === MODE.VERTICAL) {
+    if (++r.page > r.pageEnd) { r.page = r.pageStart; if (++r.col > r.colEnd) r.col = r.colStart; }
+    return;
+  }
+  if (++r.col <= r.colEnd) return;
+  if (!k.wrapColumn) { r.col = r.colEnd; return; }
+  r.col = r.colStart;
+  if (r.mode === MODE.HORIZONTAL && ++r.page > r.pageEnd) r.page = r.pageStart;
+}
+
+function createOled(io, kind) {
+  const k = CONTROLLERS[kind]; const { width, height } = io.params;
+  const xOffset = io.params.xOffset ?? k.xOffset;
+  const ramWidth = k.ramWidth;
+  const ram = new Uint8Array(ramWidth * 8);
+  let r = freshRegisters(ramWidth); let pendingOp = null; let args = [];
+  let cachedFrame = null; let unmodeled = 0; let locked = false;
+  const report = (detail) => { unmodeled++; io.emit('unmodeled', detail); };
+  const mapping = () => r.startLine | (r.offset << 6) | (Number(r.remap) << 12) | (Number(r.comFlip) << 13);
+  const run = (op, a) => {
+    /* SSD1309 FDh：A[2] = 1 锁住 MCU 接口，锁住时只有 FDh 本身被受理 */
+    if (op === k.lock) { locked = Boolean(a[0] & 4); return; }
+    if (locked) return;
+    const before = mapping();
+    for (const [lo, hi, fn] of COMMANDS) if (op >= lo && op <= hi) fn(r, op, a, k);
+    if (mapping() !== before) cachedFrame = null;
+    const reason = k.effects[op]?.(a);
+    if (reason) report({ command: op, args: a, reason });
+  };
+  const command = (byte) => {
+    if (pendingOp === null) {
+      /* 命令表外的操作码：手册写明禁止输入、结果不可预期，不编造它的效果；下一个字节照常按命令解码 */
+      if (k.table && !(byte in k.table)) { if (!locked) report({ command: byte, reason: 'opcode is not in the datasheet command table' }); io.mark(); return; }
+      if (k.argCount[byte]) { pendingOp = byte; args = []; } else run(byte, []);
+    } else {
+      args.push(byte);
+      if (args.length === k.argCount[pendingOp]) { run(pendingOp, args); pendingOp = null; }
+    }
+    io.mark();
+  };
+  const data = (byte) => {
+    if (locked) return;
+    if (r.page < 8 && r.col < ramWidth) {
+      const at = r.page * ramWidth + r.col;
+      if (ram[at] !== byte) { ram[at] = byte; cachedFrame = null; }
+    }
+    advance(r, k);
+    io.mark();
+  };
+  const buildFrame = () => {
+    cachedFrame ??= encodeFrame({ format: 'mono1-msb-rows', width, height, bytes: panelBits(ram, ramWidth, r, xOffset, width, height) });
+    return { ...cachedFrame };
+  };
+  /* 面板开关随帧发布：AE/AF 显示开关、A6/A7 反色、A4/A5 全亮；与 state 同源 */
+  const frames = framePublisher(buildFrame, () => ({ on: r.on, inverted: r.inverted, allOn: r.allOn }));
+  const reset = () => { ram.fill(0); r = freshRegisters(ramWidth); pendingOp = null; locked = false; cachedFrame = null; };
+  const device = {
+    state: () => ({
+      on: r.on, inverted: r.inverted, allOn: r.allOn, contrast: r.contrast, scrolling: r.scrolling,
+      ...(k.table ? { unmodeled } : {}), ...(k.lock ? { locked } : {}), frames: frames.count(), frame: frames.current(),
+    }),
+    publish: frames.publish,
+    power: (on) => { if (!on) reset(); },
+  };
+  return { device, command, data, reset, status: () => (r.on ? 0 : 0x40) };
+}
+
+/* 面板映射：常见模组 A1/C8 时 RAM 原样对应画面；A0/C0 分别左右、上下镜像；COM 看到的 RAM 行 = 面板行 + 起始行 + 偏移。
+   列：A1 时 RAM 列 = xOffset + x（列 127 接 SEG0），A0 时 RAM 列 = SEG 号 = ramWidth - 1 - xOffset - x，面板接在同一组 SEG 上 */
+function panelBits(ram, ramWidth, r, xOffset, width, height) {
+  const out = new Uint8Array(Math.ceil(width / 8) * height);
+  const stride = Math.ceil(width / 8);
+  for (let y = 0; y < height; y++) {
+    const row = r.comFlip ? y : height - 1 - y; const line = (row + r.startLine + r.offset) & 63;
+    for (let x = 0; x < width; x++) {
+      const col = r.remap ? xOffset + x : ramWidth - 1 - xOffset - x;
+      if ((ram[(line >> 3) * ramWidth + col] >> (line & 7)) & 1) out[y * stride + (x >> 3)] |= 0x80 >> (x & 7);
+    }
+  }
+  return out;
+}
+
+/* 面板参数：面板窗口必须落在显存列内 */
+const panelParams = (k) => ({ width: int(16, 128, 128), height: int(8, 64, 64), xOffset: int(0, k.ramWidth - 16, k.xOffset) });
+const checkPanel = (k) => ({ width, xOffset }) => (width + xOffset > k.ramWidth
+  ? `panel width ${width} at column offset ${xOffset} does not fit the ${k.ramWidth}-column display RAM (needs width + xOffset <= ${k.ramWidth})` : null);
+const oledObservations = (k) => observe({
+  boolean: `on inverted allOn scrolling${k.lock ? ' locked' : ''}`,
+  number: `contrast frames frame.width frame.height${k.table ? ' unmodeled' : ''}`, object: 'frame', string: 'frame.format frame.sha256 frame.data',
+});
+
+/* I2C 接线：控制字节 Co=0 时后面全是同一种字节，Co=1 时只管下一个字节 */
+function oledI2c(type, kind) {
+  const k = CONTROLLERS[kind];
+  return {
+    type, chips: k.chips, needs: ['i2c'], pins: ['sda', 'scl'],
+    observations: oledObservations(k),
+    params: { address: address(0x3c), ...panelParams(k) },
+    checkParams: checkPanel(k),
+    create(io) {
+      const m = createOled(io, kind);
+      let isData = false; let expectControl = true; let stream = false;
+      io.i2c(io.params.address, {
+        begin: () => { expectControl = true; stream = false; },
+        write(byte) {
+          if (expectControl) { isData = Boolean(byte & 0x40); stream = !(byte & 0x80); expectControl = false; return true; }
+          if (isData) m.data(byte); else m.command(byte);
+          if (!stream) expectControl = true;
+          return true;
+        },
+        read: () => m.status(),
+      });
+      return m.device;
+    },
+  };
+}
+
+function oledSpi(type, kind) {
+  const k = CONTROLLERS[kind];
+  return {
+    type, chips: k.chips, needs: ['spi'], pins: ['mosi', 'sck', 'dc'], optionalPins: ['cs', 'rst'],
+    observations: oledObservations(k),
+    params: panelParams(k),
+    checkParams: checkPanel(k),
+    create(io) {
+      const m = createOled(io, kind);
+      dcSpi(io, { command: m.command, data: m.data, reset: m.reset });
+      return m.device;
+    },
+  };
+}
+
+export const ssd1306 = oledI2c('ssd1306', 'ssd1306');
+export const sh1106 = oledI2c('sh1106', 'sh1106');
+export const ssd1306Spi = oledSpi('ssd1306-spi', 'ssd1306');
+export const ssd1315 = oledI2c('ssd1315', 'ssd1315');
+export const ssd1315Spi = oledSpi('ssd1315-spi', 'ssd1315');
+export const ssd1309 = oledI2c('ssd1309', 'ssd1309');
+export const ssd1309Spi = oledSpi('ssd1309-spi', 'ssd1309');
+export const sh1106Spi = oledSpi('sh1106-spi', 'sh1106');

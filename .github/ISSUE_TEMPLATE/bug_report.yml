@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a bug in iter-builder (iterb CLI or @iterx/builder Node API)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue in **iter-builder** (`@iterx/builder` / `iterb`).
+        For security vulnerabilities, please use our [Security Policy](https://github.com/iterxlab/iter-builder/security/policy) instead of opening a public issue.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Build / library discovery / cache
+        - Upload / serial monitor / dev loop
+        - On-chip debugging (OpenOCD / GDB)
+        - Simulation engine (avr8js / rp2040js / esp-emu / QEMU / Renode)
+        - Peripheral device model / --circuit
+        - Node API / HOST_CONTRACT
+        - CMake project support
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the expected behavior and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Exact command or Node API call, board FQBN, minimal sketch, and circuit JSON (if applicable).
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Paste the output of `iterb runtime-info --json` and `node -v`, plus your OS and board FQBN.
+      placeholder: |
+        - OS: (e.g. macOS 15 arm64 / Ubuntu 24.04 x64 / Windows 11 x64)
+        - Node.js: (e.g. v22.x.x)
+        - Board FQBN: (e.g. esp32:esp32:esp32c3)
+        - `iterb runtime-info --json`:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      description: Relevant `--json` error envelope or `--verbose` log output (please redact any personal paths or credentials).
+      render: text

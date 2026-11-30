@@ -1,0 +1,178 @@
+/**
+ * [INPUT]: 依赖 node:fs、node:crypto、core/fsx 的 walkFiles/writeFileAtomic/sha256File。
+ * [OUTPUT]: 对外提供 createSketch(dir)、loadSketch(pathOrDir)、mergeSketch(sketch)、generatePrototypes(code)、pruneSketchDir、stageSketch(sketch, sketchBuildDir)、
+ *           sketchSourcesDigest(dir)（sketch 目录树全部源文件 相对路径:内容摘要 的摘要；仿真产物的 sources 与构建身份共用）。
+ * [POS]: arduino 的 sketch 预处理层；.ino 合并（主文件在前）、顶层函数原型生成、#line 映射，
+ *        以及把 sketch 附属源码（根目录 + src/ 递归）同步到构建目录——内容不变不改 mtime，增量编译才可靠。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fail, EXIT } from '../core/errors.mjs';
+import { sha256File, walkFiles, writeFileAtomic } from '../core/fsx.mjs';
+
+const INO = /\.(ino|pde)$/i;
+const SOURCE = /\.(c|cpp|cc|cxx|S|s|h|hpp|hh|hxx|tpp|ipp)$/;
+
+/** 新建 sketch 脚手架：<dir>/<Name>/<Name>.ino（已存在则拒绝覆盖）。 */
+export async function createSketch(dir) {
+  const abs = path.resolve(dir); const name = path.basename(abs);
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(name)) throw fail('SKETCH_NAME_INVALID', `invalid sketch name "${name}"`, { exit: EXIT.USAGE, fix: 'use letters, digits, _ . -' });
+  const file = path.join(abs, `${name}.ino`);
+  if (await fs.stat(file).then(() => true, () => false)) throw fail('SKETCH_EXISTS', `${file} already exists`, { exit: EXIT.USAGE });
+  await fs.mkdir(abs, { recursive: true });
+  await fs.writeFile(file, `#ifndef LED_BUILTIN\n#define LED_BUILTIN 2\n#endif\n\nvoid setup() {\n  Serial.begin(115200);\n  pinMode(LED_BUILTIN, OUTPUT);\n}\n\nvoid loop() {\n  digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));\n  Serial.println("tick");\n  delay(500);\n}\n`);
+  return { dir: abs, file };
+}
+
+/* sketch 源文件内容指纹：目录树里（不进 . 开头的目录，也不进 skipDirs——放在 sketch 里的构建目录是产物不是输入）
+ * 全部源文件按相对路径排序的 路径:sha256，再取摘要。只认内容与相对位置、不认 sketch 所在位置：同一份源码暂存在两个目录得到同一摘要 */
+const SKETCH_SOURCE = /\.(ino|pde|c|cc|cpp|cxx|h|hh|hpp|hxx|inc|S)$/;
+
+export async function sketchSourcesDigest(sketchDir, skipDirs = []) {
+  const skip = new Set(skipDirs.map((d) => path.resolve(d)));
+  const files = [];
+  const walk = async (dir) => {
+    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { if (!e.name.startsWith('.') && !skip.has(path.resolve(p))) await walk(p); } else if (SKETCH_SOURCE.test(e.name)) files.push(p);
+    }
+  };
+  await walk(sketchDir);
+  files.sort();
+  const parts = await Promise.all(files.map(async (f) => `${path.relative(sketchDir, f)}:${await sha256File(f)}`));
+  return createHash('sha256').update(parts.join('\n')).digest('hex');
+}
+
+/** 接受 sketch 目录或其中的 .ino；主文件必须与目录同名（Arduino 规则）。 */
+export async function loadSketch(p) {
+  const abs = path.resolve(p);
+  const st = await fs.stat(abs).catch(() => null);
+  if (!st) throw fail('SKETCH_NOT_FOUND', `sketch not found: ${abs}`, { exit: EXIT.USAGE });
+  const dir = st.isDirectory() ? abs : path.dirname(abs);
+  const name = path.basename(dir);
+  const files = (await fs.readdir(dir)).sort();
+  const main = files.find((f) => f === `${name}.ino`) ?? files.find((f) => f === `${name}.pde`);
+  if (!main) {
+    throw fail('SKETCH_INVALID', `${dir} has no ${name}.ino (the main file must match the folder name)`, {
+      exit: EXIT.USAGE, fix: `rename the main .ino to ${name}.ino`,
+    });
+  }
+  const others = files.filter((f) => INO.test(f) && f !== main);
+  /* 规范化为真实路径（与 Arduino 相同）：路径会进 #line、-I 与调试信息，两边一致产物才逐字节相同 */
+  return { dir: await fs.realpath(dir), name, mainFile: main, inoFiles: [main, ...others] };
+}
+
+/* ------------------------------------------------------------------ *
+ *  词法清洗：注释/字符串/字符字面量/预处理行替换为空格，换行保留——行号不漂移
+ * ------------------------------------------------------------------ */
+function blank(s) { return s.replace(/[^\n]/g, ' '); }
+
+function scrub(code) {
+  return code
+    .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, blank)
+    .replace(/^[ \t]*#(?:[^\n]*\\\n)*[^\n]*/gm, blank);
+}
+
+const NOT_FUNC = /^(if|else|for|while|switch|do|return|catch|struct|class|union|enum|namespace|typedef|template|extern|using|operator)\b/;
+const SIG = /^([A-Za-z_][\w\s*&:<>,]*?[\s*&])([A-Za-z_]\w*)\s*\(([^()]*)\)\s*(const\b\s*)?$/;
+
+/**
+ * 顶层函数定义 → 原型（含定义所在行）与首个定义的位置。跳过：已有声明、带默认参数、模板、静态成员定义。
+ * @returns {{prototypes: {text: string, line: number}[], firstOffset: number}}
+ */
+export function generatePrototypes(code) {
+  const clean = scrub(code);
+  const defs = []; const declared = new Set();
+  let depth = 0; let stmt = 0;
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (c === '{') {
+      if (depth === 0) {
+        const head = clean.slice(stmt, i).trim().replace(/\s+/g, ' ');
+        const m = SIG.exec(head);
+        if (m && !NOT_FUNC.test(head) && !m[1].includes('::') && !m[3].includes('=')) defs.push({ head, name: m[2], offset: stmt + clean.slice(stmt, i).search(/\S/) });
+      }
+      depth++;
+    } else if (c === '}') { depth = Math.max(0, depth - 1); if (depth === 0) stmt = i + 1; }
+    else if (c === ';' && depth === 0) {
+      const decl = SIG.exec(clean.slice(stmt, i).trim().replace(/\s+/g, ' '));
+      if (decl) declared.add(decl[2]);
+      stmt = i + 1;
+    }
+  }
+  const fresh = defs.filter((d) => !declared.has(d.name));
+  return { prototypes: fresh.map((d) => ({ text: `${d.head};`, line: lineAt(code, d.offset) })), firstOffset: defs[0]?.offset ?? -1 };
+}
+
+const lineAt = (s, offset) => s.slice(0, offset).split('\n').length;
+const lineDirective = (n, file) => `#line ${n} ${JSON.stringify(file.replace(/\\/g, '/'))}`;
+
+/** 合并全部 .ino 为一个翻译单元，原型插在第一个函数定义之前。 */
+export async function mergeSketch(sketch) {
+  const parts = await Promise.all(sketch.inoFiles.map(async (f) => ({
+    file: path.join(sketch.dir, f), text: (await fs.readFile(path.join(sketch.dir, f), 'utf8')).replace(/\r\n/g, '\n'),
+  })));
+  const chunks = [];
+  let inserted = false;
+  for (const { file, text } of parts) {
+    const { prototypes, firstOffset } = inserted ? { prototypes: [], firstOffset: -1 } : generatePrototypes(text);
+    if (firstOffset < 0) { chunks.push(lineDirective(1, file), text); continue; }
+    const at = text.lastIndexOf('\n', firstOffset - 1) + 1;
+    const n = lineAt(text, at);
+    const protos = [...prototypes.map((p) => ({ ...p, file })), ...laterPrototypes(parts, file)];
+    /* 与 Arduino 同形：每个原型前一行 #line 指向其定义处，整块结束后 #line 回到插入点 */
+    const block = [...protos.flatMap((p) => [lineDirective(p.line, p.file), p.text]), lineDirective(n, file)];
+    chunks.push(lineDirective(1, file), text.slice(0, at) + block.join('\n') + '\n' + text.slice(at));
+    inserted = true;
+  }
+  return `#include <Arduino.h>\n${chunks.join('\n')}\n`;
+}
+
+/* 主文件之后的 .ino 里定义的函数，也要在主文件首个函数前可见 */
+function laterPrototypes(parts, current) {
+  const idx = parts.findIndex((p) => p.file === current);
+  return parts.slice(idx + 1).flatMap((p) => generatePrototypes(p.text).prototypes.map((x) => ({ ...x, file: p.file })));
+}
+
+async function writeIfChanged(file, data) {
+  const old = await fs.readFile(file).catch(() => null);
+  if (old && old.equals(Buffer.from(data))) return false;
+  await writeFileAtomic(file, data);
+  return true;
+}
+
+const COMPILE = /\.(c|cpp|cc|cxx|S|s)$/;
+
+async function sketchFiles(sketch) {
+  return [
+    ...(await walkFiles(sketch.dir, { recursive: false })),
+    ...(await walkFiles(path.join(sketch.dir, 'src'))),
+  ].filter((f) => SOURCE.test(f));
+}
+
+/** 预构建前清掉 build/sketch 里不再属于 sketch 的旧源文件（.o/.d 保留给增量判定）。 */
+export async function pruneSketchDir(sketch, outDir) {
+  const keep = new Set([path.join(outDir, `${sketch.mainFile}.cpp`),
+    ...(await sketchFiles(sketch)).map((f) => path.join(outDir, path.relative(sketch.dir, f)))]);
+  for (const f of await walkFiles(outDir)) if (SOURCE.test(f) && !keep.has(f)) await fs.rm(f, { force: true });
+}
+
+/**
+ * 把 sketch 放进 build/sketch：<Main>.ino.cpp + 根目录源码 + src/ 递归。
+ * 返回 build/sketch 下全部可编译文件（含预构建钩子生成的，如 STM32 的 requiredLibraries.cpp），合并文件在首位。
+ * @returns {Promise<{mergedFile: string, sources: string[]}>}
+ */
+export async function stageSketch(sketch, outDir) {
+  await fs.mkdir(outDir, { recursive: true });
+  const mergedFile = path.join(outDir, `${sketch.mainFile}.cpp`);
+  await writeIfChanged(mergedFile, await mergeSketch(sketch));
+  for (const f of await sketchFiles(sketch)) {
+    const dest = path.join(outDir, path.relative(sketch.dir, f));
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    await writeIfChanged(dest, await fs.readFile(f));
+  }
+  const all = (await walkFiles(outDir)).filter((f) => COMPILE.test(f) && f !== mergedFile);
+  return { mergedFile, sources: [mergedFile, ...all] };
+}

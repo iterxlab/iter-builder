@@ -1,0 +1,522 @@
+/**
+ * [INPUT]: 依赖 ./directives 的 includeLookups，core/proc 的 run（binary），core/fsx 的 sha256/writeFileAtomic。
+ * [OUTPUT]: 对外提供 searchScope(props, source)（GCC 系编译/发现预处理命令的 cmd.search 描述）、runSearched(cmd, exec, {signal})（按缩短的搜索链执行，
+ *           可变输入在运行期间变了就作废、以原命令为准）、searchPlan(cmd, {signal}) → {argv, chain, dropped, stale()}，
+ *           以及供单测：parseResponseFile(text)、responseFileText(args)。
+ * [POS]: build 的头文件搜索层：命令本身（日志、缓存键、命令指纹、compile_commands）不变，只缩短实际执行的 include 搜索链。
+ *        ESP32 平台的 @flags/includes 给出约 325 个 SDK 目录，GCC 对每个 #include 从链首逐个目录尝试打开：
+ *        BLEDevice.cpp 一次预处理约 23 万次失败的打开（Windows 上核心态 2.2 s / 3 s；失败的打开在内核里排队，12 路并行时单个文件 9–15 s），
+ *        真正提供头文件的只有约 50 个目录。
+ *        依据是静态闭包，不是预测：从源文件与 -include 出发，把每个可能被打开的文件里字面写出的全部查找名（#include / #include_next / #import /
+ *        __has_include / #pragma GCC dependency 的操作数，死分支里的也算）在搜索链每个目录、以及该文件所在目录（引号形式先找那里）里的候选文件
+ *        都并进闭包，直到不再增长。按处理顺序归纳：原命令打开的每个文件都在闭包里，它的每次查找的名字也就都在闭包名字里。
+ *        命令里来自不可变目录（平台、core/variant 所在平台、工具安装目录：版本目录发布后不变）、存在、却没有任何闭包名字也没有 .gch 的搜索目录，
+ *        拿掉后每一次查找（首个命中、#include_next 往后找、__has_include 的真假）都得到同一个文件、同一个路径写法——
+ *        预处理结果、-H 列表、.d、诊断与目标文件逐字节相同；其余目录原样、原顺序保留（@参数文件里的写一份内容寻址的副本）。
+ *        无法证明时（宏算出的名字、不认识的搜索类选项、@参数文件写法在各版本间有歧义、读不到文件、编译器内建目录取不到）照原命令执行。
+ *        可变的文件与目录（sketch、构建目录、版本库以外的目录）记下 stat 与闭包名字的存在性，运行后再核对；运行期间变了，前提不再成立，以原命令为准。
+ * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ */
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { sha256, writeFileAtomic } from '../core/fsx.mjs';
+import { run } from '../core/proc.mjs';
+import { includeLookups } from './directives.mjs';
+
+const isWin = process.platform === 'win32';
+/* 名字与清单一律折叠大小写比较：Windows 与 macOS 缺省文件系统不区分大小写；区分大小写的文件系统上多算只会少拿掉目录 */
+const fold = (s) => s.toLowerCase();
+const absolute = (p) => path.isAbsolute(p) || /^[a-zA-Z]:/.test(p);
+const statOf = (p) => fs.stat(p).catch(() => null);
+const realOf = (p) => fs.realpath(p).catch(() => null);
+/* 可变路径的 stat 印记：目录只记“是目录”（内容按闭包名字的存在性另行核对；编译器往构建目录写目标文件会改目录时间） */
+const stampOf = (st) => (!st ? 'none' : st.isDirectory() ? 'dir' : `${st.isFile() ? 'f' : 'o'}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`);
+const nonAscii = (s) => /[^\x00-\x7f]/.test(s);
+
+/** 编译 / 发现预处理命令的搜索描述：source = argv 里源文件的写法；roots = 不可变目录；scratch = 改写的 @参数文件放处（构建目录下，可相对 cwd）。 */
+export function searchScope(props, source) {
+  const platformOf = (key) => { const v = props.get(key); return v ? path.dirname(path.dirname(v)) : null; };
+  const roots = [props.get('runtime.platform.path'), platformOf('build.core.path'), platformOf('build.variant.path'),
+    ...props.keys().filter((k) => /^runtime\.tools\..+\.path$/.test(k)).map((k) => props.get(k))];
+  const build = props.resolve('build.path');
+  return { source, roots: [...new Set(roots.filter((r) => r && absolute(r)))], scratch: build ? path.join(build, 'search') : null };
+}
+
+/* ------------------------------------------------------------------ *
+ *  @参数文件：GCC 驱动用 libiberty 的 buildargv 切分（空白分隔，单双引号成组，反斜杠转义下一个字符），展开出的 @file 再展开（expandargv）。
+ *  各版本对引号里的反斜杠、反斜杠换行、未闭合引号的处理不同：遇到这些写法返回 null（无法确定），只认各版本一致的部分。
+ *  按字节处理（latin1 与字节一一对应），改写时原样写回。
+ * ------------------------------------------------------------------ */
+const SPACE = new Set([' ', '\t', '\n', '\r', '\f', '\v']);
+
+export function parseResponseFile(text) {
+  const args = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && SPACE.has(text[i])) i++;
+    if (i >= text.length) break;
+    let arg = ''; let sq = false; let dq = false;
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (SPACE.has(c) && !sq && !dq) break;
+      if (c === '\\') {
+        if (sq || dq || i + 1 >= text.length || text[i + 1] === '\n' || text[i + 1] === '\r') return null;
+        arg += text[++i];
+      } else if (sq) { if (c === "'") sq = false; else arg += c; }
+      else if (dq) { if (c === '"') dq = false; else arg += c; }
+      else if (c === "'") sq = true;
+      else if (c === '"') dq = true;
+      else arg += c;
+    }
+    if (sq || dq) return null;
+    args.push(arg);
+  }
+  return args;
+}
+
+/** 参数 → @参数文件文本：特殊字符一律在引号外用反斜杠转义（各版本切分结果相同）；含换行的参数写不出无歧义的形式，返回 null。 */
+export function responseFileText(args) {
+  if (args.some((a) => /[\r\n]/.test(a))) return null;
+  return `${args.map((a) => (a === '' ? "''" : a.replace(/[\s'"\\]/g, (c) => `\\${c}`))).join(' ')}\n`;
+}
+
+/* 参数树：{value} 或 {ref（原 @参数）, file, items}；按原顺序展开。读不到的 @file GCC 当普通参数——不去猜，返回 null */
+async function expandArgs(args, cwd, depth, watch) {
+  const items = [];
+  for (const value of args) {
+    if (!value.startsWith('@') || value.length === 1) { items.push({ value }); continue; }
+    if (depth >= 8) return null;
+    const file = path.resolve(cwd, value.slice(1));
+    const st = await statOf(file);
+    const bytes = st?.isFile() ? await fs.readFile(file).catch(() => null) : null;
+    if (!bytes) return null;
+    watch(file, st);
+    const text = bytes.toString('latin1');
+    if (nonAscii(text)) return null; // 非 ASCII 字节：GCC 按 ANSI 代码页理解其中的路径，这里对应不上
+    const parsed = parseResponseFile(text);
+    const sub = parsed && await expandArgs(parsed, cwd, depth + 1, watch);
+    if (!sub) return null;
+    items.push({ ref: value, file, items: sub });
+  }
+  return items;
+}
+
+const flatten = (items, out = []) => {
+  for (const it of items) if (it.items) flatten(it.items, out); else out.push(it);
+  return out;
+};
+
+/* ------------------------------------------------------------------ *
+ *  选项分析：命令里的搜索目录（可拿掉的参数）、强制包含、源文件的语言、探测内建目录用的其余参数。
+ *  不认识的搜索类选项、额外的输入文件、读不全的写法都按无法证明处理（null）。
+ * ------------------------------------------------------------------ */
+const DIR_FLAGS = ['-iwithprefixbefore', '-iwithprefix', '-idirafter', '-isystem', '-iquote', '-I']; // 长的在前
+const VALUE_FLAGS = ['-iprefix', '-include', '-imacros', '-x'];
+const KNOWN_I = ['-iprefix', '-isysroot', '-imultilib', '-imultiarch', '-iplugindir=', '-include', '-imacros', ...DIR_FLAGS];
+/* 取独立参数值的其他常见选项：值不当作选项或输入文件看 */
+const TAKES_VALUE = new Set(['-D', '-U', '-A', '-isysroot', '-imultilib', '-imultiarch', '-Xlinker', '-Xassembler', '-T', '-L', '-aux-info', '--param', '-e', '-u', '-z']);
+const unprovable = (v) => v === '-' || v === '-remap' || v === '-I-' || v === '-Xpreprocessor' || v.startsWith('-Wp,') || v.startsWith('--include')
+  || v.startsWith('--imacros') || v === '-fmodules-ts' || v === '-fmodules' || v.startsWith('-fmodule-') || v === '-fpreprocessed' || v.startsWith('-F')
+  || v.startsWith('-cxx-isystem') || v.startsWith('-isystem-') || (v.startsWith('-i') && !KNOWN_I.some((k) => v.startsWith(k)));
+const LANGS = { '.c': 'c', '.cpp': 'c++', '.cc': 'c++', '.cxx': 'c++', '.c++': 'c++', '.cp': 'c++', '.CPP': 'c++', '.S': 'assembler-with-cpp', '.sx': 'assembler-with-cpp' };
+/* 探测内建目录时去掉：输出、依赖、阶段开关（统一换成 -E -v，输入是空的标准输入） */
+const PROBE_SKIP = new Set(['-c', '-E', '-S', '-M', '-MM', '-MD', '-MMD', '-MG', '-MP', '-H', '-v', '-P', '-C', '-CC']);
+const PROBE_SKIP_VALUE = new Set(['-o', '-MF', '-MT', '-MQ']);
+
+function analyze(flat, source, cwd) {
+  let prefix = null; let lang = null; let sourceLang;
+  const dirs = []; const forced = []; const probe = [];
+  for (let i = 0; i < flat.length; i++) {
+    const v = flat[i].value;
+    if (unprovable(v)) return null;
+    const dirFlag = DIR_FLAGS.find((f) => v.startsWith(f));
+    const valueFlag = dirFlag ? null : VALUE_FLAGS.find((f) => v.startsWith(f));
+    const flag = dirFlag ?? valueFlag;
+    if (flag) {
+      const separate = v === flag;
+      const value = separate ? flat[i + 1]?.value : v.slice(flag.length);
+      if (value === undefined) return null;
+      if (dirFlag) {
+        if (value === '' || value.startsWith('=') || value.startsWith('$SYSROOT')) return null;
+        if (dirFlag.startsWith('-iwithprefix') && prefix === null) return null; // GCC 自己的前缀：写法不可知
+        const raw = dirFlag.startsWith('-iwithprefix') ? prefix + value : value;
+        dirs.push({ raw: absolute(raw) ? raw : path.join(cwd, raw), items: separate ? [flat[i], flat[i + 1]] : [flat[i]] });
+      } else if (flag === '-include' || flag === '-imacros') forced.push(value);
+      else {
+        if (flag === '-iprefix') prefix = value;
+        else lang = value === 'none' ? null : value;
+        probe.push(...(separate ? [v, value] : [v]));
+      }
+      if (separate) i++;
+      continue;
+    }
+    if (!v.startsWith('-')) {
+      if (v !== source || sourceLang !== undefined) return null; // 额外的输入文件
+      sourceLang = lang;
+      continue;
+    }
+    if (PROBE_SKIP.has(v) || v.startsWith('-save-temps') || /^-(M[FTQ]|o)./.test(v)) continue;
+    if (PROBE_SKIP_VALUE.has(v)) { i++; continue; }
+    probe.push(v);
+    if (TAKES_VALUE.has(v)) {
+      if (flat[i + 1] === undefined) return null;
+      probe.push(flat[++i].value);
+    }
+  }
+  if (sourceLang === undefined) return null;
+  const language = sourceLang ?? LANGS[path.extname(source)] ?? null;
+  return language ? { dirs, forced, lang: language, probe } : null;
+}
+
+/* ------------------------------------------------------------------ *
+ *  编译器内建搜索目录（libstdc++、newlib、GCC 自带头文件）：同一命令去掉搜索目录、强制包含、源文件与输出，对空输入跑一次 -E -v；进程内按参数记忆。
+ *  Windows 上旧 GCC 按 ANSI 代码页输出路径：另加 -idirafter <工具链根>（排在链尾），它的输出字节就是根目录的写法，
+ *  内建目录以它开头的换回 Unicode 写法；对不上、或换出的目录不存在，就无法证明（null）。
+ * ------------------------------------------------------------------ */
+const builtinMemo = new Map();
+const GCC_ENV = ['CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'OBJC_INCLUDE_PATH', 'GCC_EXEC_PREFIX', 'COMPILER_PATH'];
+
+function builtinDirs(exe, probe, lang, cwd) {
+  const root = /[\\/]/.test(exe) ? path.dirname(path.dirname(path.resolve(cwd, exe))) : null;
+  const args = [...probe, ...(root ? ['-idirafter', root] : []), '-E', '-v', '-x', lang, '-o', os.devNull, '-'];
+  const key = JSON.stringify([exe, args, cwd, GCC_ENV.map((k) => process.env[k] ?? null)]);
+  if (!builtinMemo.has(key)) {
+    /* 不随调用者取消：结果进程内共用；空输入的 -E 很快结束，超时只兜住异常的编译器 */
+    builtinMemo.set(key, run(exe, args, { cwd, input: '', timeoutMs: 60_000, binary: true })
+      .then((r) => (r.code === 0 ? searchList(r.stderr.toString('latin1'), root) : null)));
+  }
+  return builtinMemo.get(key);
+}
+
+async function searchList(text, root) {
+  const lines = text.split(/\r?\n/);
+  const start = lines.findIndex((l) => l.startsWith('#include "..." search starts here:'));
+  const end = lines.findIndex((l) => l.startsWith('End of search list.'));
+  if (start < 0 || end < start) return null;
+  const listed = lines.slice(start + 1, end).filter((l) => !l.startsWith('#include')).map((l) => l.replace(/^ /, ''));
+  if (listed.some((l) => l.endsWith('(framework directory)'))) return null; // Darwin 框架目录：另一套查找规则
+  const norm = (s) => s.replace(/\\/g, '/').replace(/\/+$/, '');
+  const echo = root ? listed.pop() : null;
+  if (root && (echo === undefined || (!nonAscii(echo) && fold(path.resolve(echo)) !== fold(path.resolve(root))))) return null;
+  const out = [];
+  for (const line of listed) {
+    let dir = line;
+    if (nonAscii(line)) {
+      const e = norm(echo ?? ''); const n = norm(line);
+      if (!e || !n.startsWith(`${e}/`) || nonAscii(n.slice(e.length))) return null;
+      dir = root + n.slice(e.length);
+    }
+    if (!(await statOf(dir))?.isDirectory()) return null;
+    out.push(dir);
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ *
+ *  目录清单（相对路径，折叠大小写，跟随链接；链接指回上层成环时为 null）与文件的查找名：不可变的进程级记忆，可变的每个计划重新取。
+ * ------------------------------------------------------------------ */
+async function listDir(root) {
+  const out = new Set();
+  let cyclic = false;
+  const visit = async (dir, rel, stack) => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    await Promise.all(entries.map(async (e) => {
+      const full = path.join(dir, e.name); const name = rel ? `${rel}/${e.name}` : e.name;
+      const st = e.isSymbolicLink() ? await statOf(full) : e;
+      if (st?.isDirectory()) {
+        const real = e.isSymbolicLink() ? await realOf(full) : null;
+        if (real && stack.some((s) => fold(s) === fold(real))) { cyclic = true; return; }
+        await visit(full, name, real ? [...stack, real] : stack);
+      } else if (st?.isFile()) out.add(fold(name));
+    }));
+  };
+  await visit(root, '', [(await realOf(root)) ?? root]);
+  return cyclic ? null : out;
+}
+
+/* 进程级记忆，只存不可变路径的事实（各计划按自己的 roots 再判断可变与否） */
+const fixedListings = new Map(); // 目录（原样写法）→ Promise<Set|null>：递归清单
+const fixedEntries = new Map(); // 目录 → Promise<Set|null>：只列一层（含 .. 的名字逐段走）
+const fixedNames = new Map(); // 文件（实际路径）→ Promise<string[]|null>
+const fixedReals = new Map(); // 路径 → 实际路径
+const fixedFiles = new Map(); // 原样路径 → {file, dir}（文件与所在目录的实际路径）
+const fixedDirs = new Map(); // 原样路径 → Promise<boolean>：是不是目录
+const fixedDotted = new Map(); // 不可变锚点下拼出的路径 → Promise<boolean>：是不是文件
+
+const namesIn = (file) => fs.readFile(file).then((b) => includeLookups(b.toString('utf8')), () => null);
+const entriesOf = (dir) => fs.readdir(dir).then((names) => new Set(names.map(fold)), () => null);
+
+/* 查找名的形状：普通相对名（清单里的键）、开头若干个 .. 再接普通路径（逐段走）、其余（中间夹 ..）无法证明 */
+function shapeOf(n) {
+  const parts = n.replace(/\\/g, '/').split('/').filter((p) => p !== '' && p !== '.');
+  const up = parts.findIndex((p) => p !== '..');
+  if (up < 0 || parts.slice(up).includes('..')) return null;
+  const rest = parts.slice(up).join('/');
+  return up === 0 ? { key: fold(rest) } : { up, rest };
+}
+
+/* ------------------------------------------------------------------ *
+ *  计划：闭包 → 拿掉哪些搜索目录 → 改写后的 argv；可变事实留给 stale() 在运行后核对。
+ * ------------------------------------------------------------------ */
+const identity = (cmd) => ({ argv: cmd.argv, chain: 0, dropped: 0, stale: async () => false });
+
+/** builtin：编译器内建目录（缺省对编译器跑一次 -E -v 探测；单测可直接给）。 */
+export async function searchPlan(cmd, { signal, builtin: given } = {}) {
+  const scope = cmd.search;
+  if (!scope?.scratch) return identity(cmd);
+  const cwd = path.resolve(cmd.cwd ?? process.cwd());
+  const roots = (await Promise.all(scope.roots.map(realOf))).filter(Boolean);
+  /* 实际路径（realpath 的规范写法）在不在某个根下：按前缀比较（Windows 不分大小写），本计划内记忆 */
+  const prefixes = roots.map((r) => (isWin ? fold(r) : r).replace(/[\\/]+$/, '') + path.sep);
+  const verdicts = new Map();
+  const fixed = (r) => {
+    if (!r) return false;
+    if (!verdicts.has(r)) { const k = (isWin ? fold(r) : r) + path.sep; verdicts.set(r, prefixes.some((p) => k.startsWith(p))); }
+    return verdicts.get(r);
+  };
+  const reals = new Map();
+  const real = (p) => {
+    if (!reals.has(p)) {
+      reals.set(p, (async () => {
+        const abs = path.resolve(cwd, p);
+        if (fixedReals.has(abs)) return fixedReals.get(abs);
+        const r = await realOf(abs);
+        if (fixed(r)) fixedReals.set(abs, r);
+        return r;
+      })());
+    }
+    return reals.get(p);
+  };
+
+  /* 可变事实：文件 stat（含 @参数文件；不存在也记）与可变目录里闭包名字的存在性 */
+  const watched = new Map();
+  const watch = (file, st) => { if (!watched.has(file)) watched.set(file, stampOf(st)); };
+  const tree = await expandArgs(cmd.argv.slice(1), cwd, 0, watch);
+  const info = tree && analyze(flatten(tree), scope.source, cwd);
+  if (!info) return identity(cmd);
+  const builtin = given ?? await builtinDirs(cmd.argv[0], info.probe, info.lang, cwd);
+  if (!builtin) return identity(cmd);
+
+  /* 位置 = 一个会被拼上查找名去打开的目录：搜索链（命令里的目录 + 内建目录）与包含者所在目录 */
+  const mutableListings = new Map();
+  const locations = new Map();
+  const location = (raw) => {
+    if (!locations.has(raw)) {
+      locations.set(raw, (async () => {
+        const r = await real(raw);
+        if (fixed(r) && !fixedDirs.has(raw)) fixedDirs.set(raw, statOf(raw).then((st) => Boolean(st?.isDirectory())));
+        const st = fixed(r) ? null : await statOf(raw);
+        const exists = fixed(r) ? await fixedDirs.get(raw) : Boolean(st?.isDirectory());
+        if (!fixed(r)) watch(path.resolve(cwd, raw), st);
+        const memo = fixed(r) ? fixedListings : mutableListings;
+        if (!memo.has(raw)) memo.set(raw, exists ? listDir(raw) : Promise.resolve(new Set()));
+        return { raw, real: r, fixed: fixed(r), exists, list: await memo.get(raw) };
+      })());
+    }
+    return locations.get(raw);
+  };
+  const chain = [];
+  const seen = new Set();
+  for (const raw of [...info.dirs.map((d) => d.raw), ...builtin]) {
+    if (seen.has(fold(raw))) continue;
+    seen.add(fold(raw));
+    chain.push(location(raw));
+  }
+  const chainLocs = await Promise.all(chain);
+  if (chainLocs.some((l) => l.list === null)) return identity(cmd);
+
+  /* 含 .. 的名字：Windows 按字面规范化路径（Win32 的语义），POSIX 从目录的实际路径往上；之后逐段在一层清单里找，不逐个目录试打开 */
+  /* 锚点 = 位置往上 up 层（同一位置、同一层数本计划内只算一次）；不可变锚点下的结论进程级记忆 */
+  const anchors = new Map();
+  const anchorOf = (loc, up) => {
+    const id = `${loc.raw}\n${up}`;
+    if (!anchors.has(id)) {
+      anchors.set(id, (async () => {
+        const base = isWin ? path.resolve(cwd, loc.raw) : loc.real;
+        if (!base) return null;
+        const anchor = path.resolve(base, ...Array(up).fill('..'));
+        return { anchor, fixed: fixed(await real(anchor)) };
+      })());
+    }
+    return anchors.get(id);
+  };
+  const dottedIn = async (a, shape) => {
+    if (!a) return false;
+    const target = a.anchor + path.sep + shape.rest.split('/').join(path.sep);
+    if (!a.fixed) {
+      const st = await statOf(target);
+      watch(target, st);
+      return Boolean(st?.isFile());
+    }
+    if (!fixedDotted.has(target)) {
+      fixedDotted.set(target, (async () => {
+        let dir = a.anchor;
+        for (const seg of shape.rest.split('/')) {
+          if (!fixedEntries.has(dir)) fixedEntries.set(dir, entriesOf(dir));
+          if (!(await fixedEntries.get(dir))?.has(fold(seg))) return false;
+          dir = path.join(dir, seg);
+        }
+        return Boolean((await statOf(target))?.isFile());
+      })());
+    }
+    return fixedDotted.get(target);
+  };
+  const dottedAt = async (loc, n, shape) => dottedIn(await anchorOf(loc, shape.up), shape);
+  /* 搜索链按锚点分组：几百个目录往上同样层数只落在几十个锚点上，含 .. 的名字每个锚点只问一次 */
+  const groups = new Map();
+  const groupsFor = (up) => {
+    if (!groups.has(up)) {
+      groups.set(up, Promise.all(chainLocs.map((loc) => anchorOf(loc, up))).then((as) => {
+        const byAnchor = new Map();
+        as.forEach((a, i) => { if (a) { if (!byAnchor.has(a.anchor)) byAnchor.set(a.anchor, { a, locs: [] }); byAnchor.get(a.anchor).locs.push(chainLocs[i]); } });
+        return [...byAnchor.values()];
+      }));
+    }
+    return groups.get(up);
+  };
+  const dottedHolders = new Set(); // 链上有含 .. 的闭包名字的目录
+
+  /* 闭包：同一实际文件从不同目录到达时按（文件, 所在目录）各算一次——引号形式先找各自的所在目录 */
+  const names = new Map(); // 普通名字的键 → 原写法
+  const dotted = new Map(); // 含 .. 的名字 → 形状
+  const usedLocations = new Map();
+  const visited = new Set();
+  const scanned = new Map();
+  let work = [];
+  let ok = true;
+  const absolutes = [];
+  const fresh = [];
+  /* 名字登记：新名字之后要在整条搜索链里找；每个名字只展开一次 */
+  const addName = (n) => {
+    if (nonAscii(n)) { ok = false; return null; }
+    if (absolute(n)) { absolutes.push(n); return null; }
+    const shape = shapeOf(n);
+    if (!shape) { ok = false; return null; }
+    if (shape.key !== undefined) { if (!names.has(shape.key)) { names.set(shape.key, n); fresh.push(n); } }
+    else if (!dotted.has(n)) { dotted.set(n, shape); fresh.push(n); }
+    return shape;
+  };
+  const probeAt = async (loc, n, shape) => {
+    if (shape.key !== undefined ? loc.list.has(shape.key) : await dottedAt(loc, n, shape)) work.push(`${loc.raw}/${n}`);
+  };
+  const visit = async (p) => {
+    let known = fixedFiles.get(p);
+    if (!known || !fixed(known.file) || !fixed(known.dir)) {
+      const st = await statOf(p);
+      if (!st?.isFile()) return [];
+      const [file, dir] = await Promise.all([real(p), real(path.dirname(p))]);
+      if (!file || !dir) { ok = false; return []; }
+      known = { file, dir };
+      if (fixed(file) && fixed(dir)) fixedFiles.set(p, known);
+      else if (!fixed(file)) watch(file, st);
+    }
+    const id = `${fold(known.file)}\n${fold(known.dir)}`;
+    if (visited.has(id)) return [];
+    visited.add(id);
+    if (!scanned.has(known.file)) {
+      const memo = fixed(known.file) ? fixedNames : null;
+      if (memo && !memo.has(known.file)) memo.set(known.file, namesIn(p));
+      scanned.set(known.file, memo ? memo.get(known.file) : namesIn(p));
+    }
+    const found = await scanned.get(known.file);
+    if (found === null) { ok = false; return []; }
+    const loc = await location(path.dirname(p));
+    if (loc.list === null) { ok = false; return []; }
+    if (!loc.fixed) usedLocations.set(loc.raw, loc);
+    return found.map((n) => ({ n, loc }));
+  };
+
+  /* 起点：源文件；-include / -imacros 的相对名字先找 cwd（再走搜索链）；GCC 在 glibc 目标上隐式预包含的 stdc-predef.h 只走搜索链 */
+  absolutes.push(path.resolve(cwd, scope.source));
+  for (const n of info.forced) if (!absolute(n)) absolutes.push(path.resolve(cwd, n));
+  for (const n of [...info.forced, 'stdc-predef.h']) addName(n);
+  for (const loc of chainLocs) if (!loc.fixed) usedLocations.set(loc.raw, loc);
+  const pairs = [];
+  while (ok && (work.length || fresh.length || pairs.length || absolutes.length)) {
+    if (signal?.aborted) return identity(cmd);
+    for (const p of absolutes.splice(0)) {
+      const st = await statOf(p);
+      const r = st ? await real(p) : null;
+      if (!fixed(r)) watch(r ?? path.resolve(cwd, p), st);
+      if (st?.isFile()) work.push(p);
+    }
+    const batch = work; work = [];
+    for (const found of await Promise.all(batch.map(visit))) {
+      for (const { n, loc } of found) { const shape = addName(n); if (shape) pairs.push({ n, loc, shape }); }
+    }
+    if (!ok) break;
+    for (const n of fresh.splice(0)) {
+      const shape = shapeOf(n);
+      if (shape.key !== undefined) { for (const loc of chainLocs) if (loc.list.has(shape.key)) work.push(`${loc.raw}/${n}`); continue; }
+      for (const { a, locs } of await groupsFor(shape.up)) {
+        if (!(await dottedIn(a, shape))) continue;
+        for (const loc of locs) { dottedHolders.add(loc.raw); work.push(`${loc.raw}/${n}`); }
+      }
+    }
+    await Promise.all(pairs.splice(0).map(({ n, loc, shape }) => probeAt(loc, n, shape)));
+  }
+  if (!ok) return identity(cmd);
+
+  /* 拿掉：命令里来自不可变目录、存在、没有任何闭包名字（含 .. 的按拼出的路径问）、也没有预编译头的目录 */
+  const keys = [...names.keys()];
+  const needed = async (loc) => {
+    if (keys.some((k) => loc.list.has(k))) return true;
+    for (const f of loc.list) if (f.endsWith('.gch') || f.includes('.gch/')) return true;
+    return dottedHolders.has(loc.raw);
+  };
+  const needs = new Map();
+  let dropped = 0;
+  const byRaw = new Map(chainLocs.map((l) => [fold(l.raw), l]));
+  for (const d of info.dirs) {
+    const loc = byRaw.get(fold(d.raw));
+    if (!loc.fixed || !loc.exists) continue; // 可变目录不动；不存在的留给 GCC 照常忽略（-Wmissing-include-dirs 等诊断不变）
+    if (!needs.has(fold(loc.raw))) needs.set(fold(loc.raw), await needed(loc));
+    if (needs.get(fold(loc.raw))) continue;
+    for (const it of d.items) it.dropped = true;
+    dropped++;
+  }
+  if (!dropped) return identity(cmd);
+
+  /* 改写：顶层参数直接去掉；@参数文件里有被拿掉的就写一份内容寻址的副本，放在原位置（GCC 相对 cwd 解析 @file） */
+  const scratch = path.resolve(cwd, scope.scratch);
+  const render = async (items) => {
+    const out = [];
+    for (const it of items) {
+      if (!it.items) { if (!it.dropped) out.push(it.value); continue; }
+      if (!flatten(it.items).some((x) => x.dropped)) { out.push(it.ref); continue; }
+      const inner = await render(it.items);
+      const text = inner && responseFileText(inner);
+      if (!text) return null;
+      const file = path.join(scratch, `${sha256(text).slice(0, 24)}.rsp`);
+      if (!(await statOf(file))?.isFile()) await writeFileAtomic(file, Buffer.from(text, 'latin1'));
+      /* 与 scratch 给出的写法相同：非 ASCII 构建目录时相对 cwd，否则绝对（固定工作目录下也保持绝对，不让旧 GCC 拼出超长路径） */
+      out.push(`@${absolute(scope.scratch) ? file : path.relative(cwd, file).split(path.sep).join('/')}`);
+    }
+    return out;
+  };
+  const rendered = await render(tree);
+  if (!rendered) return identity(cmd);
+
+  /* 运行后核对：可变文件的 stat、可变目录里闭包名字的存在性（重新列目录） */
+  const presence = (lists) => JSON.stringify(lists.map((l) => (l === null ? null : keys.filter((k) => l.has(k)))));
+  const mutable = [...usedLocations.values()];
+  const before = presence(mutable.map((l) => l.list));
+  const stale = async () => {
+    for (const [file, stamp] of watched) if (stampOf(await statOf(file)) !== stamp) return true;
+    return presence(await Promise.all(mutable.map((l) => (l.exists ? listDir(l.raw) : Promise.resolve(new Set()))))) !== before;
+  };
+  return { argv: [cmd.argv[0], ...rendered], chain: chainLocs.length, dropped, stale };
+}
+
+/**
+ * 按缩短的搜索链执行 exec(argv)。运行后可变输入（stat、闭包名字的存在性）与计划时不同：缩短的前提不再成立，这次结果作废、以原命令执行的结果为准。
+ * 没有 cmd.search、无法证明或没有可拿掉的目录时就是 exec(cmd.argv)。
+ */
+export async function runSearched(cmd, exec, opts = {}) {
+  const { signal } = opts;
+  const plan = await searchPlan(cmd, opts);
+  const r = await exec(plan.argv);
+  if (plan.argv === cmd.argv || signal?.aborted || !(await plan.stale())) return r;
+  return exec(cmd.argv);
+}
