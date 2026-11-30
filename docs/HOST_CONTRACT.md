@@ -106,7 +106,7 @@ const ctx = await createContext({
 - 构建的工作目录与调用方无关：`build` / `prepareSimulation` / `simulate` 的内部构建把全部配方（编译、发现预处理、归档、链接、产物转换、钩子）放在固定目录 `ITERB_HOME/cache/cwd` 里执行（Windows 非 ASCII 构建目录照旧以构建目录为 cwd 并映射掉）。GCC `-g` 把编译时的 cwd 写进每个目标文件（`DW_AT_comp_dir`），以前它是宿主进程的 cwd：同一个库在两个工作树、两个宿主进程里编出不同的目标文件，全局目标文件缓存跨目录全部未命中。现在宿主从哪里启动都得到同一份目标文件、`core.a` 与 ELF；相对写法的 `libraries` 目录按宿主进程的 cwd 解析成绝对路径。烧录、调试等构建之外的配方仍在宿主进程的 cwd 执行。
 - 全局缓存容量：`ITERB_HOME/cache/objects`（目标文件）、`cache/discovery`（依赖发现）与缺省位置的构建目录 `cache/builds/<键>`（没给 `buildDir` 时按 sketch 路径、FQBN 与属性分键）合计上限取 `ITERB_CACHE_LIMIT` 或 `config.json` 的 `cacheLimit`（字节数或 `500M` / `2G` 写法，1024 进制；缺省 `2G`；`0` 不设上限；写错报 `USAGE`）。
   按键目录最近最少使用淘汰：读或发布之前先把键目录的修改时间置为现在（构建目录在构建与仿真运行开始、结束时各置一次），编译了单元的 `build` 结束时与 `gc` 时从最久未用的删起，最近 10 分钟内用过的不删（所以合计可以暂时超出上限）；
-  删除先改名再核对修改时间，改名前一刻被用到的还原，Windows 上有文件正被打开的跳过。正在读的构建拿不到被淘汰的条目时按未命中照常编译，不会读到半截条目。`gc({all: true})` 清空这两个缓存与 core 缓存。
+  删除先改名再核对修改时间，改名前一刻被用到的还原，Windows 上有文件正被打开的跳过。正在读的构建拿不到被淘汰的条目时按未命中照常编译，不会读到半截条目。`gc({all: true})` 清空这两个缓存与 core 缓存。`gc({scope: 'build'})`（宿主的“清理编译缓存”）只动编译缓存：不看上限与最近使用，清掉全部未占用的构建目录与这两个缓存的键目录，构建中、仿真占用中的构建目录跳过且不等待，扫描后被用到的键目录还原；不碰 `downloads/`、`packages/`、`libraries/`、被取代的工具与 core 缓存（core 条目的读者逐个文件复制、不先 touch，读到一半被改名会让那次构建失败），因此与进行中的安装、编译可以同时进行；与 `all` 同给或其他 `scope` 报 `USAGE`。
   构建目录：正在构建（`build`、CMake 构建）或正在仿真运行（`simulate`，含交给它的 `artifact` 的构建目录）期间被占用，无论多久都不被淘汰，`gc` 也不动它（构建持有目录唯一的锁 `<buildDir>.lock`，淘汰与 `gc` 不等待地拿它、拿不到就跳过；仿真运行在同一把锁下登记占用标记 `cache/builds/.use-<键>-<pid>-*`，进程不在了就不算，由 `gc` 收走）；
   其余时间按上面的规则淘汰，`gc` 不看最近使用、清掉全部未占用的。临时目录里的 sketch 每次都是新键，以前只有 `gc` 才回收，现在同样受上限约束。
   宿主保存的 `prepareSimulation` 产物在构建目录被淘汰后 `simulate({artifact})` 报 `SIM_ARTIFACT_STALE`（产物文件不在了），重新 `prepareSimulation` 即可；给了自己的 `buildDir`（不在 `cache/builds` 下）的不受容量管理。
@@ -615,7 +615,7 @@ ESP Arduino `analogRead` / `analogReadMilliVolts` 接管先询问固定 SDK 的�
 | `upload(ctx, {sketch, fqbn, port, inputDir?, buildDir?, platformVersion?, verify?, data?, dataOnly?, signal?})` | `data` 时固件之后把镜像写到数据分区（§11） |
 | `prepare(ctx, {fqbn, platformVersion?, build?, signal?})` | 预装烧录与串口工具，之后离线可烧；`build: true` 连同编译配方引用的工具（与 `build` 同一组 `recipe.*` 键，不编译），之后离线可编译，结果多 `buildTools`。开装前发 `plan` 事件 `{items: [{name, fileName, size}], bytes, complete}`：平台未装时先报平台归档（`complete: false`），工具解析完再报完整清单（`complete: true`）；`items[].fileName` 与随后 `progress` 事件的 `label` 相同，宿主可据此汇总整体进度。全部已装时清单为空、不下载 |
 | `monitor(ctx, {port, baud?, timeout?, until?, signal?, onData?, input?})` | `onData(chunk)` 实时回调；`input` 是可读流，转发到端口 |
-| `ports(ctx)` / `list(ctx)` / `doctor(ctx)` / `gc(ctx, {all?})` | `gc` 缺省另把目标文件 / 发现缓存淘汰到容量上限（§2），`all` 清空 core、目标文件、发现缓存与下载 |
+| `ports(ctx)` / `list(ctx)` / `doctor(ctx)` / `gc(ctx, {all?, scope?})` | `gc` 缺省另把目标文件 / 发现缓存淘汰到容量上限（§2），`all` 清空 core、目标文件、发现缓存与下载；`scope: 'build'` 只清构建目录、目标文件与发现缓存（§2），不碰下载、平台、工具、库与 core 缓存 |
 | `update(ctx)` / `search(ctx, text)` | 索引经 `ctx.fetch` 下载 |
 | `prepareSimulation(ctx, {sketch, fqbn, wired?, platformVersion?, buildDir?, libraries?, properties?, data?, deviceBuild?, signal?})` | 只构建：返回可反复交给 `simulate({artifact})` 的仿真产物（§4.2）；给了 `deviceBuild` 且构建身份相同就采用它、不编译 |
 | `simulationBuildPlan(ctx, {fqbn, wired?, platformVersion?, signal?})` | 不构建：`{fqbn, wired, sameAsDevice}`，仿真构建是否就是设备构建（§4.2） |

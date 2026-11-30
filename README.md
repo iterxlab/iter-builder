@@ -124,7 +124,7 @@ iterb sim-devices                  list the peripheral types a circuit can use
 iterb runtime-info [--json]        package version, API contract and runtime implementation digest
 iterb debug [sketch] -b <fqbn>     [--info] [--port 3333]  on-chip debugging: platform OpenOCD + gdb
 iterb monitor -p <port>            [--baud 115200] [--timeout 10s] [--until <regex>]
-iterb ports | list | remove | doctor | gc [--all] | mirror export <dir>
+iterb ports | list | remove | doctor | gc [--all|--build] | mirror export <dir>
 iterb lib search <text> | lib install <name[@ver]> | lib list
 ```
 

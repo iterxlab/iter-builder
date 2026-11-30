@@ -237,9 +237,9 @@ export const COMMANDS = {
     human: (r) => `✓ ${r.file}`,
   },
   gc: {
-    usage: 'iterb gc [--all]                  free regenerable caches, trim object/discovery caches to ITERB_CACHE_LIMIT (--all: core, object and discovery caches and downloads too)',
-    args: { boolean: ['all'] },
-    run: (ctx, { flags }) => api.gc(ctx, { all: flags.all }),
+    usage: 'iterb gc [--all|--build]          free regenerable caches, trim object/discovery caches to ITERB_CACHE_LIMIT (--all: core, object and discovery caches and downloads too; --build: only the build cache — build directories, object and discovery caches, nothing else)',
+    args: { boolean: ['all', 'build'] },
+    run: (ctx, { flags }) => api.gc(ctx, { all: flags.all, ...(flags.build ? { scope: 'build' } : {}) }),
     human: (r) => `freed ${(r.freedBytes / 1048576).toFixed(1)} MB`,
   },
   mirror: {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Feature: `gc({scope: 'build'})` / `iterb gc --build` clears only the build cache.** Hosts asked for a "clear the build cache" action that cannot break an install running at the same time. `gc({all: true})` also deletes `downloads/` (an install mid-download loses its `.part` under its own `<file>.lock`), and the default `gc` also removes tool versions no installed platform depends on (a platform being installed has not registered its tools yet). Scope `build` removes every unused build directory under `cache/builds` and every key under `cache/objects` and `cache/discovery`, with no cap and no recency check, through the existing safeguards: a build directory whose `<key>.lock` a build holds or that a simulation is reading is skipped without waiting, and a key used between the scan and its rename is restored. It never touches `downloads/`, `packages/`, `libraries/` or superseded tools. `cache/core` is left alone on purpose: a build restoring a core entry copies its files one by one without touching the entry first, so an entry renamed mid-copy would fail that build instead of falling back to a compile. `scope` with `all`, or an unknown scope, is `USAGE`. HOST_CONTRACT §2, §10.
+
 ## 0.2.5 (2026-11-30)
 
 First public open-source release of `@iterx/builder` (`0.2.4` was never published to npm and is included in this release).

@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 core/config 的 dirs，core/fsx 的 rmrf，./install 的 dependedTools，node:fs。
- * [OUTPUT]: 对外提供 collectGarbage(ctx, {all}) → {freedBytes, removed[]}、trimCaches(ctx, {limit, now, writtenBy}) → {totalBytes, freedBytes, removed[]}（全局目标文件 + 依赖发现缓存 + 缺省位置的构建目录按最近最少使用淘汰到容量上限；
+ * [INPUT]: 依赖 core/config 的 dirs，core/errors 的 fail/EXIT，core/fsx 的 rmrf，./install 的 dependedTools，node:fs。
+ * [OUTPUT]: 对外提供 collectGarbage(ctx, {all, scope}) → {freedBytes, removed[]}（scope: 'build' 只清编译缓存，见下）、trimCaches(ctx, {limit, now, writtenBy}) → {totalBytes, freedBytes, removed[]}（全局目标文件 + 依赖发现缓存 + 缺省位置的构建目录按最近最少使用淘汰到容量上限；
  *           writtenBy = 调用方缓存写入全部结束的时刻：同一进程里同一缓存与上限的淘汰正在进行、且在它之后才开始扫描时直接共用那一次的结果）、
  *           buildDirLock(dir)（构建目录唯一的锁路径 <dir>.lock）、useBuildDir(env, dir) → release()（仿真运行期间读用 cache/builds/<键>：占用中不被淘汰或 gc 移走；别处的目录不管）、USE_GRACE_MS。
  * [POS]: store 的空间回收；清理可再生的缓存（构建目录、全局 core 缓存、目标文件缓存与依赖发现缓存、残留下载与已不存在进程留下的解包暂存——平台/工具与库存储里的都算）与被取代的工具版本，已装平台与已发布的库版本永不触碰。
@@ -8,6 +8,10 @@
  *        读者与发布者先 core/fsx 的 touch（修改时间 = 最近使用），淘汰从最久未用的开始，USE_GRACE_MS 之内用过的不动；先改名到 .evict-* 再核对修改时间，
  *        改名前一刻被用过的还原，正被打开的（Windows 上改名失败）跳过；构建目录的唯一互斥是 <键>.lock（buildDirLock）：构建整次持有，淘汰不等待地拿、拿不到就跳过，
  *        仿真读用在同一把锁下登记占用标记，构建中与占用中的目录多久都不动。
+ *        scope: 'build'（宿主的“清理编译缓存”）：只动 cache/builds、cache/objects、cache/discovery——不看容量上限与最近使用，全部清掉，
+ *        但构建目录照旧不等待地拿 <键>.lock、跳过构建中与仿真占用中的，键目录照旧先改名再核对修改时间（改名前一刻被用到的还原）；
+ *        不碰 downloads/、packages/、libraries/、被取代的工具与解包暂存（它们可能属于正在进行的安装，下载只有各自的 <文件>.lock，没有整体互斥）。
+ *        cache/core 也不动：core 条目的读者（build/core restore）不 touch、逐个文件复制，读到一半被改名会让那次构建失败，没有“按未命中照常编译”的保证。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { randomBytes } from 'node:crypto';
@@ -15,6 +19,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { dirs } from '../core/config.mjs';
+import { EXIT, fail } from '../core/errors.mjs';
 import { processAlive, rmrf, touch, withLock } from '../core/fsx.mjs';
 import { dependedTools } from './install.mjs';
 
@@ -55,8 +60,14 @@ async function supersededTools(ctx, root) {
   return out;
 }
 
-/** 默认清构建目录（正在用的除外）与残留，并把全局缓存淘汰到容量上限；--all 额外清全局 core 缓存、目标文件缓存、依赖发现缓存与下载缓存。 */
-export async function collectGarbage(ctx, { all = false } = {}) {
+/** 默认清构建目录（正在用的除外）与残留，并把全局缓存淘汰到容量上限；--all 额外清全局 core 缓存、目标文件缓存、依赖发现缓存与下载缓存；
+ *  scope: 'build' 只清编译缓存（clearBuildCaches）。 */
+export async function collectGarbage(ctx, { all = false, scope } = {}) {
+  if (scope !== undefined && scope !== 'build') throw fail('USAGE', `unknown gc scope "${scope}"`, { exit: EXIT.USAGE, fix: "use scope 'build' (iterb gc --build), or no scope" });
+  if (scope === 'build') {
+    if (all) throw fail('USAGE', "gc scope 'build' cannot be combined with all", { exit: EXIT.USAGE, fix: 'use iterb gc --build or iterb gc --all, not both' });
+    return clearBuildCaches(ctx);
+  }
   const d = dirs(ctx.env);
   const targets = [...(await staleStaging(d.packages)), ...(await staleStaging(d.libraries, 2)), ...(await supersededTools(ctx, d.packages))];
   if (all) targets.push(path.join(d.cache, 'core'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
@@ -71,6 +82,29 @@ export async function collectGarbage(ctx, { all = false } = {}) {
   }
   const trimmed = all ? null : await trimCaches(ctx);
   return { freedBytes: freedBytes + (trimmed?.freedBytes ?? 0), removed: [...removed, ...(trimmed?.removed ?? [])] };
+}
+
+/**
+ * 只清编译缓存：cache/builds 下全部未占用的构建目录（拿 <键>.lock 不等待，构建中、仿真占用中的跳过）与 cache/objects、cache/discovery 的全部键目录
+ * （先改名再核对修改时间，Windows 上正被打开的跳过）；连带收走死进程留下的 .evict-*、占用标记与目录已不在的锁。不看容量上限与最近使用。
+ * 不碰 downloads/、packages/、libraries/、cache/core 与被取代的工具（见文件头）。
+ */
+async function clearBuildCaches(ctx) {
+  const d = dirs(ctx.env);
+  const leftovers = [...(await staleEvictions(d.cache)), ...(await staleUseMarkers(d.cache))];
+  let freedBytes = 0;
+  for (const t of leftovers) { freedBytes += await sizeOf(t); await rmrf(t); }
+  const removed = [...leftovers, ...(await releaseStaleBuildLocks(d.cache))];
+  for (const u of await buildDirs(d.cache)) {
+    if (!(await evictBuild(u, { anyAge: true }))) continue;
+    freedBytes += u.size; removed.push(u.dir);
+  }
+  const keys = (await Promise.all(LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c))))).flat();
+  for (const u of keys) {
+    if (!(await evictKey(u))) continue;
+    freedBytes += u.size; removed.push(u.dir);
+  }
+  return { freedBytes, removed };
 }
 
 /* ------------------------------------------------------------------ *
