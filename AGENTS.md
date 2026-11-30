@@ -46,6 +46,10 @@ CLAUDE.md - 指向本文件
   宿主可选 unsupported='report'：接不了的设备逐设备列进结果，相关断言 ok:null（level 'unverifiable'），固件级阻断照旧失败。
 - 依赖方向：core ← store ← arduino ← native ← build ← device/sim ← api ← cli/index。
 
+分支与安装约定
+- 远端 `origin` 指向 `https://github.com/iterxlab/iter-builder.git`；双分支约定：`main` 为稳定/生产分支，`dev` 为日常开发分支，日常改动先在 `dev` 开发与验证，确认稳定后再合并到 `main`。
+- 直接从 GitHub 安装：`npm i -g github:iterxlab/iter-builder#main`（生产稳定版）或 `npm i -g github:iterxlab/iter-builder#dev`（开发版）。
+
 开发
 全部在本机跑，不用云端 CI：npm test（单元，含 esptool 黄金哈希与外设世界）· npm run test:e2e（联网，UNO 逐字节一致 + 仿真）· npm run test:e2e:data（联网，ESP32/ESP8266 数据镜像、仿真读回）· npm run test:sim（联网，真实固件驱动外设世界）· npm run verify:boards（常用板全量编译）· npm run bench:esp -- --base <ref|path> --new <ref|path>（引擎 / 替身改动的 ESP 仿真速度对照，见 scripts/bench-esp/README.md）· npm run verify:gate（合并门槛：AVR / ESP32-S3 / ESP32-C3 / 经典 ESP32 各一条真实固件仿真端到端用例；改动仿真、替身、构建配方后合并 dev 前必须跑通）· npm pack --dry-run 核对发布内容。
 

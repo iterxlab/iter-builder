@@ -11,7 +11,8 @@ ESP8266, RP2040/RP2350, STM32, nRF52, SAMD/SAM, Renesas RA, Teensy, CH32V, GD32,
 on **Linux, macOS and Windows**.
 
 ```bash
-npm i -g @iterx/builder
+npm i -g github:iterxlab/iter-builder#main        # stable (production)
+# npm i -g github:iterxlab/iter-builder#dev       # development branch
 iterb build  MySketch -b uno                      # installs only what this board needs, then compiles
 iterb sim    MySketch -b pico                     # runs the firmware in a simulator
 iterb upload MySketch -b esp32-s3 -p /dev/ttyUSB0 # short names or any full FQBN

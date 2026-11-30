@@ -10,7 +10,8 @@ ESP8266、RP2040/RP2350、STM32、nRF52、SAMD/SAM、Renesas RA、Teensy、CH32V
 **Linux / macOS / Windows** 三平台一致。
 
 ```bash
-npm i -g @iterx/builder
+npm i -g github:iterxlab/iter-builder#main        # 稳定版 / 生产分支
+# npm i -g github:iterxlab/iter-builder#dev       # 开发分支
 iterb build  MySketch -b arduino:avr:uno          # 只装这块板需要的工具，然后编译
 iterb sim    MySketch -b arduino:avr:uno          # AVR 仿真运行固件
 iterb upload MySketch -b esp32:esp32:esp32 -p COM5
