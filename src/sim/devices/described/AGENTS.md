@@ -37,7 +37,7 @@ mcp9808.mjs: Microchip MCP9808（DS20005095B）；寄存器指针不自增、13 
 shtc3.mjs: Sensirion SHTC3（Version 4）；16 位命令、延展/不延展 × 先温度/先湿度、测量中写头与不延展读头 NACK、睡眠只认唤醒（其余命令计 unmodeled）、唤醒与软复位 180 µs、ID 产品码位、CRC-8。
 max1704x.mjs: Maxim MAX17043/MAX17044（19-4811 Rev 7）同一 family()；VCELL 125 ms 首次平均后每 500 ms、SOC（ModelGauge 输出直接注入）、CONFIG 的 SLEEP/ALRT/ATHD 与 ALRT 脚、快速启动、POR 命令；VERSION 值与 POR 不应答计 unmodeled。
 ms5xxx.mjs: TE MS5611-01BA03（06/2017）、MS5803-01BA（08/2017）、MS5803-14BA（DA5803-14BA_005）、MS5837-30BA（REV C6）、MS5837-02BA01（07/2017）同一 family()；一字节命令（复位 0x1E、D1/D2 按 OSR、读 ADC 0x00、读 PROM 0xA0+2k），PROM 取手册例值 + AN520 CRC-4（MS5837 在第 0 字高 4 位），转换时间按 ADC 表（02BA 只有最大值），ADC 未转换/重复读/转换中读回 0；物理量反解一阶 + 二阶补偿（含 √ 闭式根，按手册整数向下取整瞄准）；转换中读 ADC/再发转换、复位前读 PROM 计 unmodeled；SPI 不建模。
-lsm6ds.mjs: ST LSM6DS3（DocID026899 Rev 4）与 LSM6DSO（DS12140 Rev 2），同一 family() 两份数据；WHO_AM_I 69h/6Ch、IF_INC 自增、ODR/FS 表与灵敏度、温度（16 / 256 LSB/°C，25 °C 为 0）、XLDA/GDA/TDA、BDU 按寄存器对、SW_RESET；FIFO、嵌入功能、中断、BLE、轴使能/DEN、滤波与功耗模式计 unmodeled。
+lsm6ds.mjs: ST LSM6DS3（DocID026899 Rev 4）与 LSM6DSO（DS12140 Rev 2），同一 family() 两份数据；I2C 与四线 SPI（模式 0/3，bit7 R/W、bit6..0 地址，IF_INC 自增，SIM 3 线不驱动 SDO，衍生 lsm6ds3-spi / lsm6dso-spi）；WHO_AM_I 69h/6Ch、ODR/FS 表与灵敏度、温度（16 / 256 LSB/°C，25 °C 为 0）、XLDA/GDA/TDA、BDU 按寄存器对、SW_RESET；FIFO、嵌入功能、中断、BLE、轴使能/DEN、滤波与功耗模式计 unmodeled。
 l3g4200d.mjs: ST L3G4200D（Doc ID 17116 Rev 3）；SUB 最高位自增（别名地址 + onPointer 标签 + incrementWhen）、DR 100–800 Hz、FS 8.75/17.5/70 mdps、DA/OR 状态位；OUT_TEMP（手册无零点）、部分轴、BDU/BLE/自测、FIFO、中断计 unmodeled。
 mma845x.mjs: NXP MMA8451Q（Rev. 8.1，14 位）/ MMA8452Q（Rev. 8.1，12 位），family()；WHO_AM_I 0x1A/0x2A、左对齐补码与 FS 灵敏度、LNOISE ±4 g、OFF 2 mg/LSB、Ton1 = 2/ODR + 1 ms、STATUS DR/OW 置清、F_READ 与 06h→00h 自增（map next）、MSB 锁 LSB、STANDBY 写门控（注 4）与 ACTIVE 清零（注 2）、RST 引导与上电 Tbt 350 µs NACK、SRC_DRDY 与 INT1/INT2 脚；FIFO/横竖屏/自由落体/瞬态/单击/自动睡眠/自测/HPF_OUT 计 unmodeled。
 veml7700.mjs: Vishay VEML7700（84286 Rev 1.8 + 应用笔记 84323）；地址固定 0x10，16 位寄存器低字节在前；ALS_CONF 增益/积分时间/关断（缺省 01h 关断）、上电 2.5 ms 后每个积分时间一个结果（PSM 另加等待）、码 = round(lux / (0.0042 × 800/IT × 2/gain)) 并 16 位饱和、ID C481h、关断保持数据；lux > 1000、阈值中断、WHITE 通道与保留 IT 码计 unmodeled。
@@ -47,7 +47,9 @@ mcp9600.mjs: Microchip MCP9600（DS20005426G）；0x60..0x67，按寄存器顺�
 mpl3115a2.mjs: NXP MPL3115A2（Rev 3.0）；气压 Q18.2 / 高度（5.3 节公式，BAR_IN、OFF_H）/ 温度 Q8.4，OST 单次按表 59 时间、ACTIVE 按 2^ST 秒、DR_STATUS 置位与读清、STANDBY 写门控、RST；RAW、FIFO、中断与差值/极值寄存器计 unmodeled。
 bmp580.mjs: Bosch BMP580（BST-BMP580-DS004-02）；STANDBY/NORMAL/FORCED/CONTINUOUS、DEEP STANDBY 起动 4 ms、表 4 转换时间、ODR 表、IIR 递推与 shdw_sel、读突发影子、INT_STATUS 读清与 por、drdy、INT 脚锁存模式；FIFO、OOR、脉冲 INT、NVM 命令计 unmodeled；SPI 不建（模式 0/3 相位不同）。
 lps25h.mjs: ST LPS25H（DocID023722 Rev 3）；子地址 MSB 自增（A 与 A|0x80 双映射 + onPointer）、PRESS_OUT = 4096 × hPa − REF_P、T = 42.5 + TEMP_OUT/480、ODR 1/7/12.5/25 Hz、STATUS DA/OR、SWRESET；单次转换时间、BDU、中断、FIFO、AUTO_ZERO、RPDS 计 unmodeled。
-lps35hw.mjs: ST LPS35HW（DocID029129 Rev 1）；IF_ADD_INC 自增、子地址 MSB 无意义、PRESS_OUT = 4096 × hPa − 256 × RPDS、TEMP_OUT = 100 × °C、ODR 1..75 Hz、BDU 锁到读 PRESS_OUT_H、SWRESET 恢复 8.6 节所列寄存器；单次转换时间、STATUS 清除、LPF、中断、FIFO 计 unmodeled。
+lps35hw.mjs: ST LPS35HW（DocID029129 Rev 1）；I2C 与四线 SPI（模式 0/3，bit7 R/W、bit6..0 地址，IF_ADD_INC 自增，SIM 3 线不驱动 SDO，衍生 lps35hw-spi）；子地址 MSB 无意义、PRESS_OUT = 4096 × hPa − 256 × RPDS、TEMP_OUT = 100 × °C、ODR 1..75 Hz、BDU 锁到读 PRESS_OUT_H、SWRESET 恢复 8.6 节所列寄存器；单次转换时间、STATUS 清除、LPF、中断、FIFO 计 unmodeled。
+mt6816.mjs: MagnTek MT6816（Rev. 2.1）；只走四线 SPI（模式 3，头字节期间 SDO 驱动 0x00）；0x03/0x04 14 位角度 + No_Mag_Warning + 偶校验位 PC（读 0x03 锁存 0x04）、0x05 Over_Speed；支持 16 位单寄存器读与连续突发读；OTP 配置与表外地址计 unmodeled。
+ad7793.mjs: Analog Devices AD7793（Rev. B）；只走 SPI（模式 3，8 位通信寄存器 WEN/RW/RS、定长切帧 framed 支持单次 CS 内背靠背访问、4 字节 0xFF 复位）；STATUS（0x88，RDY/ERR/SR3/CH）、MODE（0x000A，连续/单次/空闲/掉电/校准与表 16 更新率）、CONFIG（0x0710，通道/增益/参考/单双极性/内部温度/AVDD 监视）、24 位 DATA（读后置 RDY=1）、ID（0x4B，0xXB）、IO/OFFSET/FULLSCALE；CREAD 连续读与保留通道/更新率计 unmodeled。
 sgp40.mjs: Sensirion SGP40（version 1.2）；执行时间按表 8 典型值、上电按表 3 典型 0.4 ms；手册外的 0x202F get_feature_set 按实物读数（0x3220/0x3240，Adafruit issue #19）与 Sensirion 驱动的 1 ms 建模；两字节命令 + 6 字节参数（补偿字）、测量/自检/读序列号期间整片 NACK（nack）、sraw 原始信号、自检 0xD4xx、关加热板。
 
 描述文件的形状（纯数据，可 JSON 序列化；十六进制可写成 "0x.." 字符串）
@@ -61,11 +63,12 @@ sgp40.mjs: Sensirion SGP40（version 1.2）；执行时间按表 8 典型值、�
   protocol: 'command', command: {bytes: 1 | 2, prelude?: [效果], unknown?: [效果]}, read: {idle: 帧名 | null}, commands: [{code | mask + match, args?: 0..6, do: [效果]}]
   | protocol: 'register', pointer: {bytes: 1 | 2, increment: 'next' | 'register' | 'none', unmappedRead?: 'fill'（手册定义表外地址读出值时，读出 fill 且不计 unmodeled）},
     map: [{at, register, bytes?, order?, access 'r' | 'rw' | 'w', writable?, commit 'word' | 'byte', read?: 表达式, next?: 表达式（自增时它之后的地址，手册自增表不是加一时用）, onWrite?: [效果], onRead?: [效果], onPointer?: [效果]}],
-    spi?: {mode: 0..3 | [模式…], header: {read: {mask, match}, burst: {mask, match} | 'always', address: {mask, shift?}}, miso?: 表达式, onRelease?: [效果]} }
+    spi?: {mode: 0..3 | [模式…], header: {read: {mask, match}, burst: {mask, match} | 'always' | 'none', address: {mask, shift?}, valid?: {mask, match}}, miso?: 表达式, headerMiso?: 表达式, framed?: 布尔, resetBytes?: {byte, count}, onRelease?: [效果]} }
   onSet?: [效果]（set 改了物理量之后执行，如过压这类随时检测的故障位）
-spi：寄存器指针型芯片的四线 SPI 帧约定，有它才另有 <type>-spi 设备。片选有效期间第一个字节是头字节：(头 & read.mask) === read.match 为读，burst 同理（'always' = 总是突发），
-     寄存器地址 = (头 & address.mask) >> shift；三组位不得重叠。之后每个字节是一个数据字节，读写走与 I2C 相同的寄存器、可写位、递增与 onRead；没有突发时只传头字节所指的那一个寄存器。
-     mode 是手册给的 SPI 模式，手册允许几个时写成列表（必须同一 CPHA；CPOL 不止一个时位翻转按片选那一刻 SCK 的电平定）；头字节与写数据期间不驱动 MISO；读数据只在接了 miso 且 miso 表达式为真（缺省为真）时驱动。
+spi：寄存器指针型芯片的四线 SPI 帧约定，有它才另有 <type>-spi 设备。片选有效期间第一个字节是头字节：(头 & read.mask) === read.match 为读，burst 同理（'always' = 总是突发，'none' = 仅单寄存器），
+     valid 可选过滤有效头字节（如 AD7793 WEN = 0），framed = true 在当前寄存器定长字节传完后切回等新头字节（同一 CS 内背靠背帧），resetBytes 连续匹配指定字节序列时复位。
+     寄存器地址 = (头 & address.mask) >> shift；各组位不得重叠。之后每个字节是一个数据字节，读写走与 I2C 相同的寄存器、可写位、递增与 onRead；没有突发时只传头字节所指的那一个寄存器。
+     mode 是手册给的 SPI 模式，手册允许两个不同 CPOL 的模式时写成列表（同 CPHA 如 [1, 3]，或同采样沿如 [0, 3]/[1, 2]，位翻转按片选那一刻 SCK 的电平定 CPOL 与对应 CPHA）；头字节期间按 headerMiso 驱动（缺省不驱动），写数据期间不驱动 MISO；读数据只在接了 miso 且 miso 表达式为真（缺省为真）时驱动。
      onRelease：片选释放时执行（手册写“CS 变高时生效”的动作，如 MAX31865 的单次转换与故障检测周期）。位翻转 SPI 下读数据按模式的时钟相位逐位移出（下一个字节先预看，onRead 仍在字节交付时执行）。
      不编造、计 unmodeled 并发 unmodeled 事件的：MCU 的 SPI 模式与 mode 不符（整笔事务不受理）、没有突发位却继续时钟的字节（不写、不驱动）。
      带 spi 的描述文件不能用只有 I2C 含义的 nack、onPointer，指针必须是一字节，协议必须是 register（编译时报问题）。

@@ -7,7 +7,7 @@
  *        协议是两种形态之一——命令/应答（写命令字 [+ 参数字节] → 测量计时 → 读一帧，帧内字段可带 CRC）
  *        或寄存器指针（写指针后顺序读写，身份/只读/可写位/多字节大小端，按字节或按寄存器递增；写指针、读寄存器都可触发效果）；
  *        寄存器指针型可另走四线 SPI：头字节的读写位、突发位、地址位由描述文件按位声明，数据字节与 I2C 共用同一套寄存器逻辑；
- *        SPI 可声明手册允许的几个模式（同一 CPHA）、片选释放时的效果（onRelease），位翻转 SPI 下按模式的时钟相位逐位移出读数据（next 预看）。
+ *        SPI 可声明手册允许的几个模式（同一 CPHA 或同一采样沿，如模式 0 与 3）、头字节期间的 MISO（headerMiso）、按寄存器定长切帧（framed、header.valid 与 resetBytes）与片选释放时的效果（onRelease），位翻转 SPI 下按模式的时钟相位逐位移出读数据（next 预看）。
  *        物理量可以是开关量（type 'boolean'，如故障注入），set 改物理量后执行 onSet 效果（随时检测的条件）。
  *        pins 声明数字/PWM/模拟输出，pin.* 读取网络；stream 逐字节端口协议、STOP 效果与 published 状态输出同样来自数据，无 quantities 的芯片不公开 set。
  *        引擎只认数据：寄存器（整数）、标签（字面量）、测量（时长、采样方式、捕获量、字段）、运行器（单次 / 连续 / 周期，可时钟延展）、帧、槽（answer 是读头看到的应答）、
@@ -241,15 +241,15 @@ function compilePins(raw, chip, problems) {
   return result;
 }
 
-/* SPI 帧约定：片选有效期间第一个字节是头字节，读写位、突发位与地址位的位置都由描述文件按位声明（mask + match、mask + shift），引擎不认任何芯片 */
-const SPI_SHAPE = 'spi must be {mode: 0..3 | [modes], header: {read: {mask, match}, burst: {mask, match} | "always", address: {mask, shift?}}, miso?: expression, onRelease?: [effects]}';
+/* SPI 帧约定：片选有效期间第一个字节是头字节，读写位、突发位、有效位与地址位的位置都由描述文件按位声明（mask + match、mask + shift），引擎不认任何芯片 */
+const SPI_SHAPE = 'spi must be {mode: 0..3 | [modes], header: {read: {mask, match}, burst: {mask, match} | "always" | "none", address: {mask, shift?}, valid?: {mask, match}}, miso?: expression, headerMiso?: expression, framed?: boolean, resetBytes?: {byte, count}, onRelease?: [effects]}';
 function compileSpi(raw, chip, problems) {
   if (raw === undefined) return null;
   if (!isObject(raw) || !isObject(raw.header)) { problems.push(SPI_SHAPE); return null; }
-  /* 手册允许的 SPI 模式：一个或几个（MAX31865 支持模式 1 与 3，按片选时 SCK 的电平自动适应 CPOL）；几个模式必须同一 CPHA */
+  /* 手册允许的 SPI 模式：一个或两个极性不同的模式（同 CPHA 如 [1, 3]，或同采样沿如 [0, 3]/[1, 2]，位翻转按片选时 SCK 的电平定 CPOL 与对应 CPHA） */
   const modes = Array.isArray(raw.mode) ? raw.mode : [raw.mode];
   if (!modes.length || !modes.every((m) => isInt(m, 0, 3)) || new Set(modes).size !== modes.length) problems.push('spi.mode must be the datasheet SPI mode 0..3 (CPOL × 2 + CPHA), or a list of them');
-  else if (new Set(modes.map((m) => m & 1)).size !== 1) problems.push('spi.mode: the listed modes must share one clock phase (CPHA)');
+  else if (new Set(modes.map((m) => m >> 1)).size !== modes.length) problems.push('spi.mode: the listed modes must have distinct clock polarities (CPOL)');
   const field = (f, where) => {
     const out = { mask: int(f?.mask), match: int(f?.match) };
     if (!isObject(f) || !isInt(out.mask, 1, 255) || !isInt(out.match, 0, 255) || (out.match & ~out.mask)) problems.push(`${where} must be {mask, match}: header-byte bits, match inside mask`);
@@ -257,14 +257,26 @@ function compileSpi(raw, chip, problems) {
   };
   const h = raw.header;
   const read = field(h.read, 'spi.header.read');
-  const burst = h.burst === 'always' ? 'always' : field(h.burst, 'spi.header.burst');
+  const burst = h.burst === 'always' || h.burst === 'none' ? h.burst : field(h.burst, 'spi.header.burst');
+  const valid = h.valid === undefined ? null : field(h.valid, 'spi.header.valid');
   const address = { mask: int(h.address?.mask), shift: h.address?.shift ?? 0 };
   if (!isObject(h.address) || !isInt(address.mask, 1, 255) || !isInt(address.shift, 0, 7)) problems.push('spi.header.address must be {mask, shift?}: register address = (header & mask) >> shift');
-  /* 读写位、突发位、地址位各占自己的位，重叠时同一个位有两种含义 */
-  const masks = [read.mask, address.mask, ...(burst === 'always' ? [] : [burst.mask])];
+  /* 读写位、突发位、有效位、地址位各占自己的位，重叠时同一个位有两种含义 */
+  const masks = [read.mask, address.mask, ...(typeof burst === 'string' ? [] : [burst.mask]), ...(valid ? [valid.mask] : [])];
   if (masks.some((a, i) => masks.some((b, j) => i < j && (a & b)))) problems.push('spi.header: the read, burst and address bits overlap');
   const miso = raw.miso ?? null;
   if (miso !== null) chip.exprs.push([miso, 'spi.miso']);
+  const headerMiso = raw.headerMiso ?? null;
+  if (headerMiso !== null) chip.exprs.push([headerMiso, 'spi.headerMiso']);
+  const framed = Boolean(raw.framed);
+  if (framed && burst !== 'none') problems.push('spi.framed requires spi.header.burst: "none"');
+  let resetBytes = null;
+  if (raw.resetBytes !== undefined) {
+    const rb = raw.resetBytes;
+    const byte = int(rb?.byte); const count = int(rb?.count);
+    if (!isObject(rb) || !isInt(byte, 0, 255) || !isInt(count, 1, 16)) problems.push('spi.resetBytes must be {byte: 0..255, count: 1..16}');
+    else resetBytes = { byte, count };
+  }
   /* 只描述了 I2C 含义的部分在 SPI 上没有定义：寄存器指针型以外的协议、两字节指针、地址头 NACK、写指针触发的效果 */
   if (chip.protocol !== 'register') problems.push('spi describes register-protocol chips only');
   if (chip.registerMap && chip.registerMap.pointerBytes !== 1) problems.push('spi: the header carries a one-byte register address; pointer.bytes must be 1');
@@ -272,9 +284,11 @@ function compileSpi(raw, chip, problems) {
   if ([...(chip.registerMap?.map.values() ?? [])].some((m) => m.onPointer.length)) problems.push('spi: onPointer is an I2C pointer-write effect with no SPI meaning');
   if (chip.resetPin && ['mosi', 'miso', 'sck', 'cs'].includes(chip.resetPin.pin)) problems.push('resetPin cannot be an SPI pin');
   const onRelease = compileEffects(raw.onRelease, 'spi.onRelease', chip, problems);
-  /* 位翻转时的时钟相位：模式里的 CPHA；只有一个 CPOL 时固定，两个都允许时按片选那一刻 SCK 的电平 */
-  const clock = { cpha: modes[0] & 1, cpol: new Set(modes.map((m) => m >> 1)).size > 1 ? 'auto' : modes[0] >> 1 };
-  return { modes, read, burst, address, miso, onRelease, clock };
+  /* 位翻转时的时钟相位：单模式固定；两模式时 CPOL 自动检测，同 CPHA 固定，同采样沿则 CPHA 跟随 CPOL（[0,3]）或反相（[1,2]） */
+  const sameCpha = new Set(modes.map((m) => m & 1)).size === 1;
+  const cpha = sameCpha ? (modes[0] & 1) : ((modes[0] >> 1) === (modes[0] & 1) ? 'cpol' : 'inv-cpol');
+  const clock = { cpha, cpol: modes.length > 1 ? 'auto' : modes[0] >> 1 };
+  return { modes, read, burst, valid, address, miso, headerMiso, framed, resetBytes, onRelease, clock };
 }
 
 /* 引用检查：名字必须在描述文件里声明过；w./f. 只在测量或帧里有意义，名字查全体捕获量与字段 */
@@ -625,10 +639,10 @@ function createChip(chip, io, { bus, address, values, params }) {
   const nextAddress = (at) => (regs.increment === 'none' || !val(regs.incrementWhen) ? at
     : regs.map.get(at)?.next !== undefined ? val(regs.map.get(at).next)
       : (at + (regs.increment === 'register' ? 1 : (regs.map.get(at)?.bytes ?? 1))) % regs.wrap);
-  const registerBytes = (at) => {
+  const registerBytes = (at, { peek = false } = {}) => {
     const m = regs.map.get(at);
     if (!m) {
-      if (regs.unmappedRead !== 'fill') unmodeledAccess('register not in the datasheet register map', { register: at });
+      if (!peek && regs.unmappedRead !== 'fill') unmodeledAccess('register not in the datasheet register map', { register: at });
       return [chip.fill];
     }
     if (m.access === 'w') return [chip.fill];
@@ -691,23 +705,24 @@ function createChip(chip, io, { bus, address, values, params }) {
    * 手册没有定义、这里不编造的：MCU 的 SPI 模式与手册不符时芯片移进的位（整笔事务不受理）、没有突发位却继续时钟的字节（不写、不驱动），都计 unmodeled 并发事件。 */
   const spi = chip.spi;
   let tx = null;
+  let resetRun = 0;
   const headerField = (b, f) => (b & f.mask) === f.match;
   const unmodeled = (reason) => { tx.lost = true; c.unmodeled++; io.emit('unmodeled', { reason }); };
-  /* 读数据的下一个字节先“预看”（位翻转时它要在字节的时钟之前出现在 MISO 上），读满一个寄存器的副作用（onRead）仍在字节交付时执行 */
-  const peekData = () => {
-    if (sent >= out.bytes.length) { pointer = nextAddress(pointer); out = loadOut(pointer); sent = 0; }
-    return out.bytes[sent];
-  };
+  /* 读数据的下一个字节先“预看”（位翻转时它要在字节的时钟之前出现在 MISO 上），不推进指针也不触发 unmodeled；真正交付与 onRead 仍在 byte() 里执行 */
+  const peekData = () => (sent < out.bytes.length ? out.bytes[sent] : registerBytes(nextAddress(pointer), { peek: true })[0]);
   const misoDriven = () => spi.miso === null || Boolean(val(spi.miso));
+  const headerOut = () => (spi.headerMiso !== null && misoDriven() ? (val(spi.headerMiso) & 0xff) : undefined);
   const spiDevice = {
     clock: spi?.clock,
     select(on) {
-      tx = on ? { header: true, read: false, burst: false, limit: 0, count: 0, lost: false } : null; wbuf = [];
+      tx = on ? { header: true, read: false, burst: false, limit: 0, count: 0, lost: false } : null; wbuf = []; resetRun = 0;
       /* 片选释放：手册写“CS 变高时生效”的动作（如 MAX31865 的单次转换） */
       if (!on && !active) runEffects(spi.onRelease);
     },
     next() {
-      if (!tx || tx.lost || active || tx.header || !tx.read) return undefined;
+      if (!tx || tx.lost || active) return undefined;
+      if (tx.header) return headerOut();
+      if (!tx.read) return undefined;
       if (!tx.burst && tx.count === tx.limit) return undefined;
       const byte = peekData();
       return misoDriven() ? byte : undefined;
@@ -717,19 +732,36 @@ function createChip(chip, io, { bus, address, values, params }) {
       if (mode !== null && !spi.modes.includes(mode)) { unmodeled(`SPI mode ${mode}; the datasheet mode is ${spi.modes.join(' or ')}`); return undefined; }
       /* MOSI 上没有确定的数据（器件的 MOSI 脚悬空或接在 MCU 不驱动的线上）：头字节与写数据都无从解出，不编造 */
       if (b === null && (tx.header || !tx.read)) { unmodeled('no data on MOSI for the header or write byte'); return undefined; }
+      if (spi.resetBytes) {
+        resetRun = b === spi.resetBytes.byte ? resetRun + 1 : 0;
+        if (resetRun === spi.resetBytes.count) {
+          resetRun = 0;
+          resetAll();
+          runEffects(chip.powerUp);
+          tx = { header: true, read: false, burst: false, limit: 0, count: 0, lost: false };
+          return undefined;
+        }
+      }
       if (tx.header) {
+        if (spi.valid && !headerField(b, spi.valid)) return headerOut();
         tx.header = false;
         tx.read = headerField(b, spi.read);
-        tx.burst = spi.burst === 'always' || headerField(b, spi.burst);
+        tx.burst = spi.burst === 'always' || (spi.burst !== 'none' && headerField(b, spi.burst));
         pointer = (b & spi.address.mask) >> spi.address.shift;
         tx.limit = regs.map.get(pointer)?.bytes ?? 1;
+        tx.count = 0;
         if (tx.read) { out = loadOut(pointer); sent = 0; }
-        return undefined;
+        return headerOut();
       }
       if (!tx.burst && tx.count === tx.limit) { unmodeled('data bytes beyond the addressed register without the burst bit'); return undefined; }
       tx.count++;
-      if (!tx.read) { writeData(b); return undefined; }
+      if (!tx.read) {
+        writeData(b);
+        if (spi.framed && tx.count === tx.limit) { tx.header = true; tx.count = 0; }
+        return undefined;
+      }
       const byte = readData();
+      if (spi.framed && tx.count === tx.limit) { tx.header = true; tx.count = 0; }
       return misoDriven() ? byte : undefined;
     },
   };
@@ -779,7 +811,7 @@ function createChip(chip, io, { bus, address, values, params }) {
     ...(chip.published.length ? { publish: publisher(chip.published, state) } : {}),
     power: (on) => {
       if (on) { powerUp(); return; }
-      stopPulse(); stopAll(); slots.clear(); active = false; held = false; tx = null; pinDriver.power(false);
+      stopPulse(); stopAll(); slots.clear(); active = false; held = false; tx = null; resetRun = 0; pinDriver.power(false);
     },
     actions: {
       set: (a) => {

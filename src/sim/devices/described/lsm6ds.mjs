@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 无依赖（纯数据，可 JSON 序列化）。
- * [OUTPUT]: 对外提供 lsm6ds3、lsm6dso 描述文件（ST 六轴加速度计 + 陀螺仪，I2C），由 ./engine 的 describedDevice 变成设备定义；family(data) 按型号数据生成同构描述文件。
+ * [OUTPUT]: 对外提供 lsm6ds3、lsm6dso 描述文件（ST 六轴加速度计 + 陀螺仪，I2C 与四线 SPI），由 ./engine 的 describedDevice 与 describedSpiDevice（lsm6ds3-spi、lsm6dso-spi）变成设备定义；family(data) 按型号数据生成同构描述文件。
  * [POS]: sim/devices/described 的 ST MEMS 六轴族。两颗芯片的主页寄存器同构，差异（WHO_AM_I、ODR 表、温度灵敏度、复位值、各寄存器的位）都在型号数据里：
  *        LSM6DS3 依据 ST《LSM6DS3 iNEMO inertial module》DocID026899 Rev 4（2015-04）：
  *          地址 110101x，SA0 低 0x6A、高 0x6B（6.1.1 节、表 11）；CTRL3_C 的 IF_INC = 1（复位值）时多字节访问地址自增，= 0 不动（6.2 节、表 53）。
@@ -19,6 +19,8 @@
  *        不建模（计 unmodeled）：FIFO、嵌入功能寄存器组（FUNC_CFG_ACCESS 非 0）、BLE = 1 的大端输出、改轴使能 / DEN（CTRL9_XL、CTRL10_C 不是复位值，I3C_disable 除外）、
  *        CTRL4_C..CTRL8_XL 的滤波/自测/舍入/触发等选项、LPF2_XL_EN、中断/单击/唤醒/自由落体/6D 配置写非 0、表外 ODR 码；
  *        低功耗/普通模式（XL_HM_MODE/G_HM_MODE = 1）也计 unmodeled（其 ODR 表与高性能列不同）；表外输出地址（传感器中枢、FIFO 数据、时间戳、计步器等）访问计 unmodeled。
+ *        SPI（6.1.2 节）：支持模式 0 与模式 3（上升沿采样、下降沿移出）；首字节 bit7 = R/W（1 读、0 写）、bit6..0 = AD6..0，多字节递增由 CTRL3_C.IF_INC（bit2，复位 1）控制；
+ *        CTRL3_C.SIM（bit3）= 1 选 3 线模式，SDO 不再驱动（且计 unmodeled）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
@@ -86,6 +88,12 @@ export function family(d) {
     },
     protocol: 'register',
     pointer: { bytes: 1, increment: 'next', incrementWhen: ['r.ctrl3', ['and', 0x04], ['ne', 0]] },
+    /* SPI（6.1.2 节）：支持模式 0 与模式 3；bit7 = R/W（1 读、0 写）、bit6..0 = AD6..0；CTRL3_C.SIM（bit3）= 1 时 3 线模式，SDO 不驱动 */
+    spi: {
+      mode: [0, 3],
+      header: { read: { mask: 0x80, match: 0x80 }, burst: 'always', address: { mask: 0x7f } },
+      miso: ['r.ctrl3', ['and', 0x08], ['eq', 0]],
+    },
     map: [
       ...d.plain.map(([at, name, why, reset]) => plain(at, name, why, reset)),
       ...d.sources.map(([at, register]) => ({ at, register, access: 'r' })),
@@ -123,13 +131,13 @@ const INT = 'interrupt / tap / wake-up / free-fall / 6D configuration is not mod
 
 export const lsm6ds3 = family({
   type: 'lsm6ds3',
-  title: 'ST LSM6DS3 6-axis accelerometer + gyroscope (I2C)',
+  title: 'ST LSM6DS3 6-axis accelerometer + gyroscope (I2C, 4-wire SPI)',
   chips: ['LSM6DS3'],
   datasheet: [{
     name: 'ST LSM6DS3 iNEMO inertial module: always-on 3D accelerometer and 3D gyroscope', version: 'DocID026899 Rev 4 (April 2015)',
     url: 'https://cdn.sparkfun.com/assets/learn_tutorials/4/1/6/DM00133076.pdf',
     sections: ['Table 3 (sensitivity LA_So, G_So)', 'Table 5 (temperature: TSen 16 LSB/°C, 0 LSB at 25 °C, 12-bit, TODR 52 Hz)', '5.1 (operating modes)',
-      '6.1.1 and Table 11 (I2C address 110101x, SA0)', '6.2 (IF_INC auto-increment)', 'Table 16 (register map, defaults)', '9.11 (WHO_AM_I 69h)',
+      '6.1.1 and Table 11 (I2C address 110101x, SA0)', '6.1.2 (4-wire SPI modes 0 and 3, RW bit7, AD6..0, SIM 3-wire)', '6.2 (IF_INC auto-increment)', 'Table 16 (register map, defaults)', '9.11 (WHO_AM_I 69h)',
       'Tables 45–47 (CTRL1_XL, accelerometer ODR, FS_XL)', 'Tables 49–51 (CTRL2_G, gyroscope ODR, FS_G, FS_125)', 'Tables 52–53 (CTRL3_C: BOOT, BDU, IF_INC, BLE, SW_RESET)',
       'Tables 81–82 (STATUS_REG XLDA/GDA/TDA)', '9.27–9.39 (output registers, two\'s complement, L at lower address)'],
   }],
@@ -155,13 +163,13 @@ export const lsm6ds3 = family({
 
 export const lsm6dso = family({
   type: 'lsm6dso',
-  title: 'ST LSM6DSO 6-axis accelerometer + gyroscope (I2C)',
+  title: 'ST LSM6DSO 6-axis accelerometer + gyroscope (I2C, 4-wire SPI)',
   chips: ['LSM6DSO'],
   datasheet: [{
     name: 'ST LSM6DSO iNEMO inertial module: always-on 3D accelerometer and 3D gyroscope', version: 'DS12140 Rev 2 (January 2019)',
     url: 'https://cdn.sparkfun.com/assets/8/c/d/4/0/lsm6dso.pdf',
     sections: ['Table 2 (sensitivity LA_So, G_So)', 'Table 4 (temperature: 256 LSB/°C, 0 LSB at 25 °C, 16-bit, TODR 52 Hz)', '6.1.1 (I2C address 110101x, SA0)',
-      '6.2 (IF_INC auto-increment)', 'Table 20 (register map, defaults)', '9.11 (WHO_AM_I 6Ch)', 'Tables 42–45 (CTRL1_XL, accelerometer ODR, FS_XL, LPF2_XL_EN)',
+      '6.1.2 (4-wire SPI modes 0 and 3, RW bit7, AD6..0, SIM 3-wire)', '6.2 (IF_INC auto-increment)', 'Table 20 (register map, defaults)', '9.11 (WHO_AM_I 6Ch)', 'Tables 42–45 (CTRL1_XL, accelerometer ODR, FS_XL, LPF2_XL_EN)',
       'Tables 46–48 (CTRL2_G, gyroscope ODR, FS_G, FS_125)', 'Tables 49–50 (CTRL3_C: BOOT, BDU, IF_INC, SW_RESET)', '9.21 (CTRL9_XL, I3C_disable)', 'Tables 78–79 (STATUS_REG)',
       '9.28–9.40 (output registers, two\'s complement)'],
   }],

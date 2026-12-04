@@ -30,7 +30,8 @@ export function i2cFor(port, sda, scl) {
  * 满 8 位交给外设的 byte(mosi, null)；seen 的 MISO 是外设自己 miso 脚在采样边沿的电平（没接或悬空为 null）。 */
 function attachBitstream(port, bus, sck) {
   const state = new Map();
-  const fresh = () => ({ bits: 0, mosi: 0, miso: 0, misoKnown: true, out: null, outBit: 0, driving: false, cpol: null, lead: false });
+  const fresh = () => ({ bits: 0, mosi: 0, miso: 0, misoKnown: true, out: null, outBit: 0, driving: false, cpol: null, cpha: null, lead: false });
+  const resolveCpha = (clock, cpol) => (clock.cpha === 'cpol' ? cpol : clock.cpha === 'inv-cpol' ? 1 - cpol : clock.cpha);
   const drive = (peer, s, level) => { s.driving = level !== null; peer.bits.drive(level); };
   /* 移出 s.outBit 位；位 0 是一个新字节，先向外设要它 */
   const emit = (peer, s) => {
@@ -64,8 +65,9 @@ function attachBitstream(port, bus, sck) {
       const clock = peer.bits.clock;
       if (!clock) return;
       s.cpol = clock.cpol === 'auto' ? (port.level(sck) === 1 ? 1 : 0) : clock.cpol;
+      s.cpha = resolveCpha(clock, s.cpol);
       /* CPHA 0 片选有效即移出第一位；CPHA 1 等第一个前沿 */
-      if (clock.cpha === 0) { if (peer.bits.next) emit(peer, s); } else s.outBit = 7;
+      if (s.cpha === 0) { if (peer.bits.next) emit(peer, s); } else s.outBit = 7;
     },
   };
   port.onPin(sck, (level) => {
@@ -77,11 +79,15 @@ function attachBitstream(port, bus, sck) {
       const clock = peer.bits.clock;
       if (!clock) { if (level === 1) sample(peer, s); continue; }
       /* 没有片选的外设：第一个边沿之前的电平就是空闲电平 */
-      if (s.cpol === null) { s.cpol = clock.cpol === 'auto' ? 1 - level : clock.cpol; if (clock.cpha === 1) s.outBit = 7; else if (peer.bits.next) emit(peer, s); }
+      if (s.cpol === null) {
+        s.cpol = clock.cpol === 'auto' ? 1 - level : clock.cpol;
+        s.cpha = resolveCpha(clock, s.cpol);
+        if (s.cpha === 1) s.outBit = 7; else if (peer.bits.next) emit(peer, s);
+      }
       const leading = level !== s.cpol;
       if (!leading && !s.lead) continue;
       s.lead = leading;
-      if (clock.cpha === 0) { if (leading) sample(peer, s); else advance(peer, s); } else if (leading) advance(peer, s); else sample(peer, s);
+      if (s.cpha === 0) { if (leading) sample(peer, s); else advance(peer, s); } else if (leading) advance(peer, s); else sample(peer, s);
     }
   });
 }
