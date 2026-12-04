@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 无依赖（纯数据，可 JSON 序列化）。
- * [OUTPUT]: 对外提供 l3g4200d 描述文件（ST L3G4200D 三轴陀螺仪，I2C），由 ./engine 的 describedDevice 变成设备定义。
+ * [INPUT]: ./engine.mjs 的 describedSpiDevice；两份描述文件均为可 JSON 序列化的纯数据。
+ * [OUTPUT]: 对外提供 l3g4200d 描述文件（ST L3G4200D 三轴陀螺仪，I2C），另导出 l3g4200dSpiDescriptor 与 l3g4200dSpi（四线 SPI，§5.2–5.2.3）。
  * [POS]: sim/devices/described 的 ST MEMS 陀螺仪；依据 ST《L3G4200D MEMS motion sensor: ultra-stable three-axis digital output gyroscope》Doc ID 17116 Rev 3（2010-12）：
  *        地址 110100x，SDO 低 0x68、高 0x69（5.1.1 节、表 13）；子地址低 7 位是寄存器地址，最高位 = 1 时多字节读写地址自增（5.1.1 节）。
  *        寄存器表（表 18）：WHO_AM_I 0x0F = D3h，CTRL_REG1 复位 0x07，CTRL_REG2..5、REFERENCE、FIFO_CTRL、INT1_* 复位 0。
@@ -14,6 +14,7 @@
  *        FIFO_EN / FIFO 模式（FIFO_SRC 0x2F 手册没给 FIFO 关闭时的读数，不在表内）、HPen 与 Out_Sel / INT1_Sel 滤波路径、INT1/INT2 中断配置；BW（带宽）只照存，滤波不建模。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+import { describedSpiDevice } from './engine.mjs';
 
 const SO = ['r.ctrl4', ['shr', 4], ['and', 3], ['table', { lit: [8.75, 17.5, 70, 70] }], ['div', 1000]];
 const PERIOD = ['r.ctrl1', ['shr', 6], ['table', { lit: [10000, 5000, 2500, 1250] }]];
@@ -31,6 +32,7 @@ const clear = (mask) => [{ reg: 'status', set: ['r.status', ['andNot', mask]] }]
 
 /* 寄存器表（表 18）：地址、寄存器、写入时的效果 */
 const unmodeledIf = (cond, why) => [{ if: cond, then: [{ unmodeled: why }] }];
+const ctrl4Effects = (mask, reason) => unmodeledIf(['v', ['and', mask], ['ne', 0]], reason);
 const ENTRIES = [
   { at: 0x0f, register: 'whoami', access: 'r' },
   {
@@ -42,7 +44,7 @@ const ENTRIES = [
   },
   { at: 0x21, register: 'ctrl2', writable: 0x3f },
   { at: 0x22, register: 'ctrl3', onWrite: unmodeledIf(['v', ['ne', 0]], 'INT1 / DRDY-INT2 pin configuration is not modeled') },
-  { at: 0x23, register: 'ctrl4', onWrite: unmodeledIf(['v', ['and', 0xc7], ['ne', 0]], 'BDU, BLE, self-test and 3-wire SPI (CTRL_REG4) are not modeled') },
+  { at: 0x23, register: 'ctrl4', onWrite: ctrl4Effects(0xc7, 'BDU, BLE, self-test and 3-wire SPI (CTRL_REG4) are not modeled') },
   { at: 0x24, register: 'ctrl5', onWrite: unmodeledIf(['v', ['ne', 0]], 'BOOT, FIFO, high-pass and output selection (CTRL_REG5) are not modeled') },
   { at: 0x25, register: 'reference' },
   { at: 0x27, register: 'status', access: 'r' },
@@ -58,7 +60,7 @@ const ENTRIES = [
   ...['thsXH', 'thsXL', 'thsYH', 'thsYL', 'thsZH', 'thsZL', 'int1Duration'].map((register, i) => ({ at: 0x32 + i, register })),
 ];
 
-export default {
+const l3g4200d = {
   type: 'l3g4200d',
   title: 'ST L3G4200D 3-axis gyroscope (I2C)',
   chips: ['L3G4200D'],
@@ -95,3 +97,28 @@ export default {
     measuring: 'run.g', measurements: 'c.measurements', writes: 'c.writes', unmodeled: 'c.unmodeled',
   },
 };
+
+export default l3g4200d;
+
+const { address, labels, ...shared } = l3g4200d;
+export const l3g4200dSpiDescriptor = {
+  ...shared,
+  type: 'l3g4200d-spi',
+  title: 'ST L3G4200D 3-axis gyroscope (4-wire SPI)',
+  datasheet: [{ ...shared.datasheet[0], sections: [...shared.datasheet[0].sections, '5.2–5.2.3 (SPI, MS address increment, SIM)'] }],
+  pointer: { bytes: 1, increment: 'next' },
+  map: ENTRIES.map((entry) => entry.register === 'ctrl4'
+    ? { ...entry, onWrite: ctrl4Effects(0xc6, 'BDU, BLE and self-test (CTRL_REG4) are not modeled') }
+    : entry),
+  spi: {
+    mode: [0, 3],
+    header: { read: { mask: 0x80, match: 0x80 }, address: { mask: 0x3f }, burst: { mask: 0x40, match: 0x40 } },
+    miso: ['r.ctrl4', ['and', 0x01], ['eq', 0]],
+  },
+  state: {
+    ...shared.state,
+    dataX: ['r.ox', ['and', 0xffff]], dataY: ['r.oy', ['and', 0xffff]], dataZ: ['r.oz', ['and', 0xffff]],
+    ctrl1: ['r.ctrl1', ['and', 0xff]], ctrl4: ['r.ctrl4', ['and', 0xff]], status: ['r.status', ['and', 0xff]],
+  },
+};
+export const l3g4200dSpi = describedSpiDevice(l3g4200dSpiDescriptor);

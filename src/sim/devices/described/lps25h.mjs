@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 无依赖（纯数据，可 JSON 序列化）。
- * [OUTPUT]: 对外提供 lps25h 描述文件（ST LPS25H 气压计，I2C），由 ./engine 的 describedDevice 变成设备定义。
+ * [INPUT]: ./engine.mjs 的 describedSpiDevice；两份描述文件均为可 JSON 序列化的纯数据。
+ * [OUTPUT]: 对外提供 lps25h 描述文件（ST LPS25H 气压计，I2C），另导出 lps25hSpiDescriptor 与 lps25hSpi（四线 SPI，§5.3–5.3.3）。
  * [POS]: sim/devices/described 的寄存器指针型气压计，片上已补偿输出；依据 ST《LPS25H MEMS pressure sensor: 260-1260 hPa absolute digital output barometer》DocID023722 Rev 3（2014-01）：
  *        地址 101110 SA0 = 0x5C / 0x5D（5.2.1 节、表 10）；子地址低 7 位是寄存器、最高位为 1 时多字节读写自动递增（5.2.1 节），不置位则地址不变。
  *        寄存器与复位值（表 15、第 7 章）：WHO_AM_I 0xBD、RES_CONF 0x05，其余配置 0。
@@ -13,9 +13,10 @@
  *        7.7 节正文说 SWRESET 与 BOOT 同时为 1 才复位，位表只写“1: software reset”，这里按位表 SWRESET 即复位（Adafruit LPS2X 只写 SWRESET）；
  *        TEMP_OUT 在第一次转换前的值手册没给，读它计 unmodeled。
  *        不建模（计 unmodeled）：单次测量的转换时间（手册没给，结果立即给出并计数）、BOOT、BDU = 1 的锁存、差分/阈值中断（DIFF_EN、INTERRUPT_CFG、CTRL_REG3/4 非 0）、
- *        AUTO_ZERO 与 RESET_AZ、RPDS 非 0、FIFO（FIFO_EN、FIFO_CTRL）、保留的 ODR 101..111；表外与保留地址不映射，访问计 unmodeled。SPI 不建。
+ *        AUTO_ZERO 与 RESET_AZ、RPDS 非 0、FIFO（FIFO_EN、FIFO_CTRL）、保留的 ODR 101..111；表外与保留地址不映射，访问计 unmodeled。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+import { describedSpiDevice } from './engine.mjs';
 
 const ODR = ['r.ctrl1', ['shr', 4], ['and', 7]];
 const ACTIVE = ['r.ctrl1', ['and', 0x80], ['ne', 0]];
@@ -86,7 +87,7 @@ const map = regs.flatMap(([at, register, extra = {}]) => [false, true].map((inc)
   at: inc ? at | 0x80 : at, register, ...extra, onPointer: [{ reg: 'inc', set: inc ? 1 : 0 }],
 })));
 
-export default {
+const lps25h = {
   type: 'lps25h',
   title: 'ST LPS25H barometric pressure sensor (I2C)',
   chips: ['LPS25H'],
@@ -125,3 +126,24 @@ export default {
     measurements: 'c.measurements', writes: 'c.writes', ignored: 'c.ignored', unmodeled: 'c.unmodeled',
   },
 };
+
+export default lps25h;
+
+const { address, ...shared } = lps25h;
+const { inc, ...spiRegisters } = shared.registers;
+export const lps25hSpiDescriptor = {
+  ...shared,
+  type: 'lps25h-spi',
+  title: 'ST LPS25H barometric pressure sensor (4-wire SPI)',
+  datasheet: [{ ...shared.datasheet[0], sections: [...shared.datasheet[0].sections, '5.3–5.3.3 (SPI, MS address increment, SIM)'] }],
+  registers: spiRegisters,
+  pointer: { bytes: 1, increment: 'next' },
+  map: regs.map(([at, register, extra]) => ({ at, register, ...extra })),
+  spi: {
+    mode: [0, 3],
+    header: { read: { mask: 0x80, match: 0x80 }, address: { mask: 0x3f }, burst: { mask: 0x40, match: 0x40 } },
+    miso: ['r.ctrl1', ['and', 0x01], ['eq', 0]],
+  },
+  state: { ...shared.state, press: ['r.press', ['and', 0xffffff]], temp: ['r.temp', ['and', 0xffff]] },
+};
+export const lps25hSpi = describedSpiDevice(lps25hSpiDescriptor);
