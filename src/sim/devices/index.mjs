@@ -9,14 +9,25 @@ import { audioAmp } from './audio/amp.mjs';
 import { i2sAmp, i2sMic } from './audio/i2s.mjs';
 import { speaker } from './audio/speaker.mjs';
 import { MORE_DESCRIBED, bh1750, i2cSensor, sht3x, tmp102 } from './described/index.mjs';
+import { ads1118 } from './described/ads1118.mjs';
+import { ads1256 } from './described/ads1256.mjs';
+import { adxl362 } from './described/adxl362.mjs';
+import { bmp580Spi } from './described/bmp580.mjs';
+import { ccs811 } from './described/ccs811.mjs';
+import { l3g4200dSpi } from './described/l3g4200d.mjs';
+import { lps25hSpi } from './described/lps25h.mjs';
+import { max30100 } from './described/max30100.mjs';
 import { gc9a01, ili9341, ili9488, st7735, st7735s, st7789 } from './display/dcs.mjs';
 import { hd44780, hd44780I2c } from './display/hd44780.mjs';
+import { ht1621b } from './display/ht1621b.mjs';
+import { ili9486 } from './display/ili9486.mjs';
 import { max7219 } from './display/max7219.mjs';
 import { sh1106, sh1106Spi, ssd1306, ssd1306Spi, ssd1309, ssd1309Spi, ssd1315, ssd1315Spi } from './display/ssd1306.mjs';
 import { ssd1680 } from './display/ssd1680.mjs';
 import { tm1637 } from './display/tm1637.mjs';
 import { tm1650 } from './display/tm1650.mjs';
 import { aht } from './input/aht.mjs';
+import { am2320 } from './input/am2320.mjs';
 import { analog } from './input/analog.mjs';
 import { as5600 } from './input/as5600.mjs';
 import { at24cxx } from './input/at24cxx.mjs';
@@ -62,6 +73,7 @@ import { qmc5883l } from './input/qmc5883l.mjs';
 import { ds1307 } from './input/rtc.mjs';
 import { scd30 } from './input/scd30.mjs';
 import { scd40, scd41 } from './input/scd4x.mjs';
+import { sdCard } from './input/sd-card.mjs';
 import { spiMonitor } from './input/spi.mjs';
 import { busGate } from './output/bus-gate.mjs';
 import { digitalSensor, pir, touchKey } from './input/digital-sensor.mjs';
@@ -78,6 +90,7 @@ import { vc0706 } from './input/vc0706.mjs';
 import { vl53l0x } from './input/vl53l0x.mjs';
 import { vl53l1x } from './input/vl53l1x.mjs';
 import { vl6180x } from './input/vl6180x.mjs';
+import { w25qxx } from './input/w25qxx.mjs';
 import { atModem } from './uart/at-modem.mjs';
 import { espAt } from './uart/esp-at.mjs';
 import { serialHmi } from './uart/serial-hmi.mjs';
@@ -88,6 +101,7 @@ import { uartEvent } from './uart/uart-event.mjs';
 import { bleCentral } from './net/ble.mjs';
 import { blePeripheral } from './net/ble-peripheral.mjs';
 import { mcp2515 } from './net/mcp2515.mjs';
+import { nrf24l01 } from './net/nrf24l01.mjs';
 import { wifiAp } from './net/wifi.mjs';
 import { wifiClient } from './net/wifi-client.mjs';
 import { ad9833 } from './output/ad9833.mjs';
@@ -105,15 +119,15 @@ import { ws2812 } from './output/ws2812.mjs';
 
 const ALL = [
   button, analog, digitalSensor, touchKey, pir, keypad, rotaryEncoder, dht, hcsr04, hx711, hx710a, hx710b, tcs3200, tcs34725, tsl2561, ap3216c, apds9900, apds9930, as5600, at24cxx, mt6701, mt6701Ssi, i2cRegs, i2cMonitor, spiMonitor, i2cSensor,
-  sht3x, aht, ds18b20, lm75, lm75a, lm75b, tmp75, tmp275, tmp102, bmp180, bmp388, bmp280, bme280, bmp280Spi, bme280Spi, bme680, bme680Spi, bme688, bme688Spi,
-  scd30, scd40, scd41, sgp30, ens160, bh1750, tsl2591, vl53l0x, vl53l1x, vl6180x, ina219, ina226, ina231, ds1307, ds3231, max30102, max30105,
-  lis3dh, sc7a20, mpu6050, mpu6500, mpu9250, icm20689, hmc5883l, qmc5883l,
+  sht3x, aht, am2320, ds18b20, lm75, lm75a, lm75b, tmp75, tmp275, tmp102, bmp180, bmp388, bmp280, bme280, bmp280Spi, bme280Spi, bme680, bme680Spi, bme688, bme688Spi, bmp580Spi, lps25hSpi,
+  scd30, scd40, scd41, sgp30, ens160, ccs811, bh1750, tsl2591, vl53l0x, vl53l1x, vl6180x, ina219, ina226, ina231, ds1307, ds3231, max30100, max30102, max30105,
+  lis3dh, sc7a20, mpu6050, mpu6500, mpu9250, icm20689, adxl362, l3g4200dSpi, hmc5883l, qmc5883l,
   ...MORE_DESCRIBED,
-  vc0706, gnss, mhz19, winsenGas, pms5003, pms7003, pms3003, pms5003st, ld2410, ld2450, irReceiver, rfReceiver, uartPeer, mfrc522, pn532, paj7620, max6675, max31855,
+  ads1118, ads1256, vc0706, gnss, mhz19, winsenGas, pms5003, pms7003, pms3003, pms5003st, ld2410, ld2450, irReceiver, rfReceiver, uartPeer, mfrc522, pn532, paj7620, max6675, max31855, w25qxx, sdCard,
   led, servo, ws2812, hc595, buffer, busGate, hBridge, dcMotor, lowSideSwitch, stepperDriver, uln2003Stepper, switchActuator, timingRelay, rfTransmitter, irTransmitter, ad9833,
-  ssd1306, ssd1306Spi, ssd1315, ssd1315Spi, ssd1309, ssd1309Spi, sh1106, sh1106Spi, st7789, ili9341, st7735, st7735s, gc9a01, ili9488, max7219, tm1637, tm1650, ssd1680, hd44780, hd44780I2c,
+  ssd1306, ssd1306Spi, ssd1315, ssd1315Spi, ssd1309, ssd1309Spi, sh1106, sh1106Spi, st7789, ili9341, st7735, st7735s, gc9a01, ili9486, ili9488, max7219, tm1637, tm1650, ssd1680, hd44780, hd44780I2c, ht1621b,
   speaker, i2sAmp, i2sMic, audioAmp, wm8960, dfplayerMini, yx5300, jqDyPlayer, triggerPlayer, syn6288,
-  wifiAp, wifiClient, bleCentral, blePeripheral, mcp2515,
+  wifiAp, wifiClient, bleCentral, blePeripheral, mcp2515, nrf24l01,
   atModem, espAt, serialHmi, rs485, rs232, uartBridge, uartEvent, fingerprint,
 ];
 
