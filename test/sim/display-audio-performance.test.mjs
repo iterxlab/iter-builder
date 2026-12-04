@@ -21,7 +21,7 @@ function countHashes(run) {
 
 test('all DCS controllers reuse unchanged pixels, preserve independent frames and invalidate actual writes', () => {
   for (const definition of Object.values(dcs)) countHashes((hashes) => {
-    const b = deviceIo(definition, { width: 2, height: 2 });
+    const b = deviceIo(definition, { width: 2, height: 2, mount: 'normal' });
     const first = b.device.state().frame;
     const expected = { ...first }; first.data = 'poison'; first.width = 999;
     assert.deepEqual(b.device.state().frame, expected);

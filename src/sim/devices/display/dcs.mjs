@@ -4,7 +4,7 @@
  *          建模子集（SWRESET/SLPIN/SLPOUT/INVOFF/INVON/DISPOFF/DISPON/CASET/RASET/RAMWR/MADCTL/COLMOD）的参数、上电 / H/W / S/W Reset 默认值、240x320 显存、四线 SPI 的 03h/05h/06h 格式相同；
  *          ILITEK ILI9341（V1.11）、ILI9488（V1.00），GalaxyCore GC9A01（V1.0）。
  * [OUTPUT]: 对外提供 st7789、ili9341、st7735、st7735s、gc9a01、ili9488 设备定义（chips = 核对过的芯片型号）。
- * [POS]: sim/devices/display 的彩屏；六款控制器共用一个 DCS 模型，差异是 CHIPS 里的一行数据（GM 引脚可选的显存几何、默认面板、四线 SPI 可用的像素格式、COLMOD 复位值、软件复位保留的寄存器）。
+ * [POS]: sim/devices/display 的彩屏；六款控制器共用一个 DCS 模型，差异是 CHIPS 里的一行数据（GM 引脚可选的显存几何、默认面板、默认安装方向、四线 SPI 可用的像素格式、COLMOD 复位值、软件复位保留的寄存器）。
  *        显存按物理坐标存 RGB565 大端，帧即显存里面板对应的窗口，面板窗口必须落在显存内（checkParams 在电路加载时拒绝）；12 位与 3 位输入按位复制展开（RGBSET 查找表不建模），18 位取每色高位；
  *        手册四线 SPI 章节不列的 COLMOD 不写显存，越出显存的地址丢弃；MADCTL 先交换行列再镜像物理 X/Y；反色、BGR、休眠作为状态报告，不改写像素数据。
  *        复位分两种：RESX 与上电回到上电默认值；SWRESET 按各手册命令默认值表的 S/W Reset 行，MADCTL/COLMOD 标 No Change 的芯片保留二者，窗口终点随保留的 MV 取值。
@@ -21,12 +21,14 @@ const MV = 0x20;
 const be16 = (a, i) => (a[i] << 8) | a[i + 1];
 
 /* 每款控制器一行：ram = GM 引脚可选的显存几何（第一项是手册复位表的默认值），panel = 默认面板尺寸，
+   mount = 常见模组的默认面板安装方向（缺省 normal；ILI9341 常见模组如 Adafruit/MSP3217 显存 X 轴相对面板镜像，
+   对应各主流库初始化 MADCTL=0x48 即 MX=1、BGR=1 正向显示），
    formats = 四线 SPI 章节列出的 COLMOD 低 3 位，colmod = 复位值（只定义 MCU 格式位的芯片是 06h），
    swKeeps = SWRESET 后保留的寄存器（MADCTL、COLMOD 默认值表 S/W Reset 行写 No Change 的芯片保留，ILI9488 写 00h/06h 不保留） */
 const NO_CHANGE = ['madctl', 'colmod'];
 const CHIPS = {
   st7789: { chips: ['ST7789V', 'ST7789V3'], ram: ['240x320'], panel: [240, 320], formats: [3, 5, 6], colmod: 0x66, swKeeps: NO_CHANGE },
-  ili9341: { chips: ['ILI9341'], ram: ['240x320'], panel: [240, 320], formats: [5, 6], colmod: 0x66, swKeeps: NO_CHANGE },
+  ili9341: { chips: ['ILI9341'], ram: ['240x320'], panel: [240, 320], mount: 'flip-x', formats: [5, 6], colmod: 0x66, swKeeps: NO_CHANGE },
   st7735: { chips: ['ST7735'], ram: ['128x160', '132x162'], panel: [128, 160], formats: [3, 5, 6], colmod: 0x06, swKeeps: NO_CHANGE },
   st7735s: { chips: ['ST7735S'], ram: ['128x160', '132x132', '132x162'], panel: [128, 160], formats: [3, 5, 6], colmod: 0x06, swKeeps: NO_CHANGE },
   gc9a01: { chips: ['GC9A01'], ram: ['240x240'], panel: [240, 240], formats: [3, 5, 6], colmod: 0x66, swKeeps: NO_CHANGE },
@@ -89,7 +91,7 @@ function dcsDevice(type, chip) {
     observations: observe({boolean: 'on sleep inverted bgr', number: 'madctl colmod pixelBytes frames frame.width frame.height', object: 'frame', string: 'frame.format frame.sha256 frame.data'}, {pixelBytes: 'bytes'}),
     params: {
       width: int(1, 320, panelW), height: int(1, 480, panelH), xOffset: int(0, 319, 0), yOffset: int(0, 479, 0),
-      mount: oneOf(['normal', 'flip-x', 'flip-y', 'flip-xy'], 'normal'), ram: oneOf(chip.ram, chip.ram[0]),
+      mount: oneOf(['normal', 'flip-x', 'flip-y', 'flip-xy'], chip.mount ?? 'normal'), ram: oneOf(chip.ram, chip.ram[0]),
     },
     /* 面板是显存里的一个窗口：越出显存的面板行列没有存储单元可读 */
     checkParams({ width, height, xOffset, yOffset, ram }) {
