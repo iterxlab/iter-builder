@@ -243,6 +243,45 @@ test('ws2812 prefix update keeps the tail; a bad pulse drops the frame and count
   assert.deepEqual(b.state('s').pixels, [[9, 9, 9], [5, 4, 6]]);
 });
 
+test('ws2812 emitted pixel frames and state snapshots are independent deep copies', async () => {
+  const b = await world({ devices: [{ id: 's', type: 'ws2812', pins: { din: 'P' }, count: 2 }] });
+  pulses(b, 'P', [...wsByte(0x10), ...wsByte(0x20), ...wsByte(0x30), ...wsByte(1), ...wsByte(2), ...wsByte(3)]);
+  b.advance(60);
+  const state1 = b.state('s');
+  pulses(b, 'P', [...wsByte(0xbb), ...wsByte(0xaa), ...wsByte(0xcc), ...wsByte(0x22), ...wsByte(0x11), ...wsByte(0x33)]);
+  b.advance(60);
+  pulses(b, 'P', [...wsByte(8), ...wsByte(7), ...wsByte(9)]);
+  b.advance(60);
+  const evs = b.events.filter((e) => e.device === 's' && e.kind === 'pixels');
+  assert.equal(evs.length, 3);
+  assert.deepEqual(evs[0].data.pixels, [[0x20, 0x10, 0x30], [2, 1, 3]], 'frame 1 preserved after later refreshes');
+  assert.deepEqual(evs[1].data.pixels, [[0xaa, 0xbb, 0xcc], [0x11, 0x22, 0x33]], 'frame 2 preserved after prefix refresh');
+  assert.deepEqual(evs[2].data.pixels, [[7, 8, 9], [0x11, 0x22, 0x33]], 'frame 3 keeps tail from frame 2');
+  assert.deepEqual(state1.pixels, [[0x20, 0x10, 0x30], [2, 1, 3]], 'earlier state snapshot preserved');
+  assert.notEqual(evs[0].data.pixels, evs[1].data.pixels);
+  assert.notEqual(evs[1].data.pixels[1], evs[2].data.pixels[1], 'unchanged tail tuple is also copied');
+  // Mutating received event or state snapshots must not poison internal state or sibling frames.
+  evs[0].data.pixels[0][0] = 0xff;
+  evs[2].data.pixels[1][2] = 0xff;
+  state1.pixels[0][1] = 0xff;
+  assert.deepEqual(b.state('s').pixels, [[7, 8, 9], [0x11, 0x22, 0x33]]);
+  assert.deepEqual(evs[1].data.pixels, [[0xaa, 0xbb, 0xcc], [0x11, 0x22, 0x33]]);
+  // Power loss clears live state without mutating cached historical events.
+  b.w.send({ device: 's', power: false }); b.w.pump();
+  assert.deepEqual(b.state('s').pixels, [[0, 0, 0], [0, 0, 0]]);
+  assert.deepEqual(evs[1].data.pixels, [[0xaa, 0xbb, 0xcc], [0x11, 0x22, 0x33]]);
+});
+
+test('ws2812 4-channel GRBW decodes channel order and preserves historical frames', async () => {
+  const b = await world({ devices: [{ id: 's', type: 'ws2812', pins: { din: 'P' }, count: 1, order: 'GRBW' }] });
+  pulses(b, 'P', [...wsByte(0x22), ...wsByte(0x11), ...wsByte(0x33), ...wsByte(0x44)]);
+  b.advance(60);
+  pulses(b, 'P', [...wsByte(0x66), ...wsByte(0x55), ...wsByte(0x77), ...wsByte(0x88)]);
+  b.advance(60);
+  const evs = b.events.filter((e) => e.device === 's' && e.kind === 'pixels');
+  assert.deepEqual(evs.map((e) => e.data.pixels), [[[0x11, 0x22, 0x33, 0x44]], [[0x55, 0x66, 0x77, 0x88]]]);
+});
+
 test('servo angle follows pulse width and reports detached after the signal stops', async () => {
   const b = await world({ devices: [{ id: 's', type: 'servo', pins: { signal: 'P' }, minUs: 1000, maxUs: 2000, range: 180 }] });
   for (let i = 0; i < 3; i++) pulses(b, 'P', [[1, 1500], [0, 18500]]);
@@ -457,6 +496,43 @@ test('st7789 mount flips map memory to the panel', async () => {
   d.cmd(0x3a, 0x55); d.cmd(0x2a, 0, 239, 0, 239); d.cmd(0x2b, 1, 63, 1, 63);
   d.cmd(0x2c, 0x12, 0x34);
   assert.equal(d.px().readUInt16BE(0), 0x1234, 'bottom-right memory corner is the panel origin');
+});
+
+test('ili9341 defaults to flip-x mount so standard MADCTL=0x48 and all 4 rotations render unmirrored', async () => {
+  const desc = Object.fromEntries(describeDevices().map((d) => [d.type, d]));
+  assert.equal(desc.ili9341.params.mount.default, 'flip-x');
+  assert.equal(desc.st7789.params.mount.default, 'normal');
+
+  const d = await dcsBench({ type: 'ili9341', width: 240, height: 320 });
+  const at = (x, y) => d.px().readUInt16BE((y * 240 + x) * 2);
+  const put1 = (col, row, word) => {
+    d.cmd(0x2a, col >> 8, col & 0xff, col >> 8, col & 0xff);
+    d.cmd(0x2b, row >> 8, row & 0xff, row >> 8, row & 0xff);
+    d.cmd(0x2c, word >> 8, word & 0xff);
+  };
+  d.cmd(0x3a, 0x55);
+  // Rotation 0: MADCTL = MX | BGR (0x48) -> upright left-to-right portrait.
+  d.cmd(0x36, 0x48);
+  put1(10, 20, 0xf800); put1(11, 20, 0x07e0); put1(10, 21, 0x001f);
+  assert.deepEqual([at(10, 20), at(11, 20), at(10, 21), at(229, 20)], [0xf800, 0x07e0, 0x001f, 0x0000]);
+  assert.equal(d.state('t').bgr, true);
+  // Rotation 1: MADCTL = MV | BGR (0x28) -> 90 deg CW (origin at top-right of portrait panel).
+  d.cmd(0x36, 0x28);
+  put1(0, 0, 0x1111); put1(1, 0, 0x2222); put1(0, 1, 0x3333);
+  assert.deepEqual([at(239, 0), at(239, 1), at(238, 0)], [0x1111, 0x2222, 0x3333]);
+  // Rotation 2: MADCTL = MY | BGR (0x88) -> 180 deg (origin at bottom-right).
+  d.cmd(0x36, 0x88);
+  put1(0, 0, 0x4444); put1(1, 0, 0x5555); put1(0, 1, 0x6666);
+  assert.deepEqual([at(239, 319), at(238, 319), at(239, 318)], [0x4444, 0x5555, 0x6666]);
+  // Rotation 3: MADCTL = MX | MY | MV | BGR (0xE8) -> 270 deg CW (origin at bottom-left).
+  d.cmd(0x36, 0xe8);
+  put1(0, 0, 0x7777); put1(1, 0, 0x8888); put1(0, 1, 0x9999);
+  assert.deepEqual([at(0, 319), at(0, 318), at(1, 319)], [0x7777, 0x8888, 0x9999]);
+
+  // Explicit mount:'normal' override restores 1:1 GRAM-to-panel mapping.
+  const raw = await dcsBench({ type: 'ili9341', width: 4, height: 4, mount: 'normal' });
+  raw.cmd(0x3a, 0x55); raw.cmd(0x2a, 0, 0, 0, 0); raw.cmd(0x2b, 0, 0, 0, 0); raw.cmd(0x2c, 0xab, 0xcd);
+  assert.equal(raw.px().readUInt16BE(0), 0xabcd);
 });
 
 /* ---------------- MAX7219 ---------------- */
