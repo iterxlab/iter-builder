@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖各设备定义（手写模型与 ./described 的描述文件设备；MORE_DESCRIBED 是 sht3x/bh1750/tmp102 之外的内置描述文件设备）。
- * [OUTPUT]: DEVICE_TYPES（type → 定义）、describeDevices({descriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
+ * [INPUT]: 依赖各设备定义（手写模型、./described 描述文件设备、./phase2-spi-companions、./display/phase2-displays、./input/touch、./net/{w5500,enc28j60} 与 ./uart/described）。
+ * [OUTPUT]: DEVICE_TYPES（249 种 type → 定义）、describeDevices({descriptor?, uartDescriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
  * [POS]: sim/devices 的注册表；设备增删只改这张表，世界层与 CLI 不感知具体类型。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -9,6 +9,12 @@ import { audioAmp } from './audio/amp.mjs';
 import { i2sAmp, i2sMic } from './audio/i2s.mjs';
 import { speaker } from './audio/speaker.mjs';
 import { MORE_DESCRIBED, bh1750, i2cSensor, sht3x, tmp102 } from './described/index.mjs';
+import { PHASE2_SPI_COMPANIONS, spiSensor } from './phase2-spi-companions.mjs';
+import { PHASE2_DISPLAYS } from './display/phase2-displays.mjs';
+import { TOUCH_DEVICES } from './input/touch.mjs';
+import { enc28j60 } from './net/enc28j60.mjs';
+import { w5500 } from './net/w5500.mjs';
+import { PHASE2_UART_DEVICES } from './uart/described/index.mjs';
 import { ads1118 } from './described/ads1118.mjs';
 import { ads1256 } from './described/ads1256.mjs';
 import { adxl362 } from './described/adxl362.mjs';
@@ -118,17 +124,19 @@ import { uln2003Stepper } from './output/uln2003.mjs';
 import { ws2812 } from './output/ws2812.mjs';
 
 const ALL = [
-  button, analog, digitalSensor, touchKey, pir, keypad, rotaryEncoder, dht, hcsr04, hx711, hx710a, hx710b, tcs3200, tcs34725, tsl2561, ap3216c, apds9900, apds9930, as5600, at24cxx, mt6701, mt6701Ssi, i2cRegs, i2cMonitor, spiMonitor, i2cSensor,
+  button, analog, digitalSensor, touchKey, pir, keypad, rotaryEncoder, ...TOUCH_DEVICES, dht, hcsr04, hx711, hx710a, hx710b, tcs3200, tcs34725, tsl2561, ap3216c, apds9900, apds9930, as5600, at24cxx, mt6701, mt6701Ssi, i2cRegs, i2cMonitor, spiMonitor, i2cSensor, spiSensor,
   sht3x, aht, am2320, ds18b20, lm75, lm75a, lm75b, tmp75, tmp275, tmp102, bmp180, bmp388, bmp280, bme280, bmp280Spi, bme280Spi, bme680, bme680Spi, bme688, bme688Spi, bmp580Spi, lps25hSpi,
   scd30, scd40, scd41, sgp30, ens160, ccs811, bh1750, tsl2591, vl53l0x, vl53l1x, vl6180x, ina219, ina226, ina231, ds1307, ds3231, max30100, max30102, max30105,
   lis3dh, sc7a20, mpu6050, mpu6500, mpu9250, icm20689, adxl362, l3g4200dSpi, hmc5883l, qmc5883l,
   ...MORE_DESCRIBED,
+  ...PHASE2_SPI_COMPANIONS,
   ads1118, ads1256, vc0706, gnss, mhz19, winsenGas, pms5003, pms7003, pms3003, pms5003st, ld2410, ld2450, irReceiver, rfReceiver, uartPeer, mfrc522, pn532, paj7620, max6675, max31855, w25qxx, sdCard,
   led, servo, ws2812, hc595, buffer, busGate, hBridge, dcMotor, lowSideSwitch, stepperDriver, uln2003Stepper, switchActuator, timingRelay, rfTransmitter, irTransmitter, ad9833,
   ssd1306, ssd1306Spi, ssd1315, ssd1315Spi, ssd1309, ssd1309Spi, sh1106, sh1106Spi, st7789, ili9341, st7735, st7735s, gc9a01, ili9486, ili9488, max7219, tm1637, tm1650, ssd1680, hd44780, hd44780I2c, ht1621b,
+  ...PHASE2_DISPLAYS,
   speaker, i2sAmp, i2sMic, audioAmp, wm8960, dfplayerMini, yx5300, jqDyPlayer, triggerPlayer, syn6288,
-  wifiAp, wifiClient, bleCentral, blePeripheral, mcp2515, nrf24l01,
-  atModem, espAt, serialHmi, rs485, rs232, uartBridge, uartEvent, fingerprint,
+  wifiAp, wifiClient, bleCentral, blePeripheral, mcp2515, nrf24l01, w5500, enc28j60,
+  atModem, espAt, serialHmi, rs485, rs232, uartBridge, uartEvent, fingerprint, ...PHASE2_UART_DEVICES,
 ];
 
 /* 动作参数合同：set 由 setParams 校验，其余每个动作必须在 validate 里声明参数校验（不读参数的写 noArgs），

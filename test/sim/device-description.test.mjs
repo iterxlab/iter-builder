@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 公开 simDevices、实际设备世界、电路刺激与引擎时钟合同，显式提供必填的开关执行器配置。
+ * [INPUT]: 公开 simDevices、实际设备世界、UART_DESCRIPTORS、电路刺激与引擎时钟合同，显式提供必填的开关执行器与三类内联描述符（i2c/spi/uart-sensor）配置。
  * [OUTPUT]: 设备描述的序列化（含按参数覆盖多组型号的 chipsBy；描述文件设备按 address 分时键是允许地址）、实时/计划刺激的一致性及动态描述的离线回归。
  * [POS]: test/sim；不依赖固件工具链。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as builder from '../../src/index.mjs';
 import { DEVICE_TYPES } from '../../src/sim/devices/index.mjs';
+import { UART_DESCRIPTORS } from '../../src/sim/devices/uart/described/index.mjs';
 import { BleController } from '../../src/sim/esp/ble-controller.mjs';
 import { SoftApPeer } from '../../src/sim/esp/softap-peer.mjs';
 import { loadCircuit, normalizeStimulus } from '../../src/sim/world/circuit.mjs';
@@ -205,11 +206,13 @@ const UART_CONFIGS = {
   'serial-hmi': { pages: [{ name: 'p0', components: [{ name: 't0', attrs: { txt: '' } }] }] },
 };
 
+const INLINE_DESCRIPTOR_DEVICES = new Set(['i2c-sensor', 'spi-sensor', 'uart-sensor']);
+
 test('each registered static set action exports typed arguments accepted by the real circuit parser', async () => {
   const devices = JSON.parse(JSON.stringify(simDevices()));
   for (const d of devices) {
-    assert.ok(d.observations.length || d.type === 'i2c-sensor', `${d.type}: observable state is missing`);
-    if (d.type === 'i2c-sensor') continue; // Tested with an actual inline descriptor above.
+    assert.ok(d.observations.length || INLINE_DESCRIPTOR_DEVICES.has(d.type), `${d.type}: observable state is missing`);
+    if (INLINE_DESCRIPTOR_DEVICES.has(d.type)) continue; // Tested with an actual inline descriptor above / below.
     assert.equal(d.setParams.length > 0, d.actions.includes('set'), d.type);
     if (!d.setParams.length) continue;
     const args = {};
@@ -238,18 +241,27 @@ test('configuration bounds and required companions are enforced for composed set
 
 test('observable metadata describes real device states in the wired world', async () => {
   const descriptor = simDescriptors().bh1750;
+  const spiDescriptor = simDescriptors().icm20948;
+  const uartDescriptor = UART_DESCRIPTORS['ndir-gas'];
   const configs = {
     'switch-actuator': { kind: 'relay', activeLevel: 'low' },
     'stepper-driver': { chip: 'a4988' },
     ...REQUIRED,
     'i2c-regs': { address: 0x30 },
     'i2c-sensor': { descriptor },
+    'spi-sensor': { descriptor: spiDescriptor },
+    'uart-sensor': { descriptor: uartDescriptor },
     keypad: { keys: [['K']] },
     ws2812: { count: 1 },
     'timing-relay': { delayMs: 100 },
     ...UART_CONFIGS,
   };
-  for (const d of simDevices({ descriptor })) {
+  for (const rawD of simDevices({ descriptor })) {
+    const d = rawD.type === 'spi-sensor'
+      ? simDevices({ descriptor: spiDescriptor }).find((x) => x.type === rawD.type)
+      : rawD.type === 'uart-sensor'
+        ? simDevices({ uartDescriptor }).find((x) => x.type === rawD.type)
+        : rawD;
     const required = d.variants?.pins[configs[d.type]?.[d.variants.by] ?? d.params[d.variants.by].default]?.channels;
     const pins = [...d.pins, ...(required ? Object.values(required).flat() : []), ...(d.type === 'keypad' ? ['r1'] : []),
       /* dc-motor 两端都是可选针（一端可以 tied 在电源轨上），但至少要接一端；这里两端都接 */

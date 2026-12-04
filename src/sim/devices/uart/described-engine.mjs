@@ -420,7 +420,7 @@ export function compileUartDescriptor(raw) {
     problems.push('modeParam must be {values: [...], default}');
   }
 
-  const stateKeys = new Set([
+  const stateKeyOrder = [
     'baud',
     ...(models ? ['model'] : []),
     ...(hasAddress ? ['address'] : []),
@@ -429,7 +429,9 @@ export function compileUartDescriptor(raw) {
     ...Object.entries(states).filter(([, s]) => !s.hidden).map(([k]) => k),
     ...Object.entries(derived).filter(([, d]) => !d.hidden).map(([k]) => k),
     'frames', 'reads', 'commands', 'badFrames', 'unmodeled',
-  ]);
+  ];
+  const stateKeyRank = new Map(stateKeyOrder.map((k, i) => [k, i]));
+  const stateKeys = new Set(stateKeyOrder);
 
   let published = [];
   if (raw.published !== undefined) {
@@ -442,7 +444,12 @@ export function compileUartDescriptor(raw) {
           problems.push(`published.fields.${path} must reference a state key with [type, description, unit?]`);
         }
       }
-      if (!problems.length) published = publishes(pub.kind, pub.fields);
+      if (!problems.length) {
+        const orderedFields = Object.fromEntries(
+          Object.entries(pub.fields).sort(([a], [b]) => (stateKeyRank.get(a) ?? 999) - (stateKeyRank.get(b) ?? 999)),
+        );
+        published = publishes(pub.kind, orderedFields);
+      }
     }
   }
 
