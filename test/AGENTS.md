@@ -145,5 +145,6 @@ sim/generic-a.firmware.test.mjs: UNO 真实固件（只用 Arduino 核心 API）
 sim/onewire-logic.test.mjs: ESP 上 1-Wire 逻辑时隙（o 帧）：复位应答、上电 +85 °C 暂存器与 CRC、转换忙/完成按固件时间、按替身同一算法搜索两只探头、MATCH ROM 分别读、无模型引脚回 [0, 0]。
 sim/serial-timeline.test.mjs: 串口时间线按行切段、首字符固件时刻、跨批次半行、拼接即原文、段数上限 truncated。
 sim/button-timing.test.mjs: 手动固件时钟下的最短脉冲、长按、精确短脉冲、重按与掉电清场。
+sim-ethernet.test.mjs: 有线以太网 SPI 控制器离线回归（W5500 与 ENC28J60）：目录/观测/动作参数校验、W5500 VDM/FDM SPI 协议与 VERSIONR/PHYCFGR/8-Socket/窗口流控/DHCP/DNS/NTP/HTTP/MQTT/TCP-Echo/UDP-Echo/Server LISTEN、ENC28J60 SPI 操作码/Bank 0..3/MAC-MII 哑字节/PHY/DMA/6B RX 状态向量+CRC-32/ERX 环回绕溢出/ARP+DHCP+ICMP+DNS+UDP+TCP+HTTP+MQTT+request。
 
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
