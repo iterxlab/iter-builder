@@ -124,5 +124,6 @@ onewire-logic.test.mjs: ESP 上 1-Wire 逻辑时隙（o 帧）：复位应答、
 i2c-pins.test.mjs: 引脚级 I2C 离线回归：按 arduino-pico _probe 的开漏波形探测，有设备的地址在应答位读到低、没设备读到高，应答后放开 SDA，写字节逐个交给设备。
 serial-timeline.test.mjs: 串口时间线按行切段、首字符固件时刻、跨批次半行、拼接即原文、段数上限 truncated。
 button-timing.test.mjs: 真实设备世界的按键最短固件时间、长按、显式短脉冲、重按和掉电清场回归。
+wave1-models-b.test.mjs: Wave 1B 外设模型离线与 UNO 真实库固件回归——MT6816（SimpleFOCDrivers 1.0.9 + Simple FOC 2.4.0）、AD7793（NHB_AD7794 1.2.1）、AT24C02..AT24C256（I2C_EEPROM 1.9.4，1/2 字节寻址、页写回绕、应答轮询、persist 断电持久化）、LPS35HW-SPI（Adafruit LPS35HW 1.0.6 硬件+软件 SPI）、LSM6DS3-SPI/LSM6DSO-SPI（Adafruit LSM6DS 4.7.4 共享硬件+软件 SPI）；离线用例默认运行，真实库固件用例由 ITERB_E2E=1 启用。
 
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
