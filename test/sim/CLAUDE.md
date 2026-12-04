@@ -81,7 +81,7 @@ esp-at.test.mjs: ESP8266 AT 模组离线回归（esp-at + wifi-ap，引擎没有
 esp-at.firmware.test.mjs: UNO SoftwareSerial 9600 真 WiFiEsp 2.2.2：客户端经 ESP-01 取 HTTP 正文（init 序列全应答、192.168.4.2、+IPD 后 0,CLOSED）、WiFiEspServer 回答 wifi-ap 的 request；无 unmodeled；ITERB_E2E=1 启用。
 serial-hmi.test.mjs: 串口屏离线回归：Program.s 上电字节、赋值与 get（0x70 / 0x71 有符号小端）、bkcmd 0–3 与返回码、表达式从左到右与文字追加、page/dp/sendme/init、global 跨页、click 事件代码、touch 0x65 与 printh、隐藏控件不响应、绘图 unmodeled、波特率。
 serial-hmi.firmware.test.mjs: UNO 硬件串口 9600 真 Easy Nextion Library 1.0.6（TJC）：writeStr/writeNum 落到屏属性、readNumber 经 get 读回、两次 touch 触发 trigger1 翻转 LED 与 t0.txt；无 unmodeled；ITERB_E2E=1 启用。
-transceiver.test.mjs: rs485 / rs232 / Modbus 离线回归：DE 低丢弃、字节途中 DE 变化截断、回显、RE 门控、争用、悬空 DE unmodeled、tied、Modbus 03/04/06/16 与 CRC、异常、别的地址、CRC 错、广播、数据率上限、rs232 透传。
+transceiver.test.mjs: rs485 / rs232 / Modbus 离线回归：目录芯片别名与 autoDirection 缺省值、DE 低丢弃、字节途中 DE 变化截断、回显、RE 门控、争用、悬空 DE unmodeled、tied、Modbus 03/04/06/16 与 CRC、异常、别的地址、CRC 错、广播、数据率上限、rs232 透传。
 transceiver.firmware.test.mjs: UNO 真 ModbusMaster 2.0.1（SoftwareSerial + DE/RE 一只脚）读写 Modbus 从站、无截断无争用；硬件 USART 上 flush 之后放开 DE 整帧上总线、不 flush 放开 DE 第一个字节截断第二个丢弃；ITERB_E2E=1 启用。
 ook.test.mjs: 射频 / 红外发码离线回归：rcWaveform 的 RCSwitch::send 电平、12 种协议按 rc-switch 规则解回（协议 4 解不出、反相协议多一帧）、别名协议列 candidates、rf-transmitter 合成一次发送、rf-receiver 排队波形、NEC 解码（扩展地址、反码不符）与 ir-transmitter 的载波段与频率。
 ook.firmware.test.mjs: UNO 真 rc-switch 2.6.4：发射被解出（协议 1 八帧、协议 6 九帧）、注入的协议 1/2 码被固件的 RCSwitch 接收端解出；真 IRremote 4.7.1 sendNEC（软件载波）被 ir-transmitter 解出地址、命令、重复码；ITERB_E2E=1 启用。

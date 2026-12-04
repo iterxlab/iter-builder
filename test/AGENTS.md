@@ -145,5 +145,6 @@ sim/generic-a.firmware.test.mjs: UNO 真实固件（只用 Arduino 核心 API）
 sim/onewire-logic.test.mjs: ESP 上 1-Wire 逻辑时隙（o 帧）：复位应答、上电 +85 °C 暂存器与 CRC、转换忙/完成按固件时间、按替身同一算法搜索两只探头、MATCH ROM 分别读、无模型引脚回 [0, 0]。
 sim/serial-timeline.test.mjs: 串口时间线按行切段、首字符固件时刻、跨批次半行、拼接即原文、段数上限 truncated。
 sim/button-timing.test.mjs: 手动固件时钟下的最短脉冲、长按、精确短脉冲、重按与掉电清场。
+sim-uart-described.test.mjs: Phase 2A 离线回归：RS-485 autoDirection 自动流控收发/无回显/冲突/互斥接线拒建与默认合同保持、收发器芯片别名与速率上限、uart-described 引擎 4 种校验和与 10 种物理量编解码、uart-sensor 内联描述符及 modbus-meter/ndir-gas/mmwave-radar/dy-player 四款内置模型真实串口帧收发与状态输出。
 
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md

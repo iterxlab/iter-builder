@@ -26,9 +26,16 @@ async function line(params = {}) {
 
 test('catalog: chips by chip, optional DE/RE, send action, modbus parameter', () => {
   const entry = describeDevices().find((d) => d.type === 'rs485');
-  assert.deepEqual(entry.chipsBy.values, { max485: ['MAX485'], max3485: ['MAX3485'], sp3485: ['SP3485'] });
+  assert.deepEqual(entry.chipsBy.values, {
+    max485: ['MAX485', 'MAX485ESA'],
+    max3485: ['MAX3485', 'MAX3485E'],
+    sp3485: ['SP3485', 'SP3485E'],
+    sp485e: ['SP485E'],
+    tp8485e: ['TP8485E'],
+  });
   assert.deepEqual(entry.optionalPins, ['de', 're']);
-  assert.deepEqual(describeDevices().find((d) => d.type === 'rs232').chips, ['MAX232', 'MAX3232', 'SP3232E']);
+  assert.equal(entry.params.autoDirection.default, false);
+  assert.deepEqual(describeDevices().find((d) => d.type === 'rs232').chips, ['MAX232', 'MAX3232', 'MAX3232E', 'SP3232E', 'SP3232', 'SP3232EEN']);
 });
 
 test('CRC-16/MODBUS known vector', () => {
