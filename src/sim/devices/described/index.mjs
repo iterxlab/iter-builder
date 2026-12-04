@@ -42,6 +42,12 @@ import qmc5883pDescriptor from './qmc5883p.mjs';
 import ak09911Descriptor from './ak09911.mjs';
 import amg8833Descriptor from './amg88xx.mjs';
 import bma400Descriptor from './bma400.mjs';
+import itg3205Descriptor from './itg3205.mjs';
+import icm20602Descriptor from './icm20602.mjs';
+import adxl346Descriptor from './adxl346.mjs';
+import { lsm303dlhcAccel, lsm303dlhcMag } from './lsm303dlhc.mjs';
+import mt6816Descriptor from './mt6816.mjs';
+import ad7793Descriptor from './ad7793.mjs';
 
 export const DESCRIPTORS = {
   sht3x: sht3xDescriptor, bh1750: bh1750Descriptor, tmp102: tmp102Descriptor,
@@ -70,6 +76,13 @@ export const DESCRIPTORS = {
   ak09911: ak09911Descriptor,
   amg8833: amg8833Descriptor,
   bma400: bma400Descriptor,
+  itg3205: itg3205Descriptor,
+  icm20602: icm20602Descriptor,
+  adxl346: adxl346Descriptor,
+  'lsm303dlhc-accel': lsm303dlhcAccel,
+  'lsm303dlhc-mag': lsm303dlhcMag,
+  mt6816: mt6816Descriptor,
+  ad7793: ad7793Descriptor,
 };
 export const sht3x = describedDevice(sht3xDescriptor);
 export const bh1750 = describedDevice(bh1750Descriptor);

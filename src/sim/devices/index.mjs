@@ -19,6 +19,7 @@ import { tm1650 } from './display/tm1650.mjs';
 import { aht } from './input/aht.mjs';
 import { analog } from './input/analog.mjs';
 import { as5600 } from './input/as5600.mjs';
+import { at24cxx } from './input/at24cxx.mjs';
 import { bme680, bme680Spi, bme688, bme688Spi } from './input/bme680.mjs';
 import { bmp180 } from './input/bmp180.mjs';
 import { bmp388 } from './input/bmp388.mjs';
@@ -103,7 +104,7 @@ import { uln2003Stepper } from './output/uln2003.mjs';
 import { ws2812 } from './output/ws2812.mjs';
 
 const ALL = [
-  button, analog, digitalSensor, touchKey, pir, keypad, rotaryEncoder, dht, hcsr04, hx711, hx710a, hx710b, tcs3200, tcs34725, tsl2561, ap3216c, apds9900, apds9930, as5600, mt6701, mt6701Ssi, i2cRegs, i2cMonitor, spiMonitor, i2cSensor,
+  button, analog, digitalSensor, touchKey, pir, keypad, rotaryEncoder, dht, hcsr04, hx711, hx710a, hx710b, tcs3200, tcs34725, tsl2561, ap3216c, apds9900, apds9930, as5600, at24cxx, mt6701, mt6701Ssi, i2cRegs, i2cMonitor, spiMonitor, i2cSensor,
   sht3x, aht, ds18b20, lm75, lm75a, lm75b, tmp75, tmp275, tmp102, bmp180, bmp388, bmp280, bme280, bmp280Spi, bme280Spi, bme680, bme680Spi, bme688, bme688Spi,
   scd30, scd40, scd41, sgp30, ens160, bh1750, tsl2591, vl53l0x, vl53l1x, vl6180x, ina219, ina226, ina231, ds1307, ds3231, max30102, max30105,
   lis3dh, sc7a20, mpu6050, mpu6500, mpu9250, icm20689, hmc5883l, qmc5883l,
