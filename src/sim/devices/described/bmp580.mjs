@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 无依赖（纯数据，可 JSON 序列化）。
- * [OUTPUT]: 对外提供 bmp580 描述文件（Bosch BMP580 气压/温度传感器，I2C），由 ./engine 的 describedDevice 变成设备定义。
+ * [INPUT]: ./engine.mjs 的 describedSpiDevice；两份描述文件均为可 JSON 序列化的纯数据。
+ * [OUTPUT]: 对外提供 bmp580 描述文件（Bosch BMP580 气压/温度传感器，I2C），另导出 bmp580SpiDescriptor 与 bmp580Spi（四线 SPI，§5.4–5.5）。
  * [POS]: sim/devices/described 的寄存器指针型气压计，片上已补偿输出（不需要反解）；依据 Bosch Sensortec《BMP580 Datasheet》BST-BMP580-DS004-02（文档修订 1.2）：
  *        I2C 地址 0x46（SDO 低）/ 0x47（SDO 高）（5.6 节）；读写都按字节自动递增，寄存器地址只用低 7 位（5.4、5.6.1 节）。
  *        复位值（7.1–7.35 节）：CHIP_ID 0x50、REV_ID 0x32、DRIVE_CONFIG 0x30、INT_CONFIG 0x30、DSP_CONFIG 0x03、ODR_CONFIG 0x70、数据寄存器 0x7F7F7F，其余 0；
@@ -15,12 +15,13 @@
  *        影子寄存器（4.5.1 节）：读突发进行中到来的新结果先进影子，突发结束后一并更新。
  *        中断（7.5、7.6、7.21 节）：INT_SOURCE 的 drdy 使能后，新数据置 INT_STATUS.drdy；INT 引脚 int_en = 1 时按极性与推挽/开漏输出“已使能的状态位或 por”是否置位（锁存模式）。
  *        数据手册没写的按最少假设：码值四舍五入；IIR 以实数递推、输出时量化；press_en = 0 时气压寄存器保持；NORMAL 第 k 个结果在 起点 + t_startup + k/ODR + 测量时间 完成；
- *        软复位与上电期间（tsoft_res 2 ms、t_powup 2 ms）的总线应答不建模（库按手册等待）；从 STANDBY 切模式立即生效；影子窗口从写数据寄存器指针到这次事务的 STOP。
+ *        软复位与上电期间（tsoft_res 2 ms、t_powup 2 ms）的总线应答不建模（库按手册等待）；从 STANDBY 切模式立即生效；I2C 影子窗口从写数据寄存器指针到这次事务的 STOP。
  *        不建模（计 unmodeled）：FIFO（fifo_frame_sel ≠ 0、FIFO 中断）、超量程（OOR）中断、脉冲模式 INT、NVM 命令（CMD 非 0xB6）、不经 STANDBY 直接换模式；
  *        OSR/ODR 不合法时的缺省 OSR（只影响噪声与时间，OSR_EFF 0x38 不映射）、NVM 与 FIFO 数据寄存器（0x29、0x2B..0x2D）与其余保留地址不映射，访问计 unmodeled。
- *        SPI 不建：手册的 SPI 模式 0 与 3 相位不同（引擎要求同一 CPHA），且上电后的接口自动选择无从表达。
+ *        四线 SPI 模式 0/3；电路类型决定接口。仿真约定连续写数据字节地址自增（手册 5.5.2 的突发写逐字节携带地址）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+import { describedSpiDevice } from './engine.mjs';
 
 const MODE = ['r.odrConfig', ['and', 3]];
 const STANDBY = [MODE, ['eq', 0]];
@@ -92,7 +93,7 @@ const INT_DRIVE = ['r.intConfig', ['and', 0x08], ['ne', 0],
 const dataByte = (at, reg, shift) => ({ at, register: reg, access: 'r', read: [`r.${reg}`, ['shr', shift], ['and', 0xff]], onPointer: [{ reg: 'burst', set: 1 }] });
 const constant = (at, register) => ({ at, register, access: 'r' });
 
-export default {
+const bmp580 = {
   type: 'bmp580',
   title: 'Bosch BMP580 barometric pressure and temperature sensor (I2C)',
   chips: ['BMP580'],
@@ -163,3 +164,27 @@ export default {
     measurements: 'c.measurements', writes: 'c.writes', ignored: 'c.ignored', unmodeled: 'c.unmodeled',
   },
 };
+
+export default bmp580;
+
+const { address, onStop, ...shared } = bmp580;
+export const bmp580SpiDescriptor = {
+  ...shared,
+  type: 'bmp580-spi',
+  title: 'Bosch BMP580 barometric pressure and temperature sensor (4-wire SPI)',
+  datasheet: [{ ...shared.datasheet[0], sections: [...shared.datasheet[0].sections, '5.4–5.5 (SPI addressing, read and write transactions)'] }],
+  // The engine preloads the first byte at the header. Its first SPI read effect runs
+  // after that data byte, so shadowing starts there and lasts until CS rises.
+  map: shared.map.map(({ onPointer, ...entry }) => onPointer ? { ...entry, onRead: onPointer } : entry),
+  spi: {
+    mode: [0, 3],
+    header: { read: { mask: 0x80, match: 0x80 }, address: { mask: 0x7f }, burst: 'always' },
+    onRelease: onStop,
+  },
+  state: {
+    ...shared.state,
+    osrConfig: ['r.osrConfig', ['and', 0xff]], dspIir: ['r.dspIir', ['and', 0xff]],
+    temp: ['r.temp', ['and', 0xffffff]], press: ['r.press', ['and', 0xffffff]], intStatus: ['r.intStatus', ['and', 0xff]],
+  },
+};
+export const bmp580Spi = describedSpiDevice(bmp580SpiDescriptor);
