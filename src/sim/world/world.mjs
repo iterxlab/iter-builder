@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 core/errors、./port 的 PHASE、./wires 的 i2cFor/spiFor/uartFor、./wifi-air 的 wifiAir（Wi-Fi 空口）、./checks 的 evaluateState/windowCheck/unverifiable/probeRecorder/unprobed、./circuit 的 normalizeStimulus、./pins 的 watchPins。
+ * [INPUT]: 依赖 core/errors、./port 的 PHASE、./wires 的 i2cFor/spiFor/uartFor、./wifi-air 的 wifiAir（Wi-Fi 空口）、./rf-air 的 rfAir（OOK/IR/nRF24/LoRa 零轮询闭环空口）、./checks 的 evaluateState/windowCheck/unverifiable/probeRecorder/unprobed、./circuit 的 normalizeStimulus、./pins 的 watchPins。
  * [OUTPUT]: 对外提供 capabilityGaps(devices, port) → unsupported 条目、
  *           createWorld({circuit, port, timing?: 'controlled'|'wall', onEvent, onStop?, unsupported?: 'fail'|'report', dropped?, reach?, text?}) → {pump, send, setPower, report, checks, probes, unsupported, warnings, text, finish}；warnings() 是运行中发现的 I2C 地址冲突（driver i2c-collision，按地址与应答者汇总），每个（地址, 应答者）组合第一次冲突时另发 device: null 的 i2c-address-collision 事件；circuit.stopOnFailure 请求确定失败时正常停止（保留同刻探针），onStop 通知会话取消后端。
  *           MAX_FOLLOW_UP_DEPTH：pump 同刻追加的代数上限（HOST_CONTRACT §5.2）。
@@ -12,7 +12,7 @@
  *        同一时刻的次序（port.mjs 的 PHASE）：at 断言 / 探针与时间窗的网格采样、窗末在该时刻排定的输入（刺激、设备定时器）之前读，窗首在之后读——时间窗是半开区间 [from, to)；结束时的断言 / 探针在一切都跑完之后读。
  *        发布：每个设备建好后的第一个发布窗口（33 ms）发布一次初始内容，之后由设备在输入变化时标记再发布（内容不变不发）。
  *        unsupported='report' 时引擎接不了的设备（能力缺口，以及调用方给的 dropped）不实例化，进 unsupported()，指向它们的刺激没有目标、断言 ok:null。
- *        能力：引擎声明的能力，加上电路里设备定义 provides 的能力（Wi-Fi 模组 provides wifi，没有射频的 MCU 也能接 wifi-ap）；Wi-Fi 帧经 ./wifi-air 在热点与站点（固件或模组）之间投递。
+ *        能力：引擎声明的能力，加上电路里设备定义 provides 的能力（Wi-Fi 模组 provides wifi，没有射频的 MCU 也能接 wifi-ap）；Wi-Fi 帧经 ./wifi-air 在热点与站点（固件或模组）之间投递；OOK/IR/nRF24/LoRa 经 ./rf-air 挂到 port.rfAir 并在 io.rfAir 上按设备供电门控暴露。
  *        设备的 level/via：默认 'device' + 端口声明的到达路径（port.capVia[能力] ?? port.via），reach(type) 给出的接管路径覆盖它；设备定义的 level 是上限（总线监视器为 interface）。
  *        SPI 外设按 SCK 归属总线、片选决定事务，MOSI 可选（没接时收到 null）；可带 seen(mosi|null, miso|null, mode)：MISO 定下后看到这次传输的完整事实（监视器用），同样受供电门控；
  *        带 clock {cpha, cpol} 与 next() 的外设在位翻转 SPI 下逐位驱动自己的 miso 脚。
@@ -25,6 +25,7 @@ import { evaluateState, probeRecorder, statePathReader, unprobed, unverifiable, 
 import { normalizeStimulus } from './circuit.mjs';
 import { watchPins } from './pins.mjs';
 import { PHASE } from './port.mjs';
+import { rfAir } from './rf-air.mjs';
 import { wifiAir } from './wifi-air.mjs';
 import { i2cFor, spiFor, uartFor } from './wires.mjs';
 
@@ -86,7 +87,7 @@ function collisionWarning({ address, devices, count, firstUs }) {
 }
 
 /* 设备看到的全部世界：引脚按接线名访问，所有回调受本设备供电门控；i2cWatch(bus) 让世界听这条 I2C 总线的地址冲突 */
-function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates) {
+function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
   const pins = Object.fromEntries(Object.entries(spec.pins).map(([key, name]) => [key, port.pinName(name)]));
   const owned = new Set();
   /* 机械触点（io.contact）此刻的状态：引脚 → 触点接到的电平。与供电无关地保存，有电时作用在引脚上，再有电时由 applyDevicePower 按它重新接上 */
@@ -94,6 +95,7 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates) {
   /* switchOn：器件自己的电源开关（{device, power} 刺激），powered：此刻实际有没有电 = 开关开着且供电来源有电（world.supplied） */
   const live = { powered: true, switchOn: true, armed: false, inst: null };
   const gate = (fn) => (...args) => (live.powered ? fn(...args) : undefined);
+  const isPowered = () => live.powered;
   const linked = () => !busGates.length || (live.powered && busGates.every((item) => item.connected()));
   const transportPower = [];
   const io = {
@@ -137,6 +139,37 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates) {
     /* Wi-Fi 空口（./wifi-air）：wifi-ap 是热点，站点是固件自己（端口的 wifiLink）或电路里的 Wi-Fi 模组（wifiStation） */
     wifi: (config, onFrame) => wifiAir(port).ap(config, gate(onFrame)),
     wifiStation: (onFrame) => wifiAir(port).station(gate(onFrame)),
+    /* 无线/红外闭环空口（./rf-air）：OOK / IR / nRF24 / LoRa，按本设备供电门控 */
+    rfAir: {
+      ook: {
+        tx: (freqMhz) => air.ook.attachTx({ id: spec.id, freqMhz, isPowered }),
+        rx: (freqMhz, onCarrier) => air.ook.attachRx({ id: spec.id, freqMhz, isPowered, onCarrier: gate(onCarrier) }),
+      },
+      ir: {
+        tx: () => air.ir.attachTx({ id: spec.id, isPowered }),
+        rx: ({ onMark, onFrame } = {}) => air.ir.attachRx({
+          id: spec.id,
+          isPowered,
+          onMark: onMark ? gate(onMark) : undefined,
+          onFrame: onFrame ? gate(onFrame) : undefined,
+        }),
+      },
+      nrf24: {
+        attach: (onPacket) => air.nrf24.attach({ id: spec.id, isPowered, onPacket: gate(onPacket) }),
+      },
+      lora: {
+        attach: (onPacket) => {
+          const link = air.lora.attach(gate(onPacket), { id: spec.id, isPowered });
+          return {
+            send: (packet, opts) => (live.powered ? link.send(packet, opts) : 0),
+            detach: () => link.detach(),
+            peers: () => link.peers(),
+          };
+        },
+        broadcast: (packet, opts) => (live.powered ? air.lora.broadcast({ from: spec.id, ...packet }, { from: spec.id, ...opts }) : 0),
+        peers: () => air.lora.peers(spec.id),
+      },
+    },
     /* 固件自己开的软 AP 上的虚拟手机（wifi-client，../esp/softap-peer）：帧只在设备有电时收；软 AP 的事实（关联、启动停止）不门控，设备自己按供电处理 */
     softApPeer: ({ config, onFrame, onChange }) => port.softAp.attach({ config, onFrame: gate(onFrame), onChange }),
     i2sHub: () => port.i2sHub?.(pins.bclk, pins.ws) ?? null,
@@ -376,11 +409,12 @@ export function createWorld({ circuit, port, timing = 'controlled', onEvent, onS
       onEvent?.({ us, device: null, kind: 'i2c-address-collision', data: fact });
     });
   };
+  const air = rfAir(port);
   const units = new Map();
   const ordered = [...hosted.filter((spec) => spec.type === 'bus-gate'), ...hosted.filter((spec) => spec.type !== 'bus-gate')];
   for (const spec of ordered) {
     const links = (spec.gatedBy ?? []).map((id) => units.get(id).inst);
-    const unit = deviceIo(spec, port, timing, sink, (device) => checks?.marked(units.get(device)), i2cWatch, links);
+    const unit = deviceIo(spec, port, timing, sink, (device) => checks?.marked(units.get(device)), i2cWatch, links, air);
     unit.spec = spec;
     unit.reach = reachOf(spec, port, reach);
     /* 状态路径读取：观测声明的 absent（按键取值的表里缺的键）在点值、时间窗与探针里同一口径 */

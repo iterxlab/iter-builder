@@ -1,9 +1,9 @@
 /**
  * [INPUT]: Nordic Semiconductor, nRF24L01+ Product Specification v1.0, §§6–7
- * (radio control and Enhanced ShockBurst), §§8.3–8.5 (SPI, FIFOs, IRQ), §9 (register map).
+ * (radio control and Enhanced ShockBurst), §§8.3–8.5 (SPI, FIFOs, IRQ), §9 (register map); 可选 io.rfAir.nrf24（同电路双芯片闭环空口）。
  * https://docs-be.nordicsemi.com/bundle/nRF24L01P_PS_v1.0/raw/resource/enus/nRF24L01P_PS_v1.0.pdf
- * [OUTPUT]: nrf24l01 SPI device, virtual RF peer stimuli, tx/rx events and frame history.
- * [POS]: sim/devices/net transceiver between MCU SPI/GPIO and a scenario-driven peer.
+ * [OUTPUT]: nrf24l01 SPI device, virtual RF peer stimuli & closed-loop peer-to-peer RF_CH/address/auto-ACK delivery, tx/rx events and frame history.
+ * [POS]: sim/devices/net transceiver between MCU SPI/GPIO and a scenario-driven peer or paired nrf24l01 on port.rfAir.nrf24.
  * [PROTOCOL]: Mode 0, STATUS during the command byte, LSByte-first address registers.
  * TX completion and the peer's ACK decision are modeled together at 250 µs.
  */
@@ -84,17 +84,67 @@ export const nrf24l01 = {
       updateIrq();
     }
 
+    function pipeAddress(pipe, aw) {
+      if (pipe === 0) return hex(addresses.get(0x0a).subarray(0, aw));
+      if (pipe === 1) return hex(addresses.get(0x0b).subarray(0, aw));
+      const full = new Uint8Array(aw);
+      full[0] = reg[0x0a + pipe];
+      full.set(addresses.get(0x0b).subarray(1, aw), 1);
+      return hex(full);
+    }
+    function deliverRx(pipe, bytes, { withAck = true } = {}) {
+      if (rx.length === 3) return null;
+      rx.push({ pipe, bytes });
+      flags |= RX_DR;
+      rxCount++;
+      lastRxHex = hex(bytes);
+      const event = { pipe, payload: lastRxHex, length: bytes.length };
+      let ackPayloadBytes = null;
+      if (withAck) {
+        const index = tx.findIndex((pkt) => pkt.pipe === pipe);
+        if (index >= 0 && (reg[EN_AA] & (1 << pipe))) {
+          ackPayloadBytes = tx.splice(index, 1)[0].bytes;
+          event.ackPayload = hex(ackPayloadBytes);
+          flags |= TX_DS;
+        }
+      }
+      updateIrq();
+      io.emit('rx', event);
+      io.mark();
+      return ackPayloadBytes;
+    }
+    const airLink = io.rfAir?.nrf24?.attach((packet) => {
+      if ((reg[CONFIG] & 3) !== 3 || !ceHigh()) return { received: false, acked: false };
+      if (reg[RF_CH] !== packet.channel) return { received: false, acked: false };
+      const aw = 2 + reg[SETUP_AW];
+      if (aw !== packet.aw) return { received: false, acked: false };
+      let matchedPipe = -1;
+      for (let p = 0; p < 6; p++) {
+        if (!(reg[EN_RXADDR] & (1 << p))) continue;
+        if (pipeAddress(p, aw) === packet.address) {
+          matchedPipe = p;
+          break;
+        }
+      }
+      if (matchedPipe < 0 || rx.length === 3) return { received: false, acked: false };
+      const wantAck = Boolean(packet.autoAck) && Boolean(reg[EN_AA] & (1 << matchedPipe)) && ack;
+      const ackPayload = deliverRx(matchedPipe, Buffer.from(packet.bytes), { withAck: wantAck });
+      return { received: true, acked: wantAck, ...(ackPayload ? { ackPayload } : {}) };
+    });
+
     function startTx() {
       const pkt = reuse ? previousTx : tx[0];
       if (cancelTx || !pkt || pkt.pipe !== undefined || !ceHigh() || (reg[CONFIG] & 3) !== 2 || (flags & MAX_RT)) return;
       const autoAck = !pkt.noAck && Boolean(reg[EN_AA] & 1);
-      const address = hex(addresses.get(TX_ADDR).subarray(0, 2 + reg[SETUP_AW]));
+      const aw = 2 + reg[SETUP_AW];
+      const address = hex(addresses.get(TX_ADDR).subarray(0, aw));
       const channel = reg[RF_CH];
       if (pkt !== previousTx) reg[OBSERVE_TX] &= 0xf0;
       previousTx = pkt;
       cancelTx = io.after(250, () => {
         cancelTx = null;
-        const acked = autoAck && ack;
+        const airResult = airLink?.transmit({ channel, address, aw, bytes: pkt.bytes, autoAck });
+        const acked = autoAck && (airResult?.hasPeers ? airResult.acked : ack);
         const frame = { payload: hex(pkt.bytes), length: pkt.bytes.length, address, channel, autoAck, acked };
         if (autoAck && !acked) {
           const losses = Math.min(15, (reg[OBSERVE_TX] >> 4) + 1);
@@ -106,6 +156,9 @@ export const nrf24l01 = {
           if (tx[0] === pkt) tx.shift();
           flags |= TX_DS;
           txCount++;
+          if (acked && airResult?.ackPayload && rx.length < 3) {
+            deliverRx(0, Buffer.from(airResult.ackPayload), { withAck: false });
+          }
         }
         txFrames.push(frame);
         if (txFrames.length > 32) txFrames.shift();
@@ -215,18 +268,7 @@ export const nrf24l01 = {
           const { payload, pipe } = actionValues(receiveSpec, args);
           if (!(reg[EN_RXADDR] & (1 << pipe)) || rx.length === 3) return;
           const bytes = Buffer.from(payload.replaceAll(' ', ''), 'hex');
-          rx.push({ pipe, bytes });
-          flags |= RX_DR;
-          rxCount++;
-          lastRxHex = hex(bytes);
-          const event = { pipe, payload: lastRxHex, length: bytes.length };
-          const index = tx.findIndex((pkt) => pkt.pipe === pipe);
-          if (index >= 0 && (reg[EN_AA] & (1 << pipe))) {
-            event.ackPayload = hex(tx.splice(index, 1)[0].bytes);
-            flags |= TX_DS;
-          }
-          updateIrq();
-          io.emit('rx', event);
+          deliverRx(pipe, bytes, { withAck: true });
         },
       },
       state() {

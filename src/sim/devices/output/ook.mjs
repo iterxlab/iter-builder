@@ -1,8 +1,8 @@
 /**
- * [INPUT]: 依赖 ../define 的 int、oneOf、observe、publishes、publisher；../input/ir-receiver 的 NEC 时序常量。
+ * [INPUT]: 依赖 ../define 的 int、num、observe、publishes、publisher；../input/ir-receiver 的 NEC 时序常量；可选 io.rfAir（空口闭环）。
  * [OUTPUT]: 对外提供 RC_PROTOCOLS（rc-switch 2.6.4 的 12 种协议表）、rcWaveform(args) → 电平序列 | 问题描述、createRcDecoder(onFrame)、
- *           rfTransmitter（315/433 MHz OOK 发射模块：FS1000A）、irTransmitter（红外发射管：固件的 38 kHz 载波 → NEC 码）设备定义。
- * [POS]: sim/devices/output 的“发出去的码”：设备看固件驱动的 DATA / IR 引脚边沿，按公开的编码规则解出码值作为可观测状态；不建模射频与红外的传播。
+ *           rfTransmitter（315/433 MHz OOK 发射模块：FS1000A，支持 freqMhz 参数与 port.rfAir.ook 实时载波耦合）、irTransmitter（红外发射管：固件的 38 kHz 载波 → NEC 码，支持 port.rfAir.ir 载波包络与解码帧闭环耦合）设备定义。
+ * [POS]: sim/devices/output 的“发出去的码”：设备看固件驱动的 DATA / IR 引脚边沿，按公开的编码规则解出码值作为可观测状态；同电路存在 rf-receiver / ir-receiver 时通过 io.rfAir 零轮询闭环耦合，无接收端时保持原行为。
  *        RF（rc-switch 2.6.4，RCSwitch.cpp，Arduino 最常用的 OOK 遥控库；它的协议表就是这些编码的公开文档）：
  *        - 协议表 proto[]：{脉宽 µs, 同步 {高, 低}, 0 {高, 低}, 1 {高, 低}, 反相} × 12（1–6 是 PT2262/EV1527 一类与 HT6P20B，7–12 见表注释）。
  *        - 发送 RCSwitch::send：每遍从最高位起发 length 位（1 = one 脉冲对，0 = zero），再发同步；重复 nRepeatTransmit 遍（缺省 10），最后把引脚拉低。
@@ -21,7 +21,7 @@
  *          匹配容差 25 %（IRremote 4.7.1 TOLERANCE_FOR_DECODERS_MARK_OR_SPACE_MATCHING_PERCENT）；命令反码不符的帧不算 NEC，记 raw。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { int, observe, publishes, publisher } from '../define.mjs';
+import { int, num, observe, publishes, publisher } from '../define.mjs';
 import { NEC } from '../input/ir-receiver.mjs';
 
 /* rc-switch 2.6.4 RCSwitch.cpp proto[]：{pulseLength, syncFactor, zero, one, invertedSignal} */
@@ -125,9 +125,11 @@ const TX_OUTPUTS = publishes('rf', {
 
 export const rfTransmitter = {
   type: 'rf-transmitter', chips: ['FS1000A'], needs: ['pulses'], pins: ['data'],
+  params: { freqMhz: { ...num(300, 928, 433), unit: 'MHz', hint: 'OOK carrier frequency in MHz (commonly 433 or 315)' } },
   observations: [...observe({ number: 'frames undecoded', array: 'transmissions' }), ...TX_OUTPUTS],
   create(io) {
     const transmissions = []; let frames = 0; let undecoded = 0; let open = null; let idleTimer = null;
+    const ookTx = io.rfAir?.ook?.tx(io.params.freqMhz ?? 433);
     const decoder = createRcDecoder((f) => {
       if (!f) { undecoded++; io.mark(); return; }
       frames++;
@@ -138,13 +140,26 @@ export const rfTransmitter = {
     });
     io.onPin('data', (level, us) => {
       const t = us ?? io.nowUs();
+      ookTx?.setCarrier(level === 1 ? 1 : 0, t);
       decoder.edge(t);
       idleTimer?.();
       /* 下一帧该在同样长的间隔之后开始（库认“同一个发送”的判据：间隔相差不到 200 µs）；空闲更久就是这次发送结束，最后一帧在这时解 */
       idleTimer = io.after((decoder.gap() ?? SEPARATION_US) + SAME_GAP_US + 1, () => { idleTimer = null; decoder.idle(); open = null; io.mark(); });
     });
     const state = () => ({ sends: transmissions.length, last: transmissions.at(-1) ? { ...transmissions.at(-1) } : null, frames, undecoded, transmissions: transmissions.map((t) => ({ ...t })) });
-    return { state, publish: publisher(TX_OUTPUTS, state), power: (on) => { if (!on) { decoder.reset(); open = null; } } };
+    return {
+      state,
+      publish: publisher(TX_OUTPUTS, state),
+      power: (on) => {
+        if (!on) {
+          idleTimer?.(); idleTimer = null;
+          decoder.reset(); open = null;
+          ookTx?.setCarrier(0, io.nowUs());
+        } else {
+          ookTx?.setCarrier(io.level('data') === 1 ? 1 : 0, io.nowUs());
+        }
+      },
+    };
   },
 };
 
@@ -179,20 +194,26 @@ export const irTransmitter = {
   observations: [...observe({ number: 'repeats bursts', array: 'codes raw' }), ...IR_OUTPUTS],
   create(io) {
     const codes = []; const raw = []; let repeats = 0; let bursts = 0;
-    let markStart = null; let lastRise = null; let lastEdge = null; let period = null; let rises = 0; let carrierHz = null; let segments = []; let pendingSpaceFrom = null; let endTimer = null; let frameStart = null;
+    const irTx = io.rfAir?.ir?.tx();
+    let markStart = null; let lastRise = null; let lastEdge = null; let period = null; let rises = 0; let carrierHz = null; let segments = []; let pendingSpaceFrom = null; let endTimer = null; let frameStart = null; let markActive = false;
     const finishFrame = () => {
       if (!segments.length) return;
       const segs = segments; segments = [];
       const r = decodeNec(segs);
-      if (r?.repeat) { repeats++; if (codes.length) codes.at(-1).repeats++; io.emit('ir', { protocol: 'nec', repeat: true }); }
-      else if (r) {
+      if (r?.repeat) {
+        repeats++; if (codes.length) codes.at(-1).repeats++;
+        io.emit('ir', { protocol: 'nec', repeat: true });
+        irTx?.emitFrame({ protocol: 'nec', repeat: true });
+      } else if (r) {
         const code = { protocol: 'nec', ...r, repeats: 0, carrierHz, startedAtMs: Math.round(frameStart) / 1000 };
         codes.push(code); io.emit('ir', { ...code });
+        irTx?.emitFrame({ ...code });
       } else { raw.push({ marks: segs.map(([m, s]) => [Math.round(m), s === null ? null : Math.round(s)]), startedAtMs: Math.round(frameStart) / 1000 }); if (raw.length > 50) raw.shift(); }
       io.mark();
     };
     const endMark = () => {
       if (markStart === null) return;
+      if (markActive) { markActive = false; irTx?.setMark(false, lastEdge); }
       bursts++;
       /* 载波频率：这一段里上升沿的个数减一个周期，除以首末上升沿的间隔 */
       if (rises > 1) carrierHz = Math.round(((rises - 1) * 1e6) / (lastRise - markStart));
@@ -212,6 +233,8 @@ export const irTransmitter = {
         if (lastRise !== null) period = period === null ? t - lastRise : period;
         if (markStart === null) { markStart = t; period = null; endTimer?.(); endTimer = null; }
         lastRise = t; rises++;
+        /* 至少两个载波上升沿才确认为红外载波段（排除无载波直流高电平） */
+        if (rises === 2 && !markActive) { markActive = true; irTx?.setMark(true, markStart); }
       }
       lastEdge = t;
       gapTimer?.();
@@ -219,6 +242,17 @@ export const irTransmitter = {
       gapTimer = io.after(period ? 2 * period : NEC.tUs / 2, () => { gapTimer = null; endMark(); });
     });
     const state = () => ({ presses: codes.length, last: codes.at(-1) ? { ...codes.at(-1) } : null, repeats, bursts, codes: codes.map((c) => ({ ...c })), raw: raw.map((r) => ({ ...r })) });
-    return { state, publish: publisher(IR_OUTPUTS, state), power: (on) => { if (!on) { segments = []; markStart = null; } } };
+    return {
+      state,
+      publish: publisher(IR_OUTPUTS, state),
+      power: (on) => {
+        if (!on) {
+          gapTimer?.(); gapTimer = null;
+          endTimer?.(); endTimer = null;
+          if (markActive) { markActive = false; irTx?.setMark(false, io.nowUs()); }
+          segments = []; markStart = null; lastRise = null; rises = 0; pendingSpaceFrom = null;
+        }
+      },
+    };
   },
 };

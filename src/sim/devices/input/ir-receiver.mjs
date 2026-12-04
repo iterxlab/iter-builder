@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 ../define 的 int、observe。
- * [OUTPUT]: 对外提供 irReceiver（一体化红外接收头 + NEC 遥控器，ir-receiver 设备定义）、NEC（时序常量）与 necFrame(args) → 电平序列 | 问题描述。
+ * [INPUT]: 依赖 ../define 的 int、observe；可选 io.rfAir（红外闭环空口）。
+ * [OUTPUT]: 对外提供 irReceiver（一体化红外接收头 + NEC 遥控器，ir-receiver 设备定义；支持 port.rfAir.ir 实时闭环解调与 NEC 帧遥测）、NEC（时序常量）与 necFrame(args) → 电平序列 | 问题描述。
  * [POS]: sim/devices/input 的红外接收：设备代表“遥控器发出、接收头解调后的 OUT 波形”，固件看到的只有 OUT 脚的电平。
  *        NEC 格式依据 NEC μPD6121G 数据手册与 Vishay《Data Formats for IR Remote Control》（文档 80071）：时间单位 T = 562.5 µs；
  *        引导码 16T 载波 + 8T 空闲；数据 32 位 LSB 在前（地址、地址反码、命令、命令反码），每位 1T 载波，“0”后空 1T、“1”后空 3T；
@@ -60,8 +60,28 @@ export const irReceiver = {
   create(io) {
     let presses = 0; let repeatsSent = 0; let last = null;
     let queueEndUs = 0; let pending = new Set();
+    let airMarking = false;
 
     const idle = () => io.drive('out', SPACE);
+    const irRx = io.rfAir?.ir?.rx({
+      onMark(active, us) {
+        airMarking = active;
+        if (pending.size === 0) io.drive('out', active ? MARK : SPACE, us ?? io.nowUs());
+      },
+      onFrame(frame) {
+        if (frame.repeat) {
+          repeatsSent++;
+          if (last) last = { ...last, repeats: (last.repeats ?? 0) + 1 };
+          io.emit('ir', { protocol: 'nec', repeat: true });
+          io.mark();
+          return;
+        }
+        presses++;
+        last = { protocol: 'nec', address: frame.address, command: frame.command, repeats: 0, startedAtMs: frame.startedAtMs };
+        io.emit('ir', last);
+        io.mark();
+      },
+    });
     /* 按绝对时刻排电平：一组波形排在上一组结束之后 */
     const schedule = (steps, args) => {
       let at = Math.max(io.nowUs(), queueEndUs);
@@ -86,10 +106,12 @@ export const irReceiver = {
     idle();
 
     return {
-      state: () => ({ presses, repeatsSent, busy: pending.size > 0, last }),
+      state: () => ({ presses, repeatsSent, busy: pending.size > 0 || airMarking, last }),
       power(on) {
         for (const cancel of [...pending]) cancel();
         pending = new Set(); queueEndUs = 0;
+        airMarking = false;
+        irRx?.reset();
         if (on) idle();
       },
       actions: { send(args) { schedule(necFrame(args), args); } },
