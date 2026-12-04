@@ -29,7 +29,7 @@ input/ - button、analog、digital-sensor、touch-key、pir、keypad、rotary-en
 output/ - led、servo、ws2812、74hc595、buffer（74xx125/126 三态缓冲）、h-bridge、dc-motor、low-side-switch（N-MOS / NPN 低侧开关）、stepper-driver、uln2003-stepper、switch-actuator、timing-relay、ad9833（DDS 波形发生器）、rf-transmitter、ir-transmitter（ook.mjs）
 display/ - ssd1306、ssd1315、ssd1309、sh1106（I2C 与 SPI）、st7789、ili9341、st7735、st7735s、gc9a01、ili9486、ili9488、max7219、tm1637（两线 CLK/DIO 数码管）、ssd1680、hd44780（并口与 I2C 背板）、ht1621b
 audio/ - speaker、i2s-amp（含 MAX98357A 的 SD_MODE）、i2s-mic、audio-amp（模拟功放控制脚）、wm8960（I2C 只写编解码器 + 可选 I2S 播放口）、dfplayer-mini、yx5300、jq-dy-player、trigger-player、syn6288
-net/ - wifi-ap（虚拟局域网）、ble-central（虚拟手机）、ble-peripheral（虚拟外设 / 信标，固件做中心或扫描者时的对端）、mcp2515（SPI CAN 控制器 + 场景一侧的理想 CAN 总线）、nrf24l01
+net/ - wifi-ap（虚拟局域网）、ble-central（虚拟手机）、ble-peripheral（虚拟外设 / 信标，固件做中心或扫描者时的对端）、mcp2515（SPI CAN 控制器 + 场景一侧的理想 CAN 总线）、nrf24l01、w5500（WIZnet 硬连线 TCP/IP SPI 以太网控制器）、enc28j60（Microchip SPI 以太网 MAC+PHY 控制器），复用共享虚拟以太网对端层 ethernet-lan.mjs
 uart/ - UART 协议族：at-modem（AT 蜂窝模组）、esp-at（ESP8266 AT 固件 Wi-Fi 模组）、serial-hmi（Nextion / TJC 串口屏）、rs485 / rs232（线路收发器，Modbus RTU 从站）、uart-bridge（串口透传模组）、uart-event（语音/读卡/条码事件源）、fingerprint（EF01 指纹模组），共用 at.mjs（V.250 命令行）
 
 设备定义的形状

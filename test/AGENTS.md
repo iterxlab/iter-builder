@@ -149,5 +149,6 @@ sim/button-timing.test.mjs: 手动固件时钟下的最短脉冲、长按、精�
 sim-uart-described.test.mjs: Phase 2A 离线回归：RS-485 autoDirection 自动流控收发/无回显/冲突/互斥接线拒建与默认合同保持、收发器芯片别名与速率上限、uart-described 引擎 4 种校验和与 10 种物理量编解码、uart-sensor 内联描述符及 modbus-meter/ndir-gas/mmwave-radar/dy-player 四款内置模型真实串口帧收发与状态输出。
 sim-displays-phase2.test.mjs: Phase 2C 显示器全量离线回归：gc9a01 默认 flip-x（含四向 MADCTL 旋转）与 ili9488 normal 合同、st7789 ST7789V2、st7796s、ili9225、ssd1327（I2C/SPI）、ssd1331、ssd1322、ch1115（I2C/SPI）、uc8151、jd79667、st7920、uc1701 的真实像素帧、状态观测、快照隔离与边界校验。
 sim-touch.test.mjs: 三大触摸控制器（xpt2046、ft6236、gt911）全量离线回归：SPI 24/16 时钟及位翻转读回、I2C 0x38 寄存器与低脉冲 INT、I2C 16 位大端 0x5D/0x14 寄存器与清缓冲/RST 选址、标准 touch/release 动作与参数模糊校验。
+sim-ethernet.test.mjs: 有线以太网 SPI 控制器离线回归（W5500 与 ENC28J60）：目录/观测/动作参数校验、W5500 VDM/FDM SPI 协议与 VERSIONR/PHYCFGR/8-Socket/窗口流控/DHCP/DNS/NTP/HTTP/MQTT/TCP-Echo/UDP-Echo/Server LISTEN、ENC28J60 SPI 操作码/Bank 0..3/MAC-MII 哑字节/PHY/DMA/6B RX 状态向量+CRC-32/ERX 环回绕溢出/ARP+DHCP+ICMP+DNS+UDP+TCP+HTTP+MQTT+request。
 
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
