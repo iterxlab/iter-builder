@@ -449,7 +449,7 @@ test('ssd1309 has no charge-pump command and locks its interface with FDh', asyn
 
 test('device descriptions list the datasheet-verified chips of each controller model', () => {
   const chips = Object.fromEntries(describeDevices().map((d) => [d.type, d.chips]));
-  assert.deepEqual([chips.ssd1306, chips['ssd1315-spi'], chips.ssd1309, chips.st7789], [['SSD1306'], ['SSD1315'], ['SSD1309'], ['ST7789V', 'ST7789V3']]);
+  assert.deepEqual([chips.ssd1306, chips['ssd1315-spi'], chips.ssd1309, chips.st7789], [['SSD1306'], ['SSD1315'], ['SSD1309'], ['ST7789V', 'ST7789V2', 'ST7789V3']]);
   assert.deepEqual(chips.led, []);
 });
 
@@ -498,10 +498,12 @@ test('st7789 mount flips map memory to the panel', async () => {
   assert.equal(d.px().readUInt16BE(0), 0x1234, 'bottom-right memory corner is the panel origin');
 });
 
-test('ili9341 defaults to flip-x mount so standard MADCTL=0x48 and all 4 rotations render unmirrored', async () => {
+test('ili9341 and gc9a01 default to flip-x mount while st7789 and ili9488 stay normal', async () => {
   const desc = Object.fromEntries(describeDevices().map((d) => [d.type, d]));
   assert.equal(desc.ili9341.params.mount.default, 'flip-x');
+  assert.equal(desc.gc9a01.params.mount.default, 'flip-x');
   assert.equal(desc.st7789.params.mount.default, 'normal');
+  assert.equal(desc.ili9488.params.mount.default, 'normal');
 
   const d = await dcsBench({ type: 'ili9341', width: 240, height: 320 });
   const at = (x, y) => d.px().readUInt16BE((y * 240 + x) * 2);
