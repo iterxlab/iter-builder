@@ -1,5 +1,7 @@
 # described/
 
+2026-12-04（Phase 2B）：引擎新增 5 项协议与内联能力：spiSensor（type 'spi-sensor' 四线 SPI 内联描述设备）、2 字节 SPI 地址头（spi.addrBytes: 2，大端/小端 spi.addrOrder）、SPI 首字节同步状态回传（spi.statusByte）、SMBus PEC CRC-8（i2c.pec: true，poly 0x07 覆盖事务头与收发字节）、变长读帧（readLenFrom：支持 'header'/对象/表达式）与引脚门控应答（gatePin: {pin, activeLevel, pull?} 与 gate.active 引用）；新增内置描述文件 nsht30 与 icm20948（含 4-Bank REG_BANK_SEL 与 icm20948-spi），ms5xxx.mjs 新增 ms5611Spi（ms5611-spi）。
+
 2026-11-20：busy 效果可带 bound: 'max'（手册只给上限、没写期间怎么回应）：上限之内来的命令照常执行并计 unmodeled {reason, command, atUs, maxUs}；sht4x 软复位 tSR、sht2x/htu21d 软复位用它。
 
 2026-11-16（desc-batch1）：描述文件可声明 chips（数据手册覆盖的确切型号，进设备目录 chips）；按 scripts/descriptor-pipeline 逐芯片加描述文件，第一份是 mcp9808。
@@ -20,9 +22,11 @@ bma400.mjs: Bosch BMA400 Rev 2.3；0x14/0x15、CHIPID 0x90、睡眠 / 低功耗�
 mcp23017.mjs: Microchip DS20001952C；BANK=0 顺序 IODIR/IPOL/GPIO/OLAT/GPPU 和复位；BANK/SEQOP 其它模式与中断引擎显式 unmodeled。
 pca9685.mjs: NXP Rev.4；16 路相位 PWM、PRE_SCALE、STOP/ACK 更新、全开/全关、OE 与输出结构；25 MHz 标称内部时钟，地址别名与外部时钟不建模。
 mcp4725.mjs: Microchip DS20002039E；12 位 DAC 快速/寄存器写、状态读、工厂中点、掉电模式。EEPROM 写显式 unmodeled，不伪造持久化。
-engine.mjs: 描述文件引擎；compileDescriptor 在固件启动前查出全部形状与引用问题，describedDevice 把内置描述文件变成 I2C 设备定义，describedSpiDevice 把声明了 spi 的描述文件变成四线 SPI 设备定义（同时有 I2C 的 type 加 -spi；没有 address 的只走 SPI，type 不变），i2cSensor 是电路里内联描述文件的通用设备（type 'i2c-sensor'）。两种协议形态：命令/应答（command）与寄存器指针（register）；寄存器指针型可以另走 SPI，同一套寄存器、物理量与状态。
-expr.mjs: 表达式层；字面量、引用（q. 物理量、p. 常量参数、r. 寄存器、l. 标签、c. 计数、w. 窗口捕获量、f. 字段、run. 运行器、reset.held、cmd、arg、v、now、last）与从左到右的算子流水线，运算顺序即手册公式的顺序。
-index.mjs: 出口；DESCRIPTORS（type → 描述文件）、sht3x/bh1750/tmp102 设备定义、MORE_DESCRIBED（其余内置描述文件设备，注册表一行展开）与 i2cSensor。
+engine.mjs: 描述文件引擎；compileDescriptor 在固件启动前查出全部形状与引用问题，describedDevice 把内置描述文件变成 I2C 设备定义，describedSpiDevice 把声明了 spi 的描述文件变成四线 SPI 设备定义（同时有 I2C 的 type 加 -spi；没有 address 的只走 SPI，type 不变），i2cSensor（type 'i2c-sensor'）与 spiSensor（type 'spi-sensor'）是电路里内联描述文件的通用 I2C / 四线 SPI 设备。支持命令/应答（command）、寄存器指针（register）与字节流（stream），寄存器指针型支持 1/2 字节 SPI 地址头（spi.addrBytes/addrOrder）与首字节同步状态回传（spi.statusByte），I2C 支持 SMBus PEC CRC-8（i2c.pec），读事务支持变长读帧（readLenFrom）与引脚门控应答（gatePin）。
+expr.mjs: 表达式层；字面量、引用（q. 物理量、p. 常量参数、r. 寄存器、l. 标签、c. 计数、w. 窗口捕获量、f. 字段、run. 运行器、reset.held、gate.active、pin. 引脚、cmd、arg、v、now、last）与从左到右的算子流水线，运算顺序即手册公式的顺序。
+index.mjs: 出口；DESCRIPTORS（type → 描述文件）、sht3x/bh1750/tmp102 设备定义、MORE_DESCRIBED（其余内置描述文件设备，注册表一行展开）与 i2cSensor、spiSensor。
+nsht30.mjs: 纳芯微 NOVOSENSE NSHT30 Rev 1.1；I2C 0x44/0x45、16 位命令与 CRC-8（poly 0x31、初值 0xFF）、单次（延展/不延展）、周期与 Fetch/Break、软复位、nRESET、加热器、状态字 0xF32D/0x3041 与序列号 0x3780/0x3682。
+icm20948.mjs: TDK InvenSense ICM-20948 DS-000189 Rev 1.3；I2C 0x69/0x68 与四线 SPI（模式 0/3，衍生 icm20948-spi）；REG_BANK_SEL(0x7F) 四银行切换（Bank 0 WHO_AM_I 0xEA / PWR_MGMT_1 0x41 / 6 轴+温度+EXT_SLV_SENS_DATA；Bank 1 自检/偏置；Bank 2 量程与分频；Bank 3 I2C_SLV0 驱动片内 AK09916 磁力计 WIA2=0x09 与 0.15 µT/LSB 小端数据）。
 sht3x.mjs: Sensirion SHT30/31/35（Datasheet SHT3x-DIS Version 7）；命令/应答 + CRC-8、单次（延展/不延展）、周期与 ART、Fetch、Break、软复位、nRESET、加热器与状态寄存器。
 bh1750.mjs: ROHM BH1750FVI（Technical Note No.10046ECT01 Rev.C）；一字节操作码、积分窗口（照度均值）、MTreg 两段写、单次测量后掉电、H/H2/L。
 tmp102.mjs: TI TMP102（SBOS397I）；寄存器指针、12/13 位左对齐补码与饱和、按字节更新的配置寄存器、连续转换 + 按 CR 休眠、关断与单次 OS、AL 比较器与故障队列。
@@ -36,7 +40,7 @@ max31865.mjs: Maxim MAX31865（19-6478 Rev 3）；只走 SPI（没有 address）
 mcp9808.mjs: Microchip MCP9808（DS20005095B）；寄存器指针不自增、13 位补码 TA 按分辨率量化与 TA<15:13> 比较位、tCONV 30/65/130/250 ms 连续转换、SHDN 保持、锁位与 TCRIT/TUPPER/TLOWER 写门控、ID 0x0054/0x0400；Alert 输出与 THYST 计 unmodeled。
 shtc3.mjs: Sensirion SHTC3（Version 4）；16 位命令、延展/不延展 × 先温度/先湿度、测量中写头与不延展读头 NACK、睡眠只认唤醒（其余命令计 unmodeled）、唤醒与软复位 180 µs、ID 产品码位、CRC-8。
 max1704x.mjs: Maxim MAX17043/MAX17044（19-4811 Rev 7）同一 family()；VCELL 125 ms 首次平均后每 500 ms、SOC（ModelGauge 输出直接注入）、CONFIG 的 SLEEP/ALRT/ATHD 与 ALRT 脚、快速启动、POR 命令；VERSION 值与 POR 不应答计 unmodeled。
-ms5xxx.mjs: TE MS5611-01BA03（06/2017）、MS5803-01BA（08/2017）、MS5803-14BA（DA5803-14BA_005）、MS5837-30BA（REV C6）、MS5837-02BA01（07/2017）同一 family()；一字节命令（复位 0x1E、D1/D2 按 OSR、读 ADC 0x00、读 PROM 0xA0+2k），PROM 取手册例值 + AN520 CRC-4（MS5837 在第 0 字高 4 位），转换时间按 ADC 表（02BA 只有最大值），ADC 未转换/重复读/转换中读回 0；物理量反解一阶 + 二阶补偿（含 √ 闭式根，按手册整数向下取整瞄准）；转换中读 ADC/再发转换、复位前读 PROM 计 unmodeled；SPI 不建模。
+ms5xxx.mjs: TE MS5611-01BA03（06/2017）、MS5803-01BA（08/2017）、MS5803-14BA（DA5803-14BA_005）、MS5837-30BA（REV C6）、MS5837-02BA01（07/2017）同一 family()；一字节命令（复位 0x1E、D1/D2 按 OSR、读 ADC 0x00、读 PROM 0xA0+2k），PROM 取手册例值 + AN520 CRC-4（MS5837 在第 0 字高 4 位），转换时间按 ADC 表（02BA 只有最大值），ADC 未转换/重复读/转换中读回 0；物理量反解一阶 + 二阶补偿（含 √ 闭式根，按手册整数向下取整瞄准）；转换中读 ADC/再发转换、复位前读 PROM 计 unmodeled；另导出 ms5611Spi（ms5611-spi，四线 SPI 模式 0/3，与 I2C 共享 PROM 与反解算法）。
 lsm6ds.mjs: ST LSM6DS3（DocID026899 Rev 4）与 LSM6DSO（DS12140 Rev 2），同一 family() 两份数据；I2C 与四线 SPI（模式 0/3，bit7 R/W、bit6..0 地址，IF_INC 自增，SIM 3 线不驱动 SDO，衍生 lsm6ds3-spi / lsm6dso-spi）；WHO_AM_I 69h/6Ch、ODR/FS 表与灵敏度、温度（16 / 256 LSB/°C，25 °C 为 0）、XLDA/GDA/TDA、BDU 按寄存器对、SW_RESET；FIFO、嵌入功能、中断、BLE、轴使能/DEN、滤波与功耗模式计 unmodeled。
 l3g4200d.mjs: ST L3G4200D（Doc ID 17116 Rev 3）；SUB 最高位自增（别名地址 + onPointer 标签 + incrementWhen）、DR 100–800 Hz、FS 8.75/17.5/70 mdps、DA/OR 状态位；OUT_TEMP（手册无零点）、部分轴、BDU/BLE/自测、FIFO、中断计 unmodeled。
 mma845x.mjs: NXP MMA8451Q（Rev. 8.1，14 位）/ MMA8452Q（Rev. 8.1，12 位），family()；WHO_AM_I 0x1A/0x2A、左对齐补码与 FS 灵敏度、LNOISE ±4 g、OFF 2 mg/LSB、Ton1 = 2/ODR + 1 ms、STATUS DR/OW 置清、F_READ 与 06h→00h 自增（map next）、MSB 锁 LSB、STANDBY 写门控（注 4）与 ACTIVE 清零（注 2）、RST 引导与上电 Tbt 350 µs NACK、SRC_DRDY 与 INT1/INT2 脚；FIFO/横竖屏/自由落体/瞬态/单击/自动睡眠/自测/HPF_OUT 计 unmodeled。
@@ -55,15 +59,15 @@ sgp40.mjs: Sensirion SGP40（version 1.2）；执行时间按表 8 典型值、�
 描述文件的形状（纯数据，可 JSON 序列化；十六进制可写成 "0x.." 字符串）
 { type, title?, chips?: [数据手册覆盖的确切型号]（进设备目录 chips，HOST_CONTRACT §19；每份内置描述文件都写）, chipsBy?: {param: 'address', values: {'0x44': [型号]}}（订货型号定地址时：每个允许地址一个键，chips = 并集；sht4x、mcp4725）, datasheet: [{name, version, url?, sections: [...]}],
   address?: {default, allowed?, hint?}（没有 address 的芯片只走 SPI，必须声明 spi）, quantities: {名: {min, max, default, unit?, description?} | {type: 'boolean', default, description?}}, params?: {名: {min, max, default}},
-  registers?: {名: {reset}}, labels?: {名: 字面量}, powerUpUs?, powerUp?: [效果], resetPin?: {pin, active, pull?, minActiveUs?, recoverUs?}, fill?,
+  registers?: {名: {reset}}, labels?: {名: 字面量}, powerUpUs?, powerUp?: [效果], resetPin?: {pin, active, pull?, minActiveUs?, recoverUs?}, gatePin?: {pin, activeLevel: 0 | 1, pull?}, i2c?: {pec?: boolean}, readLenFrom?: 'header' | {header: true, mask?, shift?, offset?} | {register, mask?, shift?, offset?} | 表达式, fill?,
   measurements?: {名: {timeUs: 表达式, sample: 'end' | 'mean', capture?: {名: 表达式}, fields: {名: 表达式}}},
-  frames?: {名: {fields: [{name?, value, bytes 1..4, order 'be' | 'le'}], crc?: {poly, init, xorOut?}, event?: {kind, at: 'begin' | 'complete', data: {键: 表达式}}}},
+  frames?: {名: {fields: [{name?, value, bytes 1..4, order 'be' | 'le'}], crc?: {poly, init, xorOut?}, readLenFrom?, event?: {kind, at: 'begin' | 'complete', data: {键: 表达式}}}},
   programs?: {名: start 效果}, state?: {键: 表达式},
   nack?: {read?: 表达式, write?: 表达式}（为真时该方向的地址头 NACK，如测量进行中整片不应答）,
   protocol: 'command', command: {bytes: 1 | 2, prelude?: [效果], unknown?: [效果]}, read: {idle: 帧名 | null}, commands: [{code | mask + match, args?: 0..6, do: [效果]}]
   | protocol: 'register', pointer: {bytes: 1 | 2, increment: 'next' | 'register' | 'none', unmappedRead?: 'fill'（手册定义表外地址读出值时，读出 fill 且不计 unmodeled）},
-    map: [{at, register, bytes?, order?, access 'r' | 'rw' | 'w', writable?, commit 'word' | 'byte', read?: 表达式, next?: 表达式（自增时它之后的地址，手册自增表不是加一时用）, onWrite?: [效果], onRead?: [效果], onPointer?: [效果]}],
-    spi?: {mode: 0..3 | [模式…], header: {read: {mask, match}, burst: {mask, match} | 'always' | 'none', address: {mask, shift?}, valid?: {mask, match}}, miso?: 表达式, headerMiso?: 表达式, framed?: 布尔, resetBytes?: {byte, count}, onRelease?: [效果]} }
+    map: [{at, register, bytes?, order?, access 'r' | 'rw' | 'w', writable?, commit 'word' | 'byte', read?: 表达式, readLenFrom?, next?: 表达式（自增时它之后的地址，手册自增表不是加一时用）, onWrite?: [效果], onRead?: [效果], onPointer?: [效果]}],
+    spi?: {mode: 0..3 | [模式…], addrBytes?: 1 | 2, addrOrder?: 'be' | 'le', header: {order?: 'be' | 'le', read: {mask, match}, burst: {mask, match} | 'always' | 'none', address: {mask, shift?}, valid?: {mask, match}}, miso?: 表达式, headerMiso?: 表达式, statusByte?: 表达式, framed?: 布尔, resetBytes?: {byte, count}, onRelease?: [效果]} }
   onSet?: [效果]（set 改了物理量之后执行，如过压这类随时检测的故障位）
 spi：寄存器指针型芯片的四线 SPI 帧约定，有它才另有 <type>-spi 设备。片选有效期间第一个字节是头字节：(头 & read.mask) === read.match 为读，burst 同理（'always' = 总是突发，'none' = 仅单寄存器），
      valid 可选过滤有效头字节（如 AD7793 WEN = 0），framed = true 在当前寄存器定长字节传完后切回等新头字节（同一 CS 内背靠背帧），resetBytes 连续匹配指定字节序列时复位。
@@ -86,17 +90,16 @@ onRead：读满该寄存器最后一个字节后执行（读清标志）；onPoi
 - 仍需手写：单总线位时序（DHT、DS18B20 的 1-Wire 搜索与时隙）、按引脚边沿工作的器件（HX711、TCS3200、编码器）、UART 帧协议（MH-Z19、PMS、GNSS）、
   显示控制器（显存几何、像素格式、扫描方向）、反解补偿公式需要迭代或浮点式的器件（BMP280/BME680 的补偿反解）、FIFO / 中断引擎较多的器件（MAX30102、MPU6050）、
   SPI 上的命令/应答型器件（MCP3008 这类没有寄存器地址的帧）与只读帧器件（MAX6675、MAX31855：没有 MOSI、片选即移出一帧，已手写在 input/）。
-- 还表达不了、需要新引擎能力的：CRC 覆盖事务头（MLX90614 的 SMBus PEC）、
-  指针字节带命令位与按事务选递增方式（TCS34725）、按寄存器抑制自增与无效地址 NACK（AS5600）、读帧长度随配置变化（MCP3421）、引脚电平门控应答（CCS811 的 nWAKE）、
-  SPI 头字节期间就驱动状态字节（nRF24L01 的 STATUS）、读数据时 MOSI 字节是下一个地址（MFRC522）、写入按“控制字节 + 数据”成对（BMP280 的 SPI 写）、两字节 SPI 头。
-  这些器件的行为不是“字段 = 物理量的流水线”，硬写成数据只会变成另一种难读的程序。
+- 还表达不了、需要新引擎能力的：指针字节带命令位与按事务选递增方式（TCS34725）、按寄存器抑制自增与无效地址 NACK（AS5600）、
+  读数据时 MOSI 字节是下一个地址（MFRC522）、写入按“控制字节 + 数据”成对（BMP280/BMP388 的 SPI 写）。
+  （SMBus PEC CRC-8、变长读帧 readLenFrom、引脚门控应答 gatePin、SPI 首字节同步状态 statusByte、2 字节 SPI 头 addrBytes: 2 与内联 spi-sensor 已于 Phase 2B 接入引擎。）
 
 架构决策
 - 描述文件只放数据，引擎里没有芯片分支；每份描述文件必须写明依据的公开数据手册（名称、版本、章节），编译时检查。
 - 表达式求值顺序与写法逐项对应：迁移 sht3x、bh1750 时与旧的手写实现在同一随机脚本下逐步比对（总线应答、读出字节、state、事件），真实库固件在 UNO 与 ESP32-S3 上串口输出逐字相同。
 - 物理量 set 的取值与电路参数同一规格，越界按用法错误在调度前失败；超量程由编码流水线的钳位表达（数据手册的饱和值）。
 - 公开设备目录的 setParams 派生自 quantities；observations 派生自状态表达式及其引用。只有实际使用内联描述的实例才能知道通用设备的可写量与可观测状态。
-- 宿主可以在电路里直接内联描述文件（i2c-sensor），坏描述文件在固件启动前以 SIM_CIRCUIT_INVALID 失败，问题逐条列出。内联描述文件目前只走 I2C；SPI 只给内置描述文件（<type>-spi）。
+- 宿主可以在电路里直接内联描述文件（i2c-sensor 与 spi-sensor），坏描述文件在固件启动前以 SIM_CIRCUIT_INVALID 失败，问题逐条列出。
 - SPI 与 I2C 共用一份描述文件：寄存器、物理量、测量与状态只写一次，总线差异只在 spi 段的位声明里；离线测试用同一寄存器脚本比对两条总线的读出与 state。
 
 [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md

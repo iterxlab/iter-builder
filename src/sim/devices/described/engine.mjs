@@ -2,12 +2,13 @@
  * [INPUT]: 依赖 ../define 的 address、num、any，./expr 的 evaluate、literal、refsOf、shapeProblems。
  * [OUTPUT]: 对外提供 compileDescriptor(descriptor) → {chip, problems}、addressKey(地址) → chipsBy 的地址键（'0x44'）、describedDevice(descriptor) → I2C 设备定义（内置描述文件用；带 chips 与按地址分的 chipsBy）、
  *           describedSpiDevice(descriptor) → 四线 SPI 设备定义（声明了 spi 的内置描述文件：同时有 I2C 的 type 加 -spi，没有 address 的只走 SPI、用 type 本身）、
- *           i2cSensor（type 'i2c-sensor'：电路里内联描述文件的通用设备）。
+ *           i2cSensor（type 'i2c-sensor'：电路里内联描述文件的通用 I2C 设备）、spiSensor（type 'spi-sensor'：电路里内联描述文件的通用四线 SPI 设备）。
  * [POS]: sim/devices/described 的引擎；“简单 I2C 传感器”只写一份描述文件（纯数据）就能仿真：物理量是参数与 set 动作，按描述文件的流水线编码成原始值，
  *        协议是两种形态之一——命令/应答（写命令字 [+ 参数字节] → 测量计时 → 读一帧，帧内字段可带 CRC）
  *        或寄存器指针（写指针后顺序读写，身份/只读/可写位/多字节大小端，按字节或按寄存器递增；写指针、读寄存器都可触发效果）；
- *        寄存器指针型可另走四线 SPI：头字节的读写位、突发位、地址位由描述文件按位声明，数据字节与 I2C 共用同一套寄存器逻辑；
- *        SPI 可声明手册允许的几个模式（同一 CPHA 或同一采样沿，如模式 0 与 3）、头字节期间的 MISO（headerMiso）、按寄存器定长切帧（framed、header.valid 与 resetBytes）与片选释放时的效果（onRelease），位翻转 SPI 下按模式的时钟相位逐位移出读数据（next 预看）。
+ *        寄存器指针型可另走四线 SPI：头字节支持 1 或 2 字节（spi.addrBytes，大端/小端 spi.addrOrder），读写位、突发位、地址位由描述文件按位声明，数据字节与 I2C 共用同一套寄存器逻辑；
+ *        SPI 可声明手册允许的几个模式（同一 CPHA 或同一采样沿，如模式 0 与 3）、首字节同步回传状态（spi.statusByte）与头字节期间的 MISO（headerMiso）、按寄存器定长切帧（framed、header.valid 与 resetBytes）与片选释放时的效果（onRelease），位翻转 SPI 下按模式的时钟相位逐位移出读数据（next 预看）。
+ *        支持 SMBus PEC CRC-8（i2c.pec: true，poly = 0x07 覆盖地址头与收发字节）、变长读帧（readLenFrom：从首字节头、寄存器或表达式确定本次读取字节数）与引脚门控应答（gatePin: {pin, activeLevel}，门控未生效时 NACK / 忽略事务）。
  *        物理量可以是开关量（type 'boolean'，如故障注入），set 改物理量后执行 onSet 效果（随时检测的条件）。
  *        pins 声明数字/PWM/模拟输出，pin.* 读取网络；stream 逐字节端口协议、STOP 效果与 published 状态输出同样来自数据，无 quantities 的芯片不公开 set。
  *        引擎只认数据：寄存器（整数）、标签（字面量）、测量（时长、采样方式、捕获量、字段）、运行器（单次 / 连续 / 周期，可时钟延展）、帧、槽（answer 是读头看到的应答）、
@@ -128,6 +129,54 @@ function compileSpecs(raw, where, problems) {
   return out;
 }
 
+function compileReadLenFrom(raw, where, chip, problems) {
+  if (raw === undefined) return null;
+  if (raw === 'header') return { kind: 'header', mask: 0xff, shift: 0, offset: 0 };
+  if (raw === null || typeof raw === 'boolean') {
+    problems.push(`${where} must be "header", {header: true, mask?, shift?, offset?}, {register, mask?, shift?, offset?}, or a non-negative length expression`);
+    return null;
+  }
+  if (isObject(raw) && !('lit' in raw)) {
+    const keys = Object.keys(raw);
+    const hasHeader = 'header' in raw;
+    const hasReg = 'register' in raw;
+    if (hasHeader === hasReg) {
+      problems.push(`${where} object must specify exactly one of header: true or register`);
+      return null;
+    }
+    if (hasHeader) {
+      if (keys.some((k) => !['header', 'mask', 'shift', 'offset'].includes(k)) || raw.header !== true) {
+        problems.push(`${where} header form must be {header: true, mask?, shift?, offset?}`);
+        return null;
+      }
+      const mask = int(raw.mask ?? 0xff);
+      const shift = raw.shift ?? 0;
+      const offset = raw.offset ?? 0;
+      if (!isInt(mask, 1, 255)) problems.push(`${where}.mask must be 1..255`);
+      if (!isInt(shift, 0, 7)) problems.push(`${where}.shift must be 0..7`);
+      if (!Number.isInteger(offset) || offset < 0) problems.push(`${where}.offset must be an integer >= 0`);
+      return { kind: 'header', mask, shift, offset };
+    }
+    if (keys.some((k) => !['register', 'mask', 'shift', 'offset'].includes(k)) || typeof raw.register !== 'string' || !(raw.register in chip.registers)) {
+      problems.push(`${where}: unknown or invalid register ${JSON.stringify(raw.register)}`);
+      return null;
+    }
+    const mask = raw.mask === undefined ? null : int(raw.mask);
+    const shift = raw.shift ?? 0;
+    const offset = raw.offset ?? 0;
+    if (mask !== null && (!Number.isInteger(mask) || mask < 1)) problems.push(`${where}.mask must be a positive integer`);
+    if (!isInt(shift, 0, 31)) problems.push(`${where}.shift must be 0..31`);
+    if (!Number.isInteger(offset) || offset < 0) problems.push(`${where}.offset must be an integer >= 0`);
+    return { kind: 'register', register: raw.register, mask, shift, offset };
+  }
+  if (typeof raw === 'number' && (!Number.isInteger(raw) || raw < 0)) {
+    problems.push(`${where} numeric literal must be an integer >= 0`);
+    return null;
+  }
+  chip.exprs.push([raw, where]);
+  return { kind: 'expr', expr: raw };
+}
+
 function compileFrame(name, raw, chip, problems) {
   const where = `frames.${name}`;
   if (!isObject(raw) || !Array.isArray(raw.fields) || !raw.fields.length) { problems.push(`${where} needs a non-empty fields list`); return null; }
@@ -150,7 +199,7 @@ function compileFrame(name, raw, chip, problems) {
       event = { kind: e.kind, at: e.at, data: e.data ?? {} };
     }
   }
-  return { name, fields: fields.filter(Boolean), crc: compileCrc(raw.crc, where, problems), event };
+  return { name, fields: fields.filter(Boolean), crc: compileCrc(raw.crc, where, problems), event, readLenFrom: compileReadLenFrom(raw.readLenFrom, `${where}.readLenFrom`, chip, problems) };
 }
 
 function compileMeasurement(name, raw, chip, problems) {
@@ -208,6 +257,7 @@ function compileRegisterMap(raw, chip, problems) {
       writeWhen: m.writeWhen ?? true,
       /* 自增时这个寄存器之后的地址（手册的自增表不是简单加一时，如 MMA8451 的 06h → 00h、F_READ 跳过低字节）；不写按 pointer.increment */
       next: m.next,
+      readLenFrom: compileReadLenFrom(m.readLenFrom, `${where}.readLenFrom`, chip, problems),
       onWrite: compileEffects(m.onWrite, `${where}.onWrite`, chip, problems),
       onRead: compileEffects(m.onRead, `${where}.onRead`, chip, problems),
       onPointer: compileEffects(m.onPointer, `${where}.onPointer`, chip, problems),
@@ -230,7 +280,7 @@ function compilePins(raw, chip, problems) {
   const result = {};
   for (const [key, d] of Object.entries(raw)) {
     const where = `pins.${key}`;
-    if (!NAME.test(key) || ['sda', 'scl', 'mosi', 'miso', 'sck', 'cs', chip.resetPin?.pin].includes(key)) problems.push(`${where}: invalid or reserved pin name`);
+    if (!NAME.test(key) || ['sda', 'scl', 'mosi', 'miso', 'sck', 'cs', chip.resetPin?.pin, chip.gatePin?.pin].includes(key)) problems.push(`${where}: invalid or reserved pin name`);
     if (!isObject(d) || !['digital', 'pwm', 'analog'].includes(d.kind)) { problems.push(`${where}.kind must be digital, pwm or analog`); continue; }
     const fields = d.kind === 'digital' ? { drive: d.drive ?? null, pull: d.pull ?? null }
       : d.kind === 'analog' ? { volts: d.volts }
@@ -241,8 +291,8 @@ function compilePins(raw, chip, problems) {
   return result;
 }
 
-/* SPI 帧约定：片选有效期间第一个字节是头字节，读写位、突发位、有效位与地址位的位置都由描述文件按位声明（mask + match、mask + shift），引擎不认任何芯片 */
-const SPI_SHAPE = 'spi must be {mode: 0..3 | [modes], header: {read: {mask, match}, burst: {mask, match} | "always" | "none", address: {mask, shift?}, valid?: {mask, match}}, miso?: expression, headerMiso?: expression, framed?: boolean, resetBytes?: {byte, count}, onRelease?: [effects]}';
+/* SPI 帧约定：片选有效期间前 1 或 2 字节（addrBytes）是头字（大端或小端 addrOrder），读写位、突发位、有效位与地址位的位置都由描述文件按位声明（mask + match、mask + shift），引擎不认任何芯片 */
+const SPI_SHAPE = 'spi must be {mode: 0..3 | [modes], addrBytes?: 1 | 2, addrOrder?: "be" | "le", header: {order?: "be" | "le", read: {mask, match}, burst: {mask, match} | "always" | "none", address: {mask, shift?}, valid?: {mask, match}}, miso?: expression, headerMiso?: expression, statusByte?: expression, framed?: boolean, resetBytes?: {byte, count}, onRelease?: [effects]}';
 function compileSpi(raw, chip, problems) {
   if (raw === undefined) return null;
   if (!isObject(raw) || !isObject(raw.header)) { problems.push(SPI_SHAPE); return null; }
@@ -250,9 +300,17 @@ function compileSpi(raw, chip, problems) {
   const modes = Array.isArray(raw.mode) ? raw.mode : [raw.mode];
   if (!modes.length || !modes.every((m) => isInt(m, 0, 3)) || new Set(modes).size !== modes.length) problems.push('spi.mode must be the datasheet SPI mode 0..3 (CPOL × 2 + CPHA), or a list of them');
   else if (new Set(modes.map((m) => m >> 1)).size !== modes.length) problems.push('spi.mode: the listed modes must have distinct clock polarities (CPOL)');
+  const addrBytes = raw.addrBytes ?? 1;
+  if (addrBytes !== 1 && addrBytes !== 2) problems.push('spi.addrBytes must be 1 or 2');
+  if (raw.addrOrder !== undefined && !['be', 'le'].includes(raw.addrOrder)) problems.push('spi.addrOrder must be "be" or "le"');
+  if (raw.header.order !== undefined && !['be', 'le'].includes(raw.header.order)) problems.push('spi.header.order must be "be" or "le"');
+  if (raw.addrOrder !== undefined && raw.header.order !== undefined && raw.addrOrder !== raw.header.order) problems.push('spi.addrOrder and spi.header.order conflict');
+  const addrOrder = raw.addrOrder ?? raw.header.order ?? 'be';
+  const maxMask = addrBytes === 2 ? 0xffff : 0xff;
+  const maxShift = addrBytes === 2 ? 15 : 7;
   const field = (f, where) => {
     const out = { mask: int(f?.mask), match: int(f?.match) };
-    if (!isObject(f) || !isInt(out.mask, 1, 255) || !isInt(out.match, 0, 255) || (out.match & ~out.mask)) problems.push(`${where} must be {mask, match}: header-byte bits, match inside mask`);
+    if (!isObject(f) || !isInt(out.mask, 1, maxMask) || !isInt(out.match, 0, maxMask) || (out.match & ~out.mask)) problems.push(`${where} must be {mask, match}: header-byte bits, match inside mask`);
     return out;
   };
   const h = raw.header;
@@ -260,7 +318,7 @@ function compileSpi(raw, chip, problems) {
   const burst = h.burst === 'always' || h.burst === 'none' ? h.burst : field(h.burst, 'spi.header.burst');
   const valid = h.valid === undefined ? null : field(h.valid, 'spi.header.valid');
   const address = { mask: int(h.address?.mask), shift: h.address?.shift ?? 0 };
-  if (!isObject(h.address) || !isInt(address.mask, 1, 255) || !isInt(address.shift, 0, 7)) problems.push('spi.header.address must be {mask, shift?}: register address = (header & mask) >> shift');
+  if (!isObject(h.address) || !isInt(address.mask, 1, maxMask) || !isInt(address.shift, 0, maxShift)) problems.push('spi.header.address must be {mask, shift?}: register address = (header & mask) >> shift');
   /* 读写位、突发位、有效位、地址位各占自己的位，重叠时同一个位有两种含义 */
   const masks = [read.mask, address.mask, ...(typeof burst === 'string' ? [] : [burst.mask]), ...(valid ? [valid.mask] : [])];
   if (masks.some((a, i) => masks.some((b, j) => i < j && (a & b)))) problems.push('spi.header: the read, burst and address bits overlap');
@@ -268,6 +326,11 @@ function compileSpi(raw, chip, problems) {
   if (miso !== null) chip.exprs.push([miso, 'spi.miso']);
   const headerMiso = raw.headerMiso ?? null;
   if (headerMiso !== null) chip.exprs.push([headerMiso, 'spi.headerMiso']);
+  let statusByte = null;
+  if (raw.statusByte !== undefined) {
+    if (raw.statusByte === null) problems.push('spi.statusByte must be an expression evaluating to a byte');
+    else { statusByte = raw.statusByte; chip.exprs.push([statusByte, 'spi.statusByte']); }
+  }
   const framed = Boolean(raw.framed);
   if (framed && burst !== 'none') problems.push('spi.framed requires spi.header.burst: "none"');
   let resetBytes = null;
@@ -277,18 +340,19 @@ function compileSpi(raw, chip, problems) {
     if (!isObject(rb) || !isInt(byte, 0, 255) || !isInt(count, 1, 16)) problems.push('spi.resetBytes must be {byte: 0..255, count: 1..16}');
     else resetBytes = { byte, count };
   }
-  /* 只描述了 I2C 含义的部分在 SPI 上没有定义：寄存器指针型以外的协议、两字节指针、地址头 NACK、写指针触发的效果 */
+  /* 只描述了 I2C 含义的部分在 SPI 上没有定义：寄存器指针型以外的协议、一字节 SPI 头配两字节指针、地址头 NACK、写指针触发的效果 */
   if (chip.protocol !== 'register') problems.push('spi describes register-protocol chips only');
-  if (chip.registerMap && chip.registerMap.pointerBytes !== 1) problems.push('spi: the header carries a one-byte register address; pointer.bytes must be 1');
+  if (chip.registerMap && addrBytes === 1 && chip.registerMap.pointerBytes !== 1) problems.push('spi: the header carries a one-byte register address; pointer.bytes must be 1');
   if (chip.nack.read !== null || chip.nack.write !== null) problems.push('spi: nack is an I2C address-header condition with no SPI meaning');
   if ([...(chip.registerMap?.map.values() ?? [])].some((m) => m.onPointer.length)) problems.push('spi: onPointer is an I2C pointer-write effect with no SPI meaning');
   if (chip.resetPin && ['mosi', 'miso', 'sck', 'cs'].includes(chip.resetPin.pin)) problems.push('resetPin cannot be an SPI pin');
+  if (chip.gatePin && ['mosi', 'miso', 'sck', 'cs'].includes(chip.gatePin.pin)) problems.push('gatePin cannot be an SPI pin');
   const onRelease = compileEffects(raw.onRelease, 'spi.onRelease', chip, problems);
   /* 位翻转时的时钟相位：单模式固定；两模式时 CPOL 自动检测，同 CPHA 固定，同采样沿则 CPHA 跟随 CPOL（[0,3]）或反相（[1,2]） */
   const sameCpha = new Set(modes.map((m) => m & 1)).size === 1;
   const cpha = sameCpha ? (modes[0] & 1) : ((modes[0] >> 1) === (modes[0] & 1) ? 'cpol' : 'inv-cpol');
   const clock = { cpha, cpol: modes.length > 1 ? 'auto' : modes[0] >> 1 };
-  return { modes, read, burst, valid, address, miso, headerMiso, framed, resetBytes, onRelease, clock };
+  return { modes, addrBytes, addrOrder, read, burst, valid, address, miso, headerMiso, statusByte, framed, resetBytes, onRelease, clock };
 }
 
 /* 引用检查：名字必须在描述文件里声明过；w./f. 只在测量或帧里有意义，名字查全体捕获量与字段 */
@@ -299,6 +363,7 @@ function refProblem(ref, chip) {
     q: () => a in chip.quantities, p: () => a in chip.params, r: () => a in chip.registers, l: () => a in chip.labels,
     c: () => COUNTERS.includes(a), w: () => chip.captures.has(a), f: () => chip.fieldNames.has(a),
     run: () => chip.runners.has(a) && (b === undefined || chip.runnerLabels.has(`${a}.${b}`)), reset: () => a === 'held' && chip.resetPin !== null,
+    gate: () => a === 'active' && chip.gatePin !== null,
     pin: () => a in chip.pins,
   };
   return known[ns]() ? null : `unknown reference "${ref}"`;
@@ -332,7 +397,7 @@ export function compileDescriptor(raw) {
     params: compileSpecs(raw.params, 'params', problems),
     registers: {}, labels: { ...(raw.labels ?? {}) }, measurements: {}, frames: {},
     exprs: [], runners: new Set(), runnerLabels: new Set(), stops: [], frameRefs: [], programRefs: [], captures: new Set(), fieldNames: new Set(), programs: {},
-    resetPin: null, powerUpUs: raw.powerUpUs ?? 0, fill: int(raw.fill ?? 0xff), protocol: raw.protocol, state: raw.state ?? null,
+    resetPin: null, gatePin: null, i2c: { pec: false }, readLenFrom: null, powerUpUs: raw.powerUpUs ?? 0, fill: int(raw.fill ?? 0xff), protocol: raw.protocol, state: raw.state ?? null,
   };
   if (typeof raw.type !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(raw.type)) problems.push('type must be a lower-case name such as "sht3x"');
   const sheets = Array.isArray(raw.datasheet) ? raw.datasheet : [];
@@ -367,6 +432,25 @@ export function compileDescriptor(raw) {
     chip.resetPin = { pin: p.pin, active: p.active ?? 0, pull: p.pull ?? null, minActiveUs: p.minActiveUs ?? 0, recoverUs: p.recoverUs ?? 0 };
     if (!NAME.test(String(p.pin)) || ['sda', 'scl'].includes(p.pin) || ![0, 1].includes(chip.resetPin.active)) problems.push('resetPin needs {pin, active: 0 | 1, pull?, minActiveUs?, recoverUs?}');
   }
+  if (raw.gatePin !== undefined) {
+    const g = raw.gatePin;
+    const keysOk = isObject(g) && Object.keys(g).every((k) => ['pin', 'activeLevel', 'pull'].includes(k));
+    const pullOk = g?.pull === undefined || g.pull === null || g.pull === 0 || g.pull === 1;
+    if (!keysOk || !NAME.test(String(g.pin)) || ['sda', 'scl'].includes(g.pin) || ![0, 1].includes(g.activeLevel) || !pullOk) {
+      problems.push('gatePin needs {pin, activeLevel: 0 | 1, pull?: 0 | 1 | null}');
+    } else {
+      if (chip.resetPin && chip.resetPin.pin === g.pin) problems.push('gatePin.pin cannot match resetPin.pin');
+      chip.gatePin = { pin: g.pin, activeLevel: g.activeLevel, pull: g.pull ?? null };
+    }
+  }
+  if (raw.i2c !== undefined) {
+    if (!isObject(raw.i2c) || Object.keys(raw.i2c).some((k) => k !== 'pec')) problems.push('i2c must be {pec?: boolean}');
+    else if (raw.i2c.pec !== undefined && typeof raw.i2c.pec !== 'boolean') problems.push('i2c.pec must be a boolean');
+    else {
+      chip.i2c = { pec: raw.i2c.pec === true };
+      if (chip.i2c.pec && chip.address === null) problems.push('i2c.pec requires an I2C descriptor (address)');
+    }
+  }
   for (const [name, m] of Object.entries(raw.measurements ?? {})) chip.measurements[name] = compileMeasurement(name, m, chip, problems);
   for (const [name, f] of Object.entries(raw.frames ?? {})) chip.frames[name] = compileFrame(name, f, chip, problems);
   for (const [name, prog] of Object.entries(raw.programs ?? {})) {
@@ -375,6 +459,7 @@ export function compileDescriptor(raw) {
   }
   chip.powerUp = compileEffects(raw.powerUp, 'powerUp', chip, problems);
   chip.pins = compilePins(raw.pins, chip, problems);
+  chip.readLenFrom = compileReadLenFrom(raw.readLenFrom, 'readLenFrom', chip, problems);
   chip.onStop = compileEffects(raw.onStop, 'onStop', chip, problems);
   /* set 改了物理量之后立即执行（随时检测的条件，如过压故障位） */
   chip.onSet = compileEffects(raw.onSet, 'onSet', chip, problems);
@@ -440,7 +525,8 @@ const toBytes = (value, n, order) => {
 };
 const fromBytes = (bytes, order) => (order === 'le' ? [...bytes].reverse() : bytes).reduce((v, b) => v * 256 + b, 0);
 
-const EMPTY = { bytes: [], event: null, ctx: {} };
+const SMBUS_CRC = { width: 8, poly: 0x07, init: 0x00, xorOut: 0x00 };
+const EMPTY = { name: null, bytes: [], event: null, ctx: {} };
 
 function createChip(chip, io, { bus, address, values, params }) {
   const q = { ...values };
@@ -451,7 +537,12 @@ function createChip(chip, io, { bus, address, values, params }) {
   let last = null; let readyAt = 0; let bounded = null;
   let cmdBuf = []; let out = EMPTY; let sent = 0;
   let pointer = 0; let ptrGot = 0; let wbuf = [];
+  const pecOn = bus !== 'spi' && chip.i2c.pec;
+  let pecBuf = []; let pecSent = false; let pecPending = null;
+  let readRl = null; let readLimit = null; let readCount = 0;
   const rp = chip.resetPin && io.has(chip.resetPin.pin) ? chip.resetPin : null;
+  const gp = chip.gatePin && io.has(chip.gatePin.pin) ? chip.gatePin : null;
+  const gateOpen = () => gp === null || io.level(gp.pin) === gp.activeLevel;
   /* reset 脚：active = 引脚处于有效电平；held = 有效满 minActiveUs、芯片处于复位；pulse = 等满时长的定时器 */
   let active = false; let held = false; let activeAt = 0; let pulse = null;
   let pinDriver = null;
@@ -468,12 +559,23 @@ function createChip(chip, io, { bus, address, values, params }) {
       if (ns === 'run') { const run = runners.get(a); value = b === undefined ? Boolean(run) : (run?.labels[b] ?? null); }
       else if (ns === 'pin') value = pinDriver.read(a);
       else if (ns === 'reset') value = held;
+      else if (ns === 'gate') value = gateOpen();
       else value = { q: ctx.q ?? q, p, r, l, c, w: ctx.w ?? {}, f: ctx.f ?? {} }[ns][a];
     }
     if (value === undefined) throw new Error(`${chip.type}: reference "${name}" has no value here (a descriptor uses it outside a measurement or command)`);
     return value;
   };
   const val = (expr, ctx = {}) => evaluate(expr, resolver(ctx));
+  const evalReadLen = (rl, firstByte = null) => {
+    if (rl.kind === 'header') return Math.max(0, (((firstByte & rl.mask) >>> rl.shift) + rl.offset));
+    if (rl.kind === 'register') {
+      const raw = r[rl.register];
+      const masked = rl.mask === null ? raw : (raw & rl.mask);
+      return Math.max(0, ((masked >>> rl.shift) + rl.offset));
+    }
+    const v = Number(val(rl.expr));
+    return Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0;
+  };
 
   const resetValues = () => {
     r = Object.fromEntries(Object.entries(chip.registers).map(([k, reg]) => [k, reg.reset]));
@@ -491,7 +593,7 @@ function createChip(chip, io, { bus, address, values, params }) {
       if (def.crc) bytes.push(crc8(part, def.crc));
       if (field.name) f[field.name] = value;
     }
-    return { bytes, event: def.event, ctx: { f, ...(ctx.q ? { q: ctx.q, w: ctx.w } : {}) } };
+    return { name, bytes, event: def.event, ctx: { f, ...(ctx.q ? { q: ctx.q, w: ctx.w } : {}) } };
   };
   const fire = (frame) => {
     c.reads++;
@@ -543,7 +645,11 @@ function createChip(chip, io, { bus, address, values, params }) {
     arm(run);
   }
 
-  const resetAll = () => { stopAll(); slots.clear(); cmdBuf = []; pending = null; wbuf = []; out = EMPTY; resetValues(); };
+  const resetAll = () => {
+    stopAll(); slots.clear(); cmdBuf = []; pending = null; wbuf = []; out = EMPTY;
+    pecBuf = []; pecSent = false; pecPending = null; readRl = null; readLimit = null; readCount = 0;
+    resetValues();
+  };
   const EFFECTS = {
     reg: (e, ctx) => { r[e.reg] = val(e.set, ctx); pinDriver?.sync(); },
     label: (e) => { Object.assign(l, e.label); },
@@ -598,38 +704,88 @@ function createChip(chip, io, { bus, address, values, params }) {
   const nacked = (write) => { const e = chip.nack[write ? 'write' : 'read']; return e !== null && Boolean(val(e)); };
   const stretching = () => [...runners.values()].some((run) => run.e.stretch);
   const commandDevice = {
-    accept: (write) => !active && !nacked(write) && (write || slots.has('answer') || stretching() || chip.command.idle !== null),
-    /* 写事务以 STOP 结束而参数没收齐：命令丢弃（重复起始由 begin 处理） */
-    end() { dropPending(); runEffects(chip.onStop); },
+    accept(write) {
+      if (active || !gateOpen() || nacked(write)) return false;
+      if (write) return true;
+      /* SMBus Combined Read（写命令后未发写 PEC 直接 Repeated START 转读）：在此刻把待提交命令执行掉，再判是否有应答可读 */
+      if (pecOn && pecPending !== null) {
+        const p = pecPending; pecPending = null;
+        execute(p.code, p.entry, p.arg);
+      }
+      return slots.has('answer') || stretching() || chip.command.idle !== null;
+    },
+    /* 写事务以 STOP 结束而参数或写 PEC 没收齐：命令丢弃（重复起始由 begin 处理） */
+    end() {
+      dropPending();
+      if (pecPending) { c.ignored++; pecPending = null; }
+      pecBuf = []; pecSent = false;
+      runEffects(chip.onStop);
+    },
     begin(write) {
       dropPending();
-      if (write) { cmdBuf = []; return; }
+      if (write) {
+        if (pecPending) { c.ignored++; pecPending = null; }
+        cmdBuf = [];
+        if (pecOn) pecBuf = [(address << 1) | 0];
+        return;
+      }
+      if (pecOn) {
+        pecBuf = pecBuf.length ? [...pecBuf, (address << 1) | 1] : [(address << 1) | 1];
+        pecSent = false;
+      }
       /* 时钟延展：读头早到时测量当场完成，延展不占仿真时间 */
       for (const run of [...runners.values()]) if (run.e.stretch) { run.cancel(); complete(run); }
       if (slots.has('answer')) { out = slots.get('answer'); slots.delete('answer'); } else out = buildFrame(chip.command.idle, {});
+      const rl = (out.name ? chip.frames[out.name]?.readLenFrom : null) ?? chip.readLenFrom;
+      if (rl) {
+        const len = rl.kind === 'header' ? (out.bytes.length ? 1 + evalReadLen(rl, out.bytes[0]) : 0) : evalReadLen(rl);
+        out = { ...out, bytes: Array.from({ length: len }, (_, i) => out.bytes[i] ?? chip.fill) };
+      }
       sent = 0;
       if (out.event?.at === 'begin') fire(out);
     },
     write(byte) {
-      if (active) return false;
+      if (active || !gateOpen()) return false;
+      if (pecOn && pecPending) {
+        const expected = crc8(pecBuf, SMBUS_CRC);
+        const p = pecPending; pecPending = null;
+        if (byte !== expected) { c.ignored++; io.emit('pec-error', { expected, got: byte }); return false; }
+        pecBuf.push(byte);
+        execute(p.code, p.entry, p.arg);
+        return true;
+      }
       if (pending) {
+        if (pecOn) pecBuf.push(byte);
         pending.bytes.push(byte);
-        if (pending.bytes.length === pending.entry.args) { const p = pending; pending = null; execute(p.code, p.entry, fromBytes(p.bytes, 'be')); }
+        if (pending.bytes.length === pending.entry.args) {
+          const p = pending; pending = null;
+          const arg = fromBytes(p.bytes, 'be');
+          if (pecOn) pecPending = { code: p.code, entry: p.entry, arg };
+          else execute(p.code, p.entry, arg);
+        }
         return true;
       }
       if (cmdBuf.length >= chip.command.bytes) { c.ignored++; return true; }
+      if (pecOn) pecBuf.push(byte);
       cmdBuf.push(byte);
       if (cmdBuf.length === chip.command.bytes) {
         const code = cmdBuf.reduce((v, b) => (v << 8) | b, 0);
         const entry = lookup(code);
-        if (entry?.args) pending = { code, entry, bytes: [] }; else execute(code, entry, null);
+        if (entry?.args) pending = { code, entry, bytes: [] };
+        else if (pecOn) pecPending = { code, entry, arg: null };
+        else execute(code, entry, null);
       }
       return true;
     },
     read() {
-      const byte = out.bytes[sent] ?? chip.fill;
-      if (++sent === out.bytes.length && out.event?.at === 'complete') fire(out);
-      return byte;
+      if (sent < out.bytes.length) {
+        const byte = out.bytes[sent++];
+        if (pecOn) pecBuf.push(byte);
+        if (sent === out.bytes.length && out.event?.at === 'complete') fire(out);
+        return byte;
+      }
+      if (pecOn && !pecSent) { pecSent = true; return crc8(pecBuf, SMBUS_CRC); }
+      return chip.fill;
     },
   };
 
@@ -678,31 +834,77 @@ function createChip(chip, io, { bus, address, values, params }) {
     return byte;
   };
   const registerDevice = {
-    accept: (write) => !active && !nacked(write),
+    accept: (write) => !active && gateOpen() && !nacked(write),
     begin(write) {
+      if (pecPending) { c.ignored++; pecPending = null; }
       ptrGot = 0; wbuf = [];
-      if (!write) { out = loadOut(pointer); sent = 0; }
+      if (write) {
+        if (pecOn) pecBuf = [(address << 1) | 0];
+        return;
+      }
+      if (pecOn) {
+        pecBuf = pecBuf.length ? [...pecBuf, (address << 1) | 1] : [(address << 1) | 1];
+        pecSent = false;
+      }
+      out = loadOut(pointer); sent = 0; readCount = 0;
+      readRl = regs.map.get(pointer)?.readLenFrom ?? chip.readLenFrom;
+      readLimit = readRl ? (readRl.kind === 'header' ? null : evalReadLen(readRl)) : (pecOn ? out.bytes.length : null);
     },
     write(byte) {
-      if (active) return false;
+      if (active || !gateOpen()) return false;
+      if (pecOn && pecPending) {
+        const expected = crc8(pecBuf, SMBUS_CRC);
+        const p = pecPending; pecPending = null;
+        if (byte !== expected) { c.ignored++; io.emit('pec-error', { expected, got: byte }); return false; }
+        pecBuf.push(byte);
+        if (p.m.commit === 'word') commit(p.m, fromBytes(p.bytes, p.m.order));
+        else {
+          p.bytes.forEach((b, idx) => {
+            const shift = 8 * (p.m.order === 'le' ? idx : p.m.bytes - 1 - idx);
+            commit(p.m, b * 2 ** shift, 0xff * 2 ** shift);
+          });
+        }
+        pointer = nextAddress(pointer);
+        return true;
+      }
       if (ptrGot < regs.pointerBytes) {
+        if (pecOn) pecBuf.push(byte);
         pointer = ptrGot ? ((pointer << 8) | byte) : byte; ptrGot++;
         /* 指针写满即执行该地址的 onPointer（如写指针触发测量） */
         if (ptrGot === regs.pointerBytes) runEffects(regs.map.get(pointer)?.onPointer ?? [], {});
         return true;
       }
-      writeData(byte);
+      if (!pecOn) { writeData(byte); return true; }
+      const m = regs.map.get(pointer);
+      pecBuf.push(byte);
+      if (!m) { unmodeledAccess('register not in the datasheet register map', { register: pointer }); pointer = nextAddress(pointer); return true; }
+      wbuf.push(byte);
+      if (wbuf.length === m.bytes) { pecPending = { m, bytes: wbuf }; wbuf = []; }
       return true;
     },
-    read: readData,
-    end() { runEffects(chip.onStop); },
+    read() {
+      if (readLimit !== null && readCount >= readLimit) {
+        if (pecOn && !pecSent) { pecSent = true; return crc8(pecBuf, SMBUS_CRC); }
+        return chip.fill;
+      }
+      const byte = readData();
+      readCount++;
+      if (pecOn) pecBuf.push(byte);
+      if (readRl?.kind === 'header' && readCount === 1) readLimit = 1 + evalReadLen(readRl, byte);
+      return byte;
+    },
+    end() {
+      if (pecPending) { c.ignored++; pecPending = null; }
+      pecBuf = []; pecSent = false; readRl = null; readLimit = null; readCount = 0;
+      runEffects(chip.onStop);
+    },
   };
 
   /* ---------------- SPI（寄存器指针型） ----------------
-   * 片选有效开始一次事务：头字节按描述文件的位声明给出读写方向、是否突发与寄存器地址，之后每个字节是一个数据字节，
-   * 读写与 I2C 共用同一套寄存器、可写位、递增与 onRead；没有突发时只传头字节所指的那一个寄存器。
-   * 头字节期间与写数据期间 MISO 不驱动（总线空闲电平）；读数据只在描述文件的 miso 条件为真时驱动（如 3 线模式时芯片改从 SDIO 输出）；没接 miso 的器件由世界层挡住，字节到不了 MCU。
-   * 手册没有定义、这里不编造的：MCU 的 SPI 模式与手册不符时芯片移进的位（整笔事务不受理）、没有突发位却继续时钟的字节（不写、不驱动），都计 unmodeled 并发事件。 */
+   * 片选有效开始一次事务：前 addrBytes（1 或 2）字节按描述文件的位声明给出读写方向、是否突发与寄存器地址，之后每个字节是一个数据字节，
+   * 读写与 I2C 共用同一套寄存器、可写位、递增与 onRead；没有突发时只传头字节所指的那一个寄存器（或 readLenFrom 指定的变长帧）。
+   * 首字节期间若声明 statusByte 则同步回传状态字节，其余头字节按 headerMiso 驱动（缺省不驱动）；写数据期间不驱动 MISO；读数据只在描述文件的 miso 条件为真时驱动；没接 miso 的器件由世界层挡住，字节到不了 MCU。
+   * gatePin 未处于有效电平时忽略片选与字节；手册没有定义、这里不编造的：MCU 的 SPI 模式与手册不符时芯片移进的位（整笔事务不受理）、没有突发位却继续时钟的字节（不写、不驱动），都计 unmodeled 并发事件。 */
   const spi = chip.spi;
   let tx = null;
   let resetRun = 0;
@@ -711,24 +913,32 @@ function createChip(chip, io, { bus, address, values, params }) {
   /* 读数据的下一个字节先“预看”（位翻转时它要在字节的时钟之前出现在 MISO 上），不推进指针也不触发 unmodeled；真正交付与 onRead 仍在 byte() 里执行 */
   const peekData = () => (sent < out.bytes.length ? out.bytes[sent] : registerBytes(nextAddress(pointer), { peek: true })[0]);
   const misoDriven = () => spi.miso === null || Boolean(val(spi.miso));
-  const headerOut = () => (spi.headerMiso !== null && misoDriven() ? (val(spi.headerMiso) & 0xff) : undefined);
+  const headerOut = (idx) => {
+    if (!misoDriven()) return undefined;
+    if (idx === 0 && spi.statusByte !== null) return val(spi.statusByte) & 0xff;
+    if (spi.headerMiso !== null) return val(spi.headerMiso) & 0xff;
+    return undefined;
+  };
+  const newTx = () => ({ header: true, headerBytes: [], read: false, burst: false, limit: 0, count: 0, lost: false, readRl: null, varLen: false });
   const spiDevice = {
     clock: spi?.clock,
     select(on) {
-      tx = on ? { header: true, read: false, burst: false, limit: 0, count: 0, lost: false } : null; wbuf = []; resetRun = 0;
+      if (!gateOpen()) { tx = null; wbuf = []; resetRun = 0; return; }
+      tx = on ? newTx() : null; wbuf = []; resetRun = 0;
       /* 片选释放：手册写“CS 变高时生效”的动作（如 MAX31865 的单次转换） */
       if (!on && !active) runEffects(spi.onRelease);
     },
     next() {
-      if (!tx || tx.lost || active) return undefined;
-      if (tx.header) return headerOut();
+      if (!tx || tx.lost || active || !gateOpen()) return undefined;
+      if (tx.header) return headerOut(tx.headerBytes.length);
       if (!tx.read) return undefined;
-      if (!tx.burst && tx.count === tx.limit) return undefined;
+      if (tx.varLen && tx.limit !== null && tx.count >= tx.limit) return tx.burst ? (misoDriven() ? chip.fill : undefined) : undefined;
+      if (!tx.varLen && !tx.burst && tx.count === tx.limit) return undefined;
       const byte = peekData();
       return misoDriven() ? byte : undefined;
     },
     byte(b, mode) {
-      if (!tx || tx.lost || active) return undefined;
+      if (!tx || tx.lost || active || !gateOpen()) return undefined;
       if (mode !== null && !spi.modes.includes(mode)) { unmodeled(`SPI mode ${mode}; the datasheet mode is ${spi.modes.join(' or ')}`); return undefined; }
       /* MOSI 上没有确定的数据（器件的 MOSI 脚悬空或接在 MCU 不驱动的线上）：头字节与写数据都无从解出，不编造 */
       if (b === null && (tx.header || !tx.read)) { unmodeled('no data on MOSI for the header or write byte'); return undefined; }
@@ -738,37 +948,52 @@ function createChip(chip, io, { bus, address, values, params }) {
           resetRun = 0;
           resetAll();
           runEffects(chip.powerUp);
-          tx = { header: true, read: false, burst: false, limit: 0, count: 0, lost: false };
+          tx = newTx();
           return undefined;
         }
       }
       if (tx.header) {
-        if (spi.valid && !headerField(b, spi.valid)) return headerOut();
+        const hOut = headerOut(tx.headerBytes.length);
+        tx.headerBytes.push(b);
+        if (tx.headerBytes.length < spi.addrBytes) return hOut;
+        const hdr = spi.addrBytes === 1 ? tx.headerBytes[0]
+          : (spi.addrOrder === 'le' ? (tx.headerBytes[0] | (tx.headerBytes[1] << 8)) : ((tx.headerBytes[0] << 8) | tx.headerBytes[1]));
+        tx.headerBytes = [];
+        if (spi.valid && !headerField(hdr, spi.valid)) return hOut;
         tx.header = false;
-        tx.read = headerField(b, spi.read);
-        tx.burst = spi.burst === 'always' || (spi.burst !== 'none' && headerField(b, spi.burst));
-        pointer = (b & spi.address.mask) >> spi.address.shift;
-        tx.limit = regs.map.get(pointer)?.bytes ?? 1;
+        tx.read = headerField(hdr, spi.read);
+        tx.burst = spi.burst === 'always' || (spi.burst !== 'none' && headerField(hdr, spi.burst));
+        pointer = (hdr & spi.address.mask) >>> spi.address.shift;
         tx.count = 0;
+        tx.readRl = tx.read ? (regs.map.get(pointer)?.readLenFrom ?? chip.readLenFrom) : null;
+        tx.varLen = Boolean(tx.readRl);
         if (tx.read) { out = loadOut(pointer); sent = 0; }
-        return headerOut();
+        tx.limit = tx.readRl ? (tx.readRl.kind === 'header' ? null : evalReadLen(tx.readRl)) : (regs.map.get(pointer)?.bytes ?? 1);
+        return hOut;
       }
-      if (!tx.burst && tx.count === tx.limit) { unmodeled('data bytes beyond the addressed register without the burst bit'); return undefined; }
-      tx.count++;
       if (!tx.read) {
+        if (!tx.burst && tx.count === tx.limit) { unmodeled('data bytes beyond the addressed register without the burst bit'); return undefined; }
+        tx.count++;
         writeData(b);
-        if (spi.framed && tx.count === tx.limit) { tx.header = true; tx.count = 0; }
+        if (spi.framed && tx.count === tx.limit) { tx.header = true; tx.headerBytes = []; tx.count = 0; }
         return undefined;
       }
+      if (tx.varLen && tx.limit !== null && tx.count >= tx.limit) {
+        if (!tx.burst) { unmodeled('data bytes beyond the addressed register without the burst bit'); return undefined; }
+        return misoDriven() ? chip.fill : undefined;
+      }
+      if (!tx.varLen && !tx.burst && tx.count === tx.limit) { unmodeled('data bytes beyond the addressed register without the burst bit'); return undefined; }
+      tx.count++;
       const byte = readData();
-      if (spi.framed && tx.count === tx.limit) { tx.header = true; tx.count = 0; }
+      if (tx.readRl?.kind === 'header' && tx.count === 1) tx.limit = 1 + evalReadLen(tx.readRl, byte);
+      if (spi.framed && tx.limit !== null && tx.count === tx.limit) { tx.header = true; tx.headerBytes = []; tx.count = 0; }
       return misoDriven() ? byte : undefined;
     },
   };
 
   const streamDevice = {
-    accept: (write) => !active && !nacked(write),
-    write(v) { c.writes++; runEffects(chip.stream.onWrite, { v }); pinDriver.sync(); return true; },
+    accept: (write) => !active && gateOpen() && !nacked(write),
+    write(v) { if (active || !gateOpen()) return false; c.writes++; runEffects(chip.stream.onWrite, { v }); pinDriver.sync(); return true; },
     read() { const v = val(chip.stream.read); c.reads++; runEffects(chip.stream.onRead, { v }); return v; },
     end() { runEffects(chip.onStop); },
   };
@@ -799,6 +1024,12 @@ function createChip(chip, io, { bus, address, values, params }) {
       if (!active) return;
       if (held || us - activeAt >= rp.minActiveUs) release();
       else { stopPulse(); active = false; }
+    });
+  }
+  if (gp) {
+    if (gp.pull !== null) io.wirePull(gp.pin, gp.pull);
+    io.onPin(gp.pin, () => {
+      if (!gateOpen()) { tx = null; wbuf = []; resetRun = 0; }
     });
   }
   pinDriver = descriptorPins(chip.pins, io, val, runEffects);
@@ -859,7 +1090,7 @@ function expressionType(expr, chip) {
   if (isRef(expr)) {
     if (/^q\./.test(expr) && chip?.quantities[expr.split('.')[1]]?.type === 'boolean') return 'boolean';
     if (/^(?:q|p|c)\./.test(expr) || ['cmd', 'arg', 'v', 'now'].includes(expr)) return 'number';
-    if (/^run\.[^.]+$/.test(expr) || expr === 'reset.held') return 'boolean';
+    if (/^run\.[^.]+$/.test(expr) || expr === 'reset.held' || expr === 'gate.active') return 'boolean';
     if (expr === 'last') return 'object';
     return 'mixed';
   }
@@ -895,7 +1126,7 @@ export function describedDevice(descriptor) {
   if (problems.length) throw new Error(`descriptor ${descriptor?.type}: ${problems.join('; ')}`);
   if (chip.address === null) throw new Error(`descriptor ${chip.type} is SPI-only (no address); use describedSpiDevice`);
   return {
-    type: chip.type, chips: chip.chips, ...(chip.chipsBy ? { chipsBy: chip.chipsBy } : {}), needs: ['i2c', ...pinNeeds(chip)], pins: ['sda', 'scl'], optionalPins: [...Object.keys(chip.pins), ...(chip.resetPin ? [chip.resetPin.pin] : [])], actions: Object.keys(chip.quantities).length ? ['set'] : [],
+    type: chip.type, chips: chip.chips, ...(chip.chipsBy ? { chipsBy: chip.chipsBy } : {}), needs: ['i2c', ...pinNeeds(chip)], pins: ['sda', 'scl'], optionalPins: [...Object.keys(chip.pins), ...(chip.resetPin ? [chip.resetPin.pin] : []), ...(chip.gatePin ? [chip.gatePin.pin] : [])], actions: Object.keys(chip.quantities).length ? ['set'] : [],
     setParams: quantityInputs(chip), observations: chipObservations(chip),
     params: {
       address: addressParam(chip),
@@ -918,7 +1149,7 @@ export function describedSpiDevice(descriptor) {
   if (!chip.spi) throw new Error(`descriptor ${chip.type} declares no spi section`);
   return {
     /* 寄存器指针型 SPI 靠 MOSI 上的头字节寻址，mosi 必接；sck 定总线、cs 定事务 */
-    type: chip.address === null ? chip.type : `${chip.type}-spi`, chips: chip.chips, needs: ['spi', ...pinNeeds(chip)], pins: ['mosi', 'sck', 'cs'], optionalPins: ['miso', ...Object.keys(chip.pins), ...(chip.resetPin ? [chip.resetPin.pin] : [])], actions: Object.keys(chip.quantities).length ? ['set'] : [],
+    type: chip.address === null ? chip.type : `${chip.type}-spi`, chips: chip.chips, needs: ['spi', ...pinNeeds(chip)], pins: ['mosi', 'sck', 'cs'], optionalPins: ['miso', ...Object.keys(chip.pins), ...(chip.resetPin ? [chip.resetPin.pin] : []), ...(chip.gatePin ? [chip.gatePin.pin] : [])], actions: Object.keys(chip.quantities).length ? ['set'] : [],
     setParams: quantityInputs(chip), observations: chipObservations(chip),
     params: {
       ...Object.fromEntries(Object.entries(chip.quantities).map(([k, s]) => [k, quantitySpec(s)])),
@@ -941,10 +1172,23 @@ const compileOnce = (descriptor) => {
 const inlineChip = (options) => {
   if (options?.descriptor === undefined) return null;
   const { chip, problems } = compileOnce(options.descriptor);
-  const problem = problems.length ? problems.join('; ')
-    : chip.address === null ? 'an inline descriptor talks I2C and needs an address'
-    : Object.keys(chip.pins).length ? 'pin-driving descriptors must be registered as a built-in device with declared wiring'
-      : chip.resetPin && chip.resetPin.pin !== 'rst' ? 'an inline descriptor names its reset pin "rst" (the i2c-sensor wiring)' : null;
+  if (problems.length) throw fail('SIM_CIRCUIT_INVALID', `descriptor: ${problems.join('; ')}`, { exit: EXIT.USAGE });
+  if (chip.address === null) return null;
+  const problem = Object.keys(chip.pins).length ? 'pin-driving descriptors must be registered as a built-in device with declared wiring'
+    : chip.resetPin && chip.resetPin.pin !== 'rst' ? 'an inline descriptor names its reset pin "rst" (the i2c-sensor wiring)'
+      : chip.gatePin && chip.gatePin.pin !== 'gate' ? 'an inline descriptor names its gate pin "gate" (the i2c-sensor wiring)' : null;
+  if (problem) throw fail('SIM_CIRCUIT_INVALID', `descriptor: ${problem}`, { exit: EXIT.USAGE });
+  return chip;
+};
+
+const inlineSpiChip = (options) => {
+  if (options?.descriptor === undefined) return null;
+  const { chip, problems } = compileOnce(options.descriptor);
+  if (problems.length) throw fail('SIM_CIRCUIT_INVALID', `descriptor: ${problems.join('; ')}`, { exit: EXIT.USAGE });
+  if (!chip.spi) return null;
+  const problem = Object.keys(chip.pins).length ? 'pin-driving descriptors must be registered as a built-in device with declared wiring'
+    : chip.resetPin && chip.resetPin.pin !== 'rst' ? 'an inline SPI descriptor names its reset pin "rst" (the spi-sensor wiring)'
+      : chip.gatePin && chip.gatePin.pin !== 'gate' ? 'an inline SPI descriptor names its gate pin "gate" (the spi-sensor wiring)' : null;
   if (problem) throw fail('SIM_CIRCUIT_INVALID', `descriptor: ${problem}`, { exit: EXIT.USAGE });
   return chip;
 };
@@ -967,7 +1211,7 @@ const numbers = (values) => Object.fromEntries(Object.entries(values).map(([k, v
 const defaults = (specs) => Object.fromEntries(Object.entries(specs).map(([k, s]) => [k, s.default]));
 
 export const i2cSensor = {
-  type: 'i2c-sensor', needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['rst'], actions: ['set'],
+  type: 'i2c-sensor', needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['rst', 'gate'], actions: ['set'],
   setParamsFrom: 'descriptor',
   setParams(options) { const chip = inlineChip(options); return chip ? quantityInputs(chip) : {}; },
   observations(options) { const chip = inlineChip(options); return chip ? chipObservations(chip) : []; },
@@ -982,6 +1226,7 @@ export const i2cSensor = {
     if (chip.address === null) return 'descriptor: an inline descriptor talks I2C and needs an address';
     if (Object.keys(chip.pins).length) return 'descriptor: pin-driving descriptors must be registered as a built-in device with declared wiring';
     if (chip.resetPin && chip.resetPin.pin !== 'rst') return 'descriptor: an inline descriptor names its reset pin "rst" (the i2c-sensor wiring)';
+    if (chip.gatePin && chip.gatePin.pin !== 'gate') return 'descriptor: an inline descriptor names its gate pin "gate" (the i2c-sensor wiring)';
     if (params.address !== null && !chip.address.allowed.includes(params.address)) return `address 0x${params.address.toString(16)} is not one of ${chip.type}'s addresses (${addressParam(chip).hint})`;
     return valueProblems(chip, params.values);
   },
@@ -990,6 +1235,35 @@ export const i2cSensor = {
     const values = numbers(io.params.values);
     return createChip(chip, io, {
       bus: 'i2c', address: io.params.address ?? chip.address.default,
+      values: { ...defaults(chip.quantities), ...pick(values, Object.keys(chip.quantities).filter((k) => k in values)) },
+      params: { ...defaults(chip.params), ...pick(values, Object.keys(chip.params).filter((k) => k in values)) },
+    });
+  },
+};
+
+export const spiSensor = {
+  type: 'spi-sensor', needs: ['spi'], pins: ['mosi', 'sck', 'cs'], optionalPins: ['miso', 'rst', 'gate'], actions: ['set'],
+  setParamsFrom: 'descriptor',
+  setParams(options) { const chip = inlineSpiChip(options); return chip ? quantityInputs(chip) : {}; },
+  observations(options) { const chip = inlineSpiChip(options); return chip ? chipObservations(chip) : []; },
+  params: {
+    descriptor: { ...any(), hint: 'descriptor object with spi section: quantities, protocol ("register"), map, spi …' },
+    values: { ...any({}), hint: 'initial quantity / parameter values by name, e.g. {"temperature": 21.5}' },
+  },
+  checkParams(params) {
+    const { chip, problems } = compileOnce(params.descriptor);
+    if (problems.length) return `descriptor: ${problems.join('; ')}`;
+    if (!chip.spi) return 'descriptor: an inline SPI descriptor must declare an spi section';
+    if (Object.keys(chip.pins).length) return 'descriptor: pin-driving descriptors must be registered as a built-in device with declared wiring';
+    if (chip.resetPin && chip.resetPin.pin !== 'rst') return 'descriptor: an inline SPI descriptor names its reset pin "rst" (the spi-sensor wiring)';
+    if (chip.gatePin && chip.gatePin.pin !== 'gate') return 'descriptor: an inline SPI descriptor names its gate pin "gate" (the spi-sensor wiring)';
+    return valueProblems(chip, params.values);
+  },
+  create(io) {
+    const { chip } = compileOnce(io.params.descriptor);
+    const values = numbers(io.params.values);
+    return createChip(chip, io, {
+      bus: 'spi', address: null,
       values: { ...defaults(chip.quantities), ...pick(values, Object.keys(chip.quantities).filter((k) => k in values)) },
       params: { ...defaults(chip.params), ...pick(values, Object.keys(chip.params).filter((k) => k in values)) },
     });

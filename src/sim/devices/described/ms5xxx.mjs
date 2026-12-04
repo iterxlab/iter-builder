@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 无依赖（纯数据，可 JSON 序列化；PROM 字与 CRC-4 在模块加载时按手册算出）。
- * [OUTPUT]: 对外提供 ms5611、ms580301ba、ms580314ba、ms583730ba、ms583702ba 五份描述文件（TE / MEAS 一字节命令型气压传感器，I2C）与 crc4(words, layout)，
- *           由 ./engine 的 describedDevice 变成设备定义（type ms5611、ms5803-01ba、ms5803-14ba、ms5837-30ba、ms5837-02ba）。
+ * [INPUT]: 依赖 ../define 的 inputs、num、observe（ms5611Spi 共享同一套 PROM 与反解系数；五份 I2C 描述文件仍为可 JSON 序列化的纯数据）。
+ * [OUTPUT]: 对外提供 ms5611、ms580301ba、ms580314ba、ms583730ba、ms583702ba 五份描述文件（TE / MEAS 一字节命令型气压传感器，I2C）、ms5611Spi（MS5611 四线 SPI 模式 0/3 设备定义）与 crc4(words, layout)，
+ *           由 ./engine 的 describedDevice 变成设备定义（type ms5611、ms5803-01ba、ms5803-14ba、ms5837-30ba、ms5837-02ba），ms5611Spi 对应 type ms5611-spi。
  * [POS]: sim/devices/described 的命令/应答型气压传感器族；五颗芯片接口相同（只有命令表里 OSR 的档数、PROM 字数与 CRC 位置不同），换算公式的系数不同，同一个 family() 产出五份纯数据。依据：
  *        MS5611-01BA03 数据手册（06/2017）、MS5803-01BA 数据手册（08/2017）、MS5803-14BA 数据手册 DA5803-14BA_005（2012-09-07，ECN1703）、
  *        MS5837-30BA 数据手册 REV C6（02/2025）、MS5837-02BA 数据手册（07/2017）、AN520 C-code example（AN520_004，2011-08-09，CRC-4 例题）。
@@ -20,9 +20,12 @@
  *        反解（物理量 → 原始码，闭式）：目标 F = 温度 × 100 + x（手册整数换算向下取整，MS5837-30BA 例题 dT = −5962 → TEMP 1981 即 floor；无二阶项时 x = 0.5 瞄准 LSB 中点，有 T2 时 x = k，使 floor(k·dT) − floor(T2) 落回 F），F − 2000 = k·dT − t·dT²（k = C6 / 2^23，t 按 F 与 2000 比较选低/高温支，t = 0 时线性），取靠近线性解的根，round 成整数后 D2 = dT + C5·2^8；
  *        再用这个 dT 算 TEMP、OFF、SENS 与二阶修正，D1 = round(((P × 单位 + 0.5)·2^e + OFF) · 2^21 / SENS)，单位 0.01 mbar（MS5611、MS5803-01BA、MS5837-02BA）或 0.1 mbar（MS5803-14BA、MS5837-30BA）；
  *        D1、D2 钳进 24 位。整数运算的库读回与注入值差不超过一个 LSB（0.01 °C、0.01 / 0.1 mbar）。物理量范围取各流程图的 PMIN..PMAX、TMIN..TMAX。
- *        不建模：SPI 接口（MS5611/MS5803 的 PS 脚低；引擎的 SPI 只有寄存器指针型）；转换期间读 ADC 或再发转换之后的错误结果（计 unmodeled）；电源与噪声。
+ *        MS5611 SPI（ms5611-spi）：模式 0/3，同一笔 CS 内先发 1 字节命令字（0x1E 复位 2.8 ms、0x40+2i 转换 D1、0x50+2i 转换 D2、0x00 随后读 3 字节大端 ADC、0xA0+2k 随后读 2 字节大端 PROM），与 I2C 共用同一份 PROM 与一阶/二阶反解算法。
+ *        不建模：转换期间读 ADC 或再发转换之后的错误结果（计 unmodeled）；电源与噪声。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+
+import { inputs, num, observe } from '../define.mjs';
 
 /** CRC-4（AN520 crc4() 与 MS5837 手册 C 代码）：words 是 PROM 字；layout 'word7' = CRC 在第 7 字低 4 位，'word0' = CRC 在第 0 字高 4 位（7 个字，补第 7 字 0）。 */
 export function crc4(words, layout) {
@@ -134,14 +137,143 @@ const SECTIONS = ['I2C interface (address 111011Cx)', 'Commands / Figure: comman
 const CSB = { default: 0x77, allowed: [0x77, 0x76], hint: '0x77 (CSB low) | 0x76 (CSB high)' };
 const OSR5 = [540, 1060, 2080, 4130, 8220];
 
+const MS5611_PROM = [40127, 36924, 23317, 23282, 33464, 28312];
+const MS5611_SECOND = { tl: 2 ** -31, ol: 5 / 2, sl: 5 / 4, ovl: 7, svl: 11 / 2, th: 0, oh: 0, svh: 0 };
+
 export const ms5611 = family({
   type: 'ms5611', title: 'TE MS5611-01BA03 barometric pressure sensor (I2C)', chips: ['MS5611-01BA03', 'MS5611-01BA'],
   datasheet: TE('TE Connectivity MS5611-01BA03 Barometric Pressure Sensor data sheet', '06/2017 (AMSYS distribution copy)', 'https://www.amsys-sensor.com/downloads/data/MS5611-01BA03-AMSYS-datasheet.pdf', SECTIONS)
     .concat(TE('MEAS AN520 C-code example for MS56xx, MS57xx and MS58xx', 'AN520_004 (2011-08-09)', 'https://www.amsys-sensor.com/downloads/notes/MS5XXX-C-code-example-for-MS56xx-MS57xx-MS58xx-AMSYS-an520e.pdf', ['crc4()', 'CRC example 0x3132..0x4500 → 0xB'])),
-  address: CSB, prom: [40127, 36924, 23317, 23282, 33464, 28312], layout: 'word7', osrTimesUs: OSR5, resetUs: 2800,
+  address: CSB, prom: MS5611_PROM, layout: 'word7', osrTimesUs: OSR5, resetUs: 2800,
   temperature: { min: -40, max: 85, default: 25 }, pressure: { min: 10, max: 1200, default: 1013.25 }, unit: 100, k: [16, 7, 15, 8, 15],
-  second: { tl: 2 ** -31, ol: 5 / 2, sl: 5 / 4, ovl: 7, svl: 11 / 2, th: 0, oh: 0, svh: 0 },
+  second: MS5611_SECOND,
 });
+
+/* MS5611 四线 SPI（模式 0/3）：与 I2C 共用同一份 PROM、CRC-4、OSR 时序与一阶/二阶闭式反解 */
+function ms5611Inverse(temperature, pressure) {
+  const [C1, C2, C3, C4, C5, C6] = MS5611_PROM;
+  const kT = C6 / 2 ** 23;
+  const s = MS5611_SECOND;
+  const t = temperature < 20 ? s.tl : s.th;
+  const x = temperature * 100 + (t === 0 ? 0.5 : kT) - 2000;
+  const dt = Math.round(t === 0 ? x / kT : (kT - Math.sqrt(kT * kT - 4 * t * x)) / (2 * t));
+  const temp = Math.floor((dt * C6) / 2 ** 23) + 2000;
+  const off = Math.floor((dt * C4) / 2 ** 7) + C2 * 2 ** 16;
+  const sens = Math.floor((dt * C3) / 2 ** 8) + C1 * 2 ** 15;
+  const sq = (temp - 2000) ** 2;
+  const vl = (temp + 1500) ** 2;
+  const off2 = temp < 2000 ? sq * s.ol + (temp < -1500 ? vl * s.ovl : 0) : sq * s.oh;
+  const sens2 = temp < 2000 ? sq * s.sl + (temp < -1500 ? vl * s.svl : 0) : 0;
+  const clamp24 = (v) => Math.min(0xffffff, Math.max(0, v));
+  const d1 = clamp24(Math.round((((pressure * 100 + 0.5) * 2 ** 15) + (off - off2)) * 2 ** 21 / (sens - sens2)));
+  const d2 = clamp24(dt + C5 * 256);
+  return { d1, d2 };
+}
+
+const MS5611_SPI_SCENE = { temperature: num(-40, 85, 25), pressure: num(10, 1200, 1013.25) };
+const MS5611_SPI_WORDS = promWords(MS5611_PROM, 'word7');
+
+export const ms5611Spi = {
+  type: 'ms5611-spi',
+  chips: ['MS5611-01BA03', 'MS5611-01BA', 'MS5611'],
+  needs: ['spi'],
+  pins: ['mosi', 'sck', 'cs'],
+  optionalPins: ['miso'],
+  actions: ['set'],
+  params: { ...MS5611_SPI_SCENE },
+  setParams: inputs(MS5611_SPI_SCENE, {
+    temperature: ['°C', 'Temperature at the sensor.'],
+    pressure: ['mbar', 'Absolute pressure at the sensor port.'],
+  }),
+  observations: observe({
+    number: 'temperature pressure d1 d2 measurements ignored unmodeled',
+    boolean: 'ready converting',
+  }, { temperature: '°C', pressure: 'mbar' }),
+  create(io) {
+    const scene = { temperature: io.params.temperature, pressure: io.params.pressure };
+    let adc = 0; let d1 = 0; let d2 = 0; let ready = false; let loaded = false;
+    let readyAt = 0; let timer = null;
+    let measurements = 0; let ignored = 0; let unmodeled = 0;
+    let selected = false; let gotCmd = false; let reply = null; let offset = 0; let lost = false;
+
+    const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
+    const stopConv = () => { timer?.(); timer = null; };
+    const resetState = () => { stopConv(); adc = 0; d1 = 0; d2 = 0; ready = false; loaded = false; readyAt = 0; };
+
+    const startConv = (kind, osr) => {
+      if (timer) { report('conversion command during a conversion (datasheet: result is incorrect)'); return; }
+      ready = false;
+      timer = io.after(OSR5[osr], () => {
+        timer = null;
+        const codes = ms5611Inverse(scene.temperature, scene.pressure);
+        const code = kind === 'd2' ? codes.d2 : codes.d1;
+        adc = code;
+        if (kind === 'd2') d2 = code; else d1 = code;
+        ready = true;
+        measurements++;
+        io.mark();
+      });
+    };
+
+    const runCommand = (cmd) => {
+      if (io.nowUs() < readyAt) { ignored++; return; }
+      if (cmd === 0x1e) { resetState(); loaded = true; readyAt = io.nowUs() + 2800; io.mark(); return; }
+      if (cmd >= 0x40 && cmd <= 0x48 && (cmd & 1) === 0) { startConv('d1', (cmd - 0x40) >> 1); return; }
+      if (cmd >= 0x50 && cmd <= 0x58 && (cmd & 1) === 0) { startConv('d2', (cmd - 0x50) >> 1); return; }
+      if (cmd === 0x00) {
+        if (timer) { report('ADC read during a conversion (datasheet: reads 0 and the running result will be wrong)'); reply = [0, 0, 0]; return; }
+        if (ready) { reply = [(adc >> 16) & 0xff, (adc >> 8) & 0xff, adc & 0xff]; ready = false; return; }
+        reply = [0, 0, 0];
+        return;
+      }
+      if (cmd >= 0xa0 && cmd <= 0xae && (cmd & 1) === 0) {
+        if (!loaded) report('PROM read before the reset that loads it');
+        const w = MS5611_SPI_WORDS[(cmd - 0xa0) >> 1];
+        reply = [(w >> 8) & 0xff, w & 0xff];
+        return;
+      }
+      report('command not in the datasheet command table', { command: cmd });
+      lost = true;
+    };
+
+    io.spi({
+      clock: { cpol: 'auto', cpha: 'cpol' },
+      select(on) { selected = on; gotCmd = false; reply = null; offset = 0; lost = false; },
+      next() { return selected && !lost && gotCmd && reply !== null ? (reply[offset] ?? 0x00) : undefined; },
+      byte(b, mode) {
+        if (!selected || lost) return undefined;
+        if (mode !== null && mode !== 0 && mode !== 3) { lost = true; report(`SPI mode ${mode}; MS5611 requires mode 0 or 3`, { mode }); return undefined; }
+        if (!gotCmd) {
+          if (b === null) { lost = true; report('no data on MOSI for MS5611 SPI command'); return undefined; }
+          gotCmd = true;
+          runCommand(b);
+          return undefined;
+        }
+        if (reply === null) return undefined;
+        return reply[offset++] ?? 0x00;
+      },
+    });
+    resetState();
+
+    return {
+      state: () => ({
+        temperature: scene.temperature, pressure: scene.pressure,
+        d1, d2, ready, converting: timer !== null,
+        measurements, ignored, unmodeled,
+      }),
+      power(on) {
+        selected = false; gotCmd = false; reply = null; offset = 0; lost = false;
+        if (on) resetState(); else stopConv();
+      },
+      actions: {
+        set(a) {
+          if (a.temperature !== undefined) scene.temperature = Number(a.temperature);
+          if (a.pressure !== undefined) scene.pressure = Number(a.pressure);
+        },
+      },
+    };
+  },
+};
 
 export const ms580301ba = family({
   type: 'ms5803-01ba', title: 'TE MS5803-01BA variometer pressure sensor (I2C)', chips: ['MS5803-01BA'],

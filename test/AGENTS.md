@@ -30,6 +30,7 @@ store.test.mjs: 版本库并存与 A/B/A 锁视图、空锁、冲突锁拒绝、
 discover-cache.test.mjs 新增跨项目/设备仿真共享，以及本地头文件内容、遮蔽和宏变化失效检查。
 
 成员清单
+sim-described-phase2.test.mjs: Phase 2B described 引擎 5 项协议升级（spi-sensor 内联、spi.addrBytes=2 大端/小端、spi.statusByte、i2c.pec=true SMBus CRC-8、readLenFrom 与 gatePin 及形状验证器）、nsht30、icm20948/icm20948-spi（4-Bank REG_BANK_SEL + AK09916 磁力计）与 5 颗伴生 SPI 模型（bmp388-spi、ens160-spi、lis3dh-spi、mpu6500-spi、ms5611-spi）离线回归。
 sim/check-failfast.test.mjs: 断言确定失败后保留同刻探针、停止后续刺激，网络豁免与窗口边界保持原判据。
 sim/oled-frame-cache.test.mjs: SSD1306/SH1106 像素帧缓存的显存、映射、复位失效和返回对象隔离。
 ascii-home.test.mjs: Windows 非 ASCII ITERB_HOME（含空格与中文）走同一 ASCII alias（多次调用、多进程并发一致，不留暂存目录，空根重建）、ASCII 原样、真实路径 ASCII 用真实路径、已是 alias 幂等、junction 指向别处或多余条目报 HOME_ALIAS_CONFLICT 且不删除；路径映射写时复制、错误与日志还原；假平台 ITERB_FAKE_ASCII_ONLY 扮演 GNU ld：不经 alias 链接失败、经 alias 成功且结果/事件/错误只见宿主路径。

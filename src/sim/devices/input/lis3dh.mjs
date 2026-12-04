@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ../define 的 address、num，core/errors 的 fail、EXIT。
- * [OUTPUT]: 对外提供 lis3dh（ST LIS3DH）与 sc7a20（士兰微 Silan SC7A20）三轴加速度计（I2C）设备定义。
+ * [OUTPUT]: 对外提供 lis3dh（ST LIS3DH，I2C）、lis3dhSpi（ST LIS3DH / LIS2DH12，四线 SPI 模式 0/3）与 sc7a20（士兰微 Silan SC7A20，I2C）三轴加速度计设备定义。
  * [POS]: sim/devices/input 的 I2C 寄存器加速度计族；两颗芯片共用一个寄存器与出数引擎，型号差异全在 CHIPS 表。
  *        LIS3DH 依据 ST LIS3DH 公开数据手册（DocID17530 Rev 2，2016-12）与应用笔记 AN3308（Doc ID 18198 Rev 1）；
  *        SC7A20 依据杭州士兰微电子 SC7A20 数据手册（英文 SC7A20_Datasheet Rev 1.3；中文《SC7A20 说明书》版本 0.4，LCSC C5126709），
@@ -11,6 +11,7 @@
  *        BDU = 1 时一对 L/H 开始读就冻结这一对，另一半读完再换成最新数据。掉电（ODR = 0000）保持输出寄存器；断电后寄存器回默认值。
  *        LIS3DH：WHO_AM_I(0Fh) = 33h，1Eh 是 CTRL_REG0（默认 10h），FIFO_SRC 恒为空（20h）；Table 31 数据率 1–400 Hz、低功耗 1.6 kHz、1001 为 1.344 kHz / 低功耗 5.376 kHz；
  *        低功耗 8 位 / 普通 10 位 / 高分辨率 12 位（Table 4），LPen 与 HR 同为 1 不允许；BOOT 在 5 ms 引导时间后自清。
+ *        LIS3DH / LIS2DH12 四线 SPI（§6.2）：模式 0/3，头字节 bit7 = R/W（1 读），bit6 = M/S（1 自增），bits[5:0] = 6 位地址，SIM(CTRL_REG4 bit0) = 1 时不驱动 MISO。
  *        SC7A20：WHO_AM_I(0Fh) = 11h；SDO 悬空或接高（内部上拉）为 0x19，接低为 0x18，默认 0x19；1Eh 是 NVM_WR（默认 00h），USER_CAL(13h–1Ah) 与 OUT_TEMP 不建模（读 0、写忽略）；
  *        数据率表 1–400 Hz、低功耗 1.6 kHz、1001 为普通 1.25 kHz / 低功耗 5 kHz；手册只给出 HR 模式的灵敏度 1/2/4/8 mg/digit（±2/4/8/16 g，12 位有效数据），
  *        普通与低功耗模式的分辨率与灵敏度手册未给出，LPen 与 HR 同为 1 手册未定义，这三种组合本模型都不出数据。手册没有给 BOOT 的引导时间与自清，BOOT 位按普通读写位保存。
@@ -76,136 +77,202 @@ const toCode = (g, so, bits) => {
 };
 const signed16 = (word) => (word & 0x8000 ? word - 0x10000 : word);
 
+const AXES_PARAMS = { x: num(-100, 100, 0), y: num(-100, 100, 0), z: num(-100, 100, 1) };
+const AXES_SET_PARAMS = inputs(AXES_PARAMS, Object.fromEntries(AXES.map((axis) => [axis, ['g', `Acceleration along ${axis.toUpperCase()}.`]])));
+
+function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
+  const accel = { x: io.params.x, y: io.params.y, z: io.params.z };
+  const regs = new Uint8Array(0x80);
+  const out = [0, 0, 0]; const latest = [0, 0, 0]; const half = [null, null, null];
+  let status = 0; let current = null; let timer = null; let bootTimer = null; let anchorUs = 0; let ticks = 0;
+  let samples = 0; let reads = 0; let unmodeled = 0;
+
+  const settings = () => {
+    const ctrl1 = regs[CTRL_REG1]; const ctrl4 = regs[CTRL_REG4];
+    const lowPower = (ctrl1 >> 3) & 1;
+    const mode = chip.modeSelect[lowPower][(ctrl4 >> 3) & 1];
+    const code = ctrl1 >> 4;
+    const odr = code === 0 ? 0 : (chip.modes[mode] ? chip.odrHz[code]?.[lowPower] ?? null : null);
+    const swap = Boolean(ctrl4 & 0x40) && (chip.bleModes === null || chip.bleModes.includes(mode));
+    return { mode, odr, fs: (ctrl4 >> 4) & 3, axes: ctrl1 & 7, bdu: Boolean(ctrl4 & 0x80), swap };
+  };
+
+  /* 一组转换：未使能轴为 0；BDU 冻结中的一对只更新 latest */
+  const convert = () => {
+    const s = settings();
+    if (!s.axes || !chip.modes[s.mode]) return;
+    const { bits, so } = chip.modes[s.mode];
+    AXES.forEach((axis, i) => {
+      const on = (s.axes >> i) & 1;
+      latest[i] = on ? (toCode(accel[axis], so[s.fs], bits) << (16 - bits)) & 0xffff : 0;
+      if (!(s.bdu && half[i] !== null)) out[i] = latest[i];
+      if (!on) return;
+      if (status & (1 << i)) status |= 0x10 << i;
+      status |= 1 << i;
+    });
+    if (status & 0x08) status |= 0x80;
+    status |= 0x08;
+    samples++;
+  };
+
+  const cancel = () => { timer?.(); bootTimer?.(); timer = null; bootTimer = null; };
+  /* 数据落在以进入该数据率时刻为原点的周期网格上，绝对时刻排程不累积漂移 */
+  const schedule = (periodUs) => {
+    ticks++;
+    timer = io.after(Math.max(0, anchorUs + ticks * periodUs - io.nowUs()), () => { convert(); schedule(periodUs); });
+  };
+  const retime = () => {
+    const s = settings();
+    const key = { mode: s.mode, odr: s.odr, range: FULL_SCALE[s.fs] };
+    const rateChanged = s.odr !== current?.odr;
+    if (current && (key.mode !== current.mode || key.range !== current.range || rateChanged)) io.emit('config', key);
+    current = key;
+    if (!rateChanged) return;
+    timer?.(); timer = null;
+    if (!s.odr) return;
+    anchorUs = io.nowUs(); ticks = 0;
+    schedule(1e6 / s.odr);
+  };
+
+  const reset = () => {
+    cancel();
+    regs.fill(0);
+    for (const [reg, value] of Object.entries(chip.defaults)) regs[reg] = value;
+    out.fill(0); latest.fill(0); half.fill(null);
+    status = 0; current = null;
+    retime();
+  };
+
+  const store = (reg, value) => {
+    if (!(reg in chip.defaults)) return;
+    regs[reg] = value;
+    if (reg === CTRL_REG5 && value & 0x80 && chip.bootUs !== null && !bootTimer) bootTimer = io.after(chip.bootUs, () => { bootTimer = null; regs[CTRL_REG5] &= 0x7f; });
+    if (reg === CTRL_REG4 && !(value & 0x80)) for (let i = 0; i < 3; i++) { half[i] = null; out[i] = latest[i]; }
+    if (reg === CTRL_REG1 || reg === CTRL_REG4) retime();
+  };
+
+  const rawOut = () => Object.fromEntries(AXES.map((axis, i) => [axis, signed16(out[i])]));
+  const peekOut = (reg) => {
+    const s = settings();
+    const i = (reg - OUT_X_L) >> 1; const high = reg & 1;
+    return (high ^ Number(s.swap)) ? out[i] >> 8 : out[i] & 0xff;
+  };
+  /* 读 xH（29h/2Bh/2Dh）清该轴 DA/OR；使能轴全部读过清 ZYXDA/ZYXOR。BDU 下读另一半时这一对换成最新数据 */
+  const readOut = (reg) => {
+    const s = settings();
+    const i = (reg - OUT_X_L) >> 1; const high = reg & 1;
+    const byte = (high ^ Number(s.swap)) ? out[i] >> 8 : out[i] & 0xff;
+    if (s.bdu) {
+      if (half[i] === null) half[i] = high;
+      else if (half[i] !== high) { half[i] = null; out[i] = latest[i]; }
+    }
+    if (high) {
+      status &= ~(0x11 << i);
+      if (status & 0x08 && !(status & s.axes & 7)) {
+        status &= ~0x88; reads++;
+        io.emit('read', { raw: rawOut(), reads });
+      }
+    }
+    return byte;
+  };
+  const peekRegister = (reg) => (reg === STATUS_REG ? status : reg >= OUT_X_L && reg <= OUT_Z_H ? peekOut(reg) : chip.fixed[reg] ?? regs[reg]);
+  const readRegister = (reg) => {
+    if (reg === STATUS_REG) return status;
+    if (reg >= OUT_X_L && reg <= OUT_Z_H) return readOut(reg);
+    return chip.fixed[reg] ?? regs[reg];
+  };
+  const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
+
+  /* set 与参数同一规格：先全部校验再生效，NaN 与越界值进不了数据 */
+  const acceleration = (axis, raw) => {
+    const spec = AXES_PARAMS[axis];
+    const value = spec.parse(raw);
+    if (!spec.check(value)) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (${type}): set ${axis} = ${JSON.stringify(raw)} is invalid (${spec.hint} g)`, { exit: EXIT.USAGE });
+    return value;
+  };
+  reset();
+
+  return {
+    regs, store, readRegister, peekRegister, reset, cancel, report,
+    device: {
+      state: () => ({ ...accel, mode: current.mode, odr: current.odr, range: current.range, raw: rawOut(), status, samples, reads, ...(trackUnmodeled ? { unmodeled } : {}) }),
+      power: (on) => { if (on) reset(); else cancel(); },
+      actions: { set: (a) => Object.assign(accel, Object.fromEntries(AXES.filter((axis) => a[axis] !== undefined).map((axis) => [axis, acceleration(axis, a[axis])]))) },
+    },
+  };
+}
+
 function accelerometer(type, chip) {
   const params = {
     address: { ...address(chip.address.def), check: (v) => v === 0x18 || v === 0x19, hint: chip.address.hint },
-    x: num(-100, 100, 0), y: num(-100, 100, 0), z: num(-100, 100, 1),
+    ...AXES_PARAMS,
   };
   return {
     type, needs: ['i2c'], pins: ['sda', 'scl'], actions: ['set'], params,
-    observations: observe({number: 'x y z odr range status samples reads', string: 'mode', object: 'raw'}, {x: 'g', y: 'g', z: 'g', odr: 'Hz', range: 'g'}),
-    setParams: inputs(params, Object.fromEntries(AXES.map((axis) => [axis, ['g', `Acceleration along ${axis.toUpperCase()}.`]]))),
+    observations: observe({ number: 'x y z odr range status samples reads', string: 'mode', object: 'raw' }, { x: 'g', y: 'g', z: 'g', odr: 'Hz', range: 'g' }),
+    setParams: AXES_SET_PARAMS,
     create(io) {
-      const accel = { x: io.params.x, y: io.params.y, z: io.params.z };
-      const regs = new Uint8Array(0x80);
-      const out = [0, 0, 0]; const latest = [0, 0, 0]; const half = [null, null, null];
-      let status = 0; let pointer = 0; let increment = false; let expectSub = true;
-      let current = null; let timer = null; let bootTimer = null; let anchorUs = 0; let ticks = 0;
-      let samples = 0; let reads = 0;
-
-      const settings = () => {
-        const ctrl1 = regs[CTRL_REG1]; const ctrl4 = regs[CTRL_REG4];
-        const lowPower = (ctrl1 >> 3) & 1;
-        const mode = chip.modeSelect[lowPower][(ctrl4 >> 3) & 1];
-        const code = ctrl1 >> 4;
-        const odr = code === 0 ? 0 : (chip.modes[mode] ? chip.odrHz[code]?.[lowPower] ?? null : null);
-        const swap = Boolean(ctrl4 & 0x40) && (chip.bleModes === null || chip.bleModes.includes(mode));
-        return { mode, odr, fs: (ctrl4 >> 4) & 3, axes: ctrl1 & 7, bdu: Boolean(ctrl4 & 0x80), swap };
-      };
-
-      /* 一组转换：未使能轴为 0；BDU 冻结中的一对只更新 latest */
-      const convert = () => {
-        const s = settings();
-        if (!s.axes || !chip.modes[s.mode]) return;
-        const { bits, so } = chip.modes[s.mode];
-        AXES.forEach((axis, i) => {
-          const on = (s.axes >> i) & 1;
-          latest[i] = on ? (toCode(accel[axis], so[s.fs], bits) << (16 - bits)) & 0xffff : 0;
-          if (!(s.bdu && half[i] !== null)) out[i] = latest[i];
-          if (!on) return;
-          if (status & (1 << i)) status |= 0x10 << i;
-          status |= 1 << i;
-        });
-        if (status & 0x08) status |= 0x80;
-        status |= 0x08;
-        samples++;
-      };
-
-      const cancel = () => { timer?.(); bootTimer?.(); timer = null; bootTimer = null; };
-      /* 数据落在以进入该数据率时刻为原点的周期网格上，绝对时刻排程不累积漂移 */
-      const schedule = (periodUs) => {
-        ticks++;
-        timer = io.after(Math.max(0, anchorUs + ticks * periodUs - io.nowUs()), () => { convert(); schedule(periodUs); });
-      };
-      const retime = () => {
-        const s = settings();
-        const key = { mode: s.mode, odr: s.odr, range: FULL_SCALE[s.fs] };
-        const rateChanged = s.odr !== current?.odr;
-        if (current && (key.mode !== current.mode || key.range !== current.range || rateChanged)) io.emit('config', key);
-        current = key;
-        if (!rateChanged) return;
-        timer?.(); timer = null;
-        if (!s.odr) return;
-        anchorUs = io.nowUs(); ticks = 0;
-        schedule(1e6 / s.odr);
-      };
-
-      const reset = () => {
-        cancel();
-        regs.fill(0);
-        for (const [reg, value] of Object.entries(chip.defaults)) regs[reg] = value;
-        out.fill(0); latest.fill(0); half.fill(null);
-        status = 0; pointer = 0; increment = false; expectSub = true; current = null;
-        retime();
-      };
-
-      const store = (reg, value) => {
-        if (!(reg in chip.defaults)) return;
-        regs[reg] = value;
-        if (reg === CTRL_REG5 && value & 0x80 && chip.bootUs !== null && !bootTimer) bootTimer = io.after(chip.bootUs, () => { bootTimer = null; regs[CTRL_REG5] &= 0x7f; });
-        if (reg === CTRL_REG4 && !(value & 0x80)) for (let i = 0; i < 3; i++) { half[i] = null; out[i] = latest[i]; }
-        if (reg === CTRL_REG1 || reg === CTRL_REG4) retime();
-      };
-
-      /* 读 xH（29h/2Bh/2Dh）清该轴 DA/OR；使能轴全部读过清 ZYXDA/ZYXOR。BDU 下读另一半时这一对换成最新数据 */
-      const readOut = (reg) => {
-        const s = settings();
-        const i = (reg - OUT_X_L) >> 1; const high = reg & 1;
-        const byte = (high ^ Number(s.swap)) ? out[i] >> 8 : out[i] & 0xff;
-        if (s.bdu) {
-          if (half[i] === null) half[i] = high;
-          else if (half[i] !== high) { half[i] = null; out[i] = latest[i]; }
-        }
-        if (high) {
-          status &= ~(0x11 << i);
-          if (status & 0x08 && !(status & s.axes & 7)) {
-            status &= ~0x88; reads++;
-            io.emit('read', { raw: rawOut(), reads });
-          }
-        }
-        return byte;
-      };
-      const readRegister = (reg) => {
-        if (reg === STATUS_REG) return status;
-        if (reg >= OUT_X_L && reg <= OUT_Z_H) return readOut(reg);
-        return chip.fixed[reg] ?? regs[reg];
-      };
-      const rawOut = () => Object.fromEntries(AXES.map((axis, i) => [axis, signed16(out[i])]));
+      const core = createAccelCore(io, type, chip);
+      let pointer = 0; let increment = false; let expectSub = true;
       const advance = () => { if (increment) pointer = (pointer + 1) & 0x7f; };
-
-      /* set 与参数同一规格：先全部校验再生效，NaN 与越界值进不了数据 */
-      const acceleration = (axis, raw) => {
-        const spec = params[axis];
-        const value = spec.parse(raw);
-        if (!spec.check(value)) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (${type}): set ${axis} = ${JSON.stringify(raw)} is invalid (${spec.hint} g)`, { exit: EXIT.USAGE });
-        return value;
-      };
-
       io.i2c(io.params.address, {
         begin: (write) => { if (write) expectSub = true; },
         write(byte) {
           if (expectSub) { pointer = byte & 0x7f; increment = Boolean(byte & 0x80); expectSub = false; return true; }
-          store(pointer, byte); advance();
+          core.store(pointer, byte); advance();
           return true;
         },
-        read() { const byte = readRegister(pointer); advance(); return byte; },
+        read() { const byte = core.readRegister(pointer); advance(); return byte; },
       });
-      reset();
-
+      const origPower = core.device.power;
       return {
-        state: () => ({ ...accel, mode: current.mode, odr: current.odr, range: current.range, raw: rawOut(), status, samples, reads }),
-        power: (on) => { if (on) reset(); else cancel(); },
-        actions: { set: (a) => Object.assign(accel, Object.fromEntries(AXES.filter((axis) => a[axis] !== undefined).map((axis) => [axis, acceleration(axis, a[axis])]))) },
+        ...core.device,
+        power(on) { pointer = 0; increment = false; expectSub = true; origPower(on); },
+      };
+    },
+  };
+}
+
+function accelerometerSpi(type, chip, chips) {
+  return {
+    type, chips, needs: ['spi'], pins: ['mosi', 'sck', 'cs'], optionalPins: ['miso'], actions: ['set'],
+    params: { ...AXES_PARAMS },
+    observations: observe({ number: 'x y z odr range status samples reads unmodeled', string: 'mode', object: 'raw' }, { x: 'g', y: 'g', z: 'g', odr: 'Hz', range: 'g' }),
+    setParams: AXES_SET_PARAMS,
+    create(io) {
+      const core = createAccelCore(io, type, chip, { trackUnmodeled: true });
+      let selected = false; let expectHdr = true; let reading = false; let increment = false; let pointer = 0; let lost = false;
+      const misoDriven = () => (core.regs[CTRL_REG4] & 0x01) === 0;
+      const advance = () => { if (increment) pointer = (pointer + 1) & 0x3f; };
+      io.spi({
+        clock: { cpol: 'auto', cpha: 'cpol' },
+        select(on) { selected = on; expectHdr = true; reading = false; increment = false; lost = false; },
+        next() { return selected && !lost && !expectHdr && reading && misoDriven() ? core.peekRegister(pointer) : undefined; },
+        byte(b, mode) {
+          if (!selected || lost) return undefined;
+          if (mode !== null && mode !== 0 && mode !== 3) { lost = true; core.report(`SPI mode ${mode}; LIS3DH requires mode 0 or 3`, { mode }); return undefined; }
+          if (b === null && (expectHdr || !reading)) { lost = true; core.report('no data on MOSI for LIS3DH SPI header or write'); return undefined; }
+          if (expectHdr) {
+            reading = (b & 0x80) !== 0;
+            increment = (b & 0x40) !== 0;
+            pointer = b & 0x3f;
+            expectHdr = false;
+            return undefined;
+          }
+          if (reading) {
+            const v = core.readRegister(pointer);
+            advance();
+            return misoDriven() ? v : undefined;
+          }
+          core.store(pointer, b);
+          advance();
+          return undefined;
+        },
+      });
+      const origPower = core.device.power;
+      return {
+        ...core.device,
+        power(on) { if (!on) { selected = false; expectHdr = true; reading = false; increment = false; lost = false; } origPower(on); },
       };
     },
   };
@@ -213,3 +280,4 @@ function accelerometer(type, chip) {
 
 export const lis3dh = accelerometer('lis3dh', CHIPS.lis3dh);
 export const sc7a20 = accelerometer('sc7a20', CHIPS.sc7a20);
+export const lis3dhSpi = accelerometerSpi('lis3dh-spi', CHIPS.lis3dh, ['LIS3DH', 'LIS2DH12']);

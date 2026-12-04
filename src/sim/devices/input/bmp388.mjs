@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 core/errors 的 fail、EXIT，../define 的 address、num、inputs、observe。
- * [OUTPUT]: 对外提供 bmp388（Bosch Sensortec BMP388 气压/温度传感器，I2C 0x76 / 0x77）设备定义与 bmp388Compensate（手册附录 9 的补偿式，测试用）。
+ * [OUTPUT]: 对外提供 bmp388（Bosch Sensortec BMP388 气压/温度传感器，I2C 0x76 / 0x77）、bmp388Spi（四线 SPI，模式 0/3，读首字节后带 1 字节 dummy）、与 bmp388Compensate（手册附录 9 的补偿式，测试用）。
  * [POS]: sim/devices/input 的 Bosch 气压传感器；依据 BST-BMP388-DS001-07 Revision 1.7（2020-11）实现：
  *        地址（§5.2）：111011x，SDO 接地 0x76、接 VDDIO 0x77；I2C 写是“寄存器地址、数据”成对（§5.2.1），读从指针起自动递增（§5.2.2）。
  *        寄存器（§4.2 表 24 复位值、§4.3）：CHIP_ID 0x00 = 0x50；ERR_REG 0x02（cmd_err、conf_err 读清）；STATUS 0x03（cmd_rdy 位 4、drdy_press 位 5、drdy_temp 位 6，
@@ -18,7 +18,7 @@
  *        0x31–0x45 的 CRC-8（多项式 0x1D、初值 0xFF、结果取反）：这是依据驱动而非手册的取值，见 README 支持表说明。
  *        STATUS.cmd_rdy：表 24 复位值写 0x00，表 27 写“1：命令解码器可以接受新命令”；命令在这里瞬时完成，cmd_rdy 恒为 1（否则手册自己的软复位流程无法开始）。
  *        手册没有写、这里不编造的（计 unmodeled 并发事件）：FIFO（fifo_mode 置 1；FIFO_LENGTH 恒 0、FIFO_DATA 读 0）、0x34 extmode_en_middle、表外命令码、
- *        SENSORTIME（单位未定义，恒 0）、I2C 看门狗。不建模：SPI 接口、上电启动时间。
+ *        SENSORTIME（单位未定义，恒 0）、I2C 看门狗。SPI（§5.3）：模式 0/3，写为“控制字节(bit7=0 + 7位地址)、数据”成对，读在地址字节(bit7=1)后先回 1 字节 dummy(0x00) 再自增返回寄存器；spi3 = 1 时不驱动 MISO。不建模：上电启动时间。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { fail, EXIT } from '../../../core/errors.mjs';
@@ -92,143 +92,141 @@ function inverse(c, temperature, pa, steps) {
 }
 
 const SCENE = { temperature: num(-40, 85, 25), pressure: num(300, 1250, 1013.25) };
+const OBSERVATIONS = observe({
+  number: 'temperature pressure osrP osrT odrSel iir conversions unmodeled rawTemperature rawPressure',
+  string: 'mode', boolean: 'pressEnabled tempEnabled measuring interrupt',
+}, { temperature: '°C', pressure: 'hPa' });
+const SET_PARAMS = inputs(SCENE, { temperature: ['°C', 'Air temperature.'], pressure: ['hPa', 'Barometric pressure.'] });
 
-export const bmp388 = {
-  type: 'bmp388', chips: ['BMP388'], needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['int'], actions: ['set'],
-  observations: observe({
-    number: 'temperature pressure osrP osrT odrSel iir conversions unmodeled rawTemperature rawPressure',
-    string: 'mode', boolean: 'pressEnabled tempEnabled measuring interrupt',
-  }, { temperature: '°C', pressure: 'hPa' }),
-  setParams: inputs(SCENE, { temperature: ['°C', 'Air temperature.'], pressure: ['hPa', 'Barometric pressure.'] }),
-  params: { ...SCENE, address: { ...address(0x77), check: (v) => v === 0x76 || v === 0x77, hint: '0x76 (SDO to GND) | 0x77 (SDO to VDDIO)' } },
-  create(io) {
-    const scene = { temperature: io.params.temperature, pressure: io.params.pressure };
-    const trim = BMP388_TRIM; const calib = quantize(trim); const calibBytes = trimBytes(trim); const crc = trimCrc(calibBytes);
-    const regs = new Uint8Array(0x80);
-    let pointer = 0; let expectAddress = true; let pending = null; let conversion = null; let normal = null;
-    let filter = { p: null, t: null }; let conversions = 0; let unmodeled = 0; let raw = { p: 0x800000, t: 0x800000 };
-    let intActive = false; let intTimer = null; let driven;
-    const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
+function createBmp388(io, typeName) {
+  const scene = { temperature: io.params.temperature, pressure: io.params.pressure };
+  const trim = BMP388_TRIM; const calib = quantize(trim); const calibBytes = trimBytes(trim); const crc = trimCrc(calibBytes);
+  const regs = new Uint8Array(0x80);
+  let conversion = null; let normal = null;
+  let filter = { p: null, t: null }; let conversions = 0; let unmodeled = 0; let raw = { p: 0x800000, t: 0x800000 };
+  let intActive = false; let intTimer = null; let driven;
+  const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
 
-    const mode = () => (regs[REG.pwrCtrl] >> 4) & 3;
-    const osr = () => ({ p: regs[REG.osr] & 7, t: (regs[REG.osr] >> 3) & 7 });
-    const enabled = () => ({ p: Boolean(regs[REG.pwrCtrl] & 1), t: Boolean(regs[REG.pwrCtrl] & 2) });
-    const durationUs = () => {
-      const o = osr(); const e = enabled();
-      return 234 + (e.p ? 392 + 2 ** Math.min(o.p, 5) * 2000 : 0) + (e.t ? 313 + 2 ** Math.min(o.t, 5) * 2000 : 0);
-    };
-    const periodUs = () => 5000 * 2 ** Math.min(regs[REG.odr] & 0x1f, 17);
-    const coef = () => IIR[(regs[REG.config] >> 1) & 7];
+  const mode = () => (regs[REG.pwrCtrl] >> 4) & 3;
+  const osr = () => ({ p: regs[REG.osr] & 7, t: (regs[REG.osr] >> 3) & 7 });
+  const enabled = () => ({ p: Boolean(regs[REG.pwrCtrl] & 1), t: Boolean(regs[REG.pwrCtrl] & 2) });
+  const durationUs = () => {
+    const o = osr(); const e = enabled();
+    return 234 + (e.p ? 392 + 2 ** Math.min(o.p, 5) * 2000 : 0) + (e.t ? 313 + 2 ** Math.min(o.t, 5) * 2000 : 0);
+  };
+  const periodUs = () => 5000 * 2 ** Math.min(regs[REG.odr] & 0x1f, 17);
+  const coef = () => IIR[(regs[REG.config] >> 1) & 7];
 
-    const updateInt = () => {
-      if (!io.has('int')) return;
-      const ctrl = regs[REG.intCtrl]; const high = Boolean(ctrl & 2); const od = Boolean(ctrl & 1);
-      const level = intActive === high ? 1 : 0;
-      const next = od && level === 1 ? null : level;
-      if (next !== driven) { driven = next; io.drive('int', next); }
+  const updateInt = () => {
+    if (!io.has('int')) return;
+    const ctrl = regs[REG.intCtrl]; const high = Boolean(ctrl & 2); const od = Boolean(ctrl & 1);
+    const level = intActive === high ? 1 : 0;
+    const next = od && level === 1 ? null : level;
+    if (next !== driven) { driven = next; io.drive('int', next); }
+  };
+  const setData = (base, code) => { regs[base] = code & 0xff; regs[base + 1] = (code >> 8) & 0xff; regs[base + 2] = (code >> 16) & 0xff; };
+  const finish = () => {
+    conversion = null;
+    const o = osr(); const e = enabled(); const c = coef();
+    /* 码格：不开 IIR 时分辨率 16 + osr 位；开 IIR 时滤波输出全 24 位（§3.4.1 表 6/7 与注 8） */
+    const steps = c ? { p: 1, t: 1 } : { p: 2 ** (8 - Math.min(o.p, 5)), t: 2 ** (8 - Math.min(o.t, 5)) };
+    const adc = inverse(calib, scene.temperature, scene.pressure * 100, steps);
+    /* IIR 作用于 ADC 码：第一个值原样通过并成为滤波器初值 */
+    const filtered = (key, value) => {
+      filter[key] = filter[key] === null || c === 0 ? value : (filter[key] * c + value) / (c + 1);
+      return Math.round(filter[key]);
     };
-    const setData = (base, code) => { regs[base] = code & 0xff; regs[base + 1] = (code >> 8) & 0xff; regs[base + 2] = (code >> 16) & 0xff; };
-    const finish = () => {
-      conversion = null;
-      const o = osr(); const e = enabled(); const c = coef();
-      /* 码格：不开 IIR 时分辨率 16 + osr 位；开 IIR 时滤波输出全 24 位（§3.4.1 表 6/7 与注 8） */
-      const steps = c ? { p: 1, t: 1 } : { p: 2 ** (8 - Math.min(o.p, 5)), t: 2 ** (8 - Math.min(o.t, 5)) };
-      const adc = inverse(calib, scene.temperature, scene.pressure * 100, steps);
-      /* IIR 作用于 ADC 码：第一个值原样通过并成为滤波器初值 */
-      const filtered = (key, value) => {
-        filter[key] = filter[key] === null || c === 0 ? value : (filter[key] * c + value) / (c + 1);
-        return Math.round(filter[key]);
-      };
-      if (e.t) raw.t = filtered('t', adc.ut);
-      if (e.p) raw.p = filtered('p', adc.up);
-      if (e.p) setData(0x04, raw.p);
-      if (e.t) setData(0x07, raw.t);
-      regs[REG.status] |= (e.p ? DRDY_PRESS : 0) | (e.t ? DRDY_TEMP : 0);
-      conversions++;
-      if (regs[REG.intCtrl] & 0x40) {
-        regs[REG.intStatus] |= 0x08; intActive = true; updateInt();
-        intTimer?.(); intTimer = regs[REG.intCtrl] & 0x04 ? null : io.after(2500, () => { intTimer = null; intActive = false; updateInt(); });
-      }
-      const result = bmp388Compensate(calib, raw.t, raw.p);
-      io.emit('measure', { temperature: result.temperature, pressure: result.pressure / 100, rawTemperature: raw.t, rawPressure: raw.p, conversions });
-      io.mark();
-      if (mode() === 1 || mode() === 2) regs[REG.pwrCtrl] &= ~0x30;
-    };
-    const startConversion = () => { conversion?.(); conversion = io.after(durationUs(), finish); };
-    const stopNormal = () => { normal?.(); normal = null; };
-    const runNormal = () => {
-      stopNormal();
-      const tick = () => { startConversion(); normal = io.after(periodUs(), tick); };
-      tick();
-    };
-    const applyMode = (prev) => {
-      const now = (regs[REG.pwrCtrl] >> 4) & 3; const was = (prev >> 4) & 3;
-      const e = enabled();
-      if ((prev & 1) && !e.p) filter.p = null;
-      if ((prev & 2) && !e.t) filter.t = null;
-      if (now === 3) { if (was !== 3) { if (was === 0) filter = { p: null, t: null }; runNormal(); } return; }
-      stopNormal();
-      if (now === 0) { conversion?.(); conversion = null; return; }
-      startConversion();
-    };
+    if (e.t) raw.t = filtered('t', adc.ut);
+    if (e.p) raw.p = filtered('p', adc.up);
+    if (e.p) setData(0x04, raw.p);
+    if (e.t) setData(0x07, raw.t);
+    regs[REG.status] |= (e.p ? DRDY_PRESS : 0) | (e.t ? DRDY_TEMP : 0);
+    conversions++;
+    if (regs[REG.intCtrl] & 0x40) {
+      regs[REG.intStatus] |= 0x08; intActive = true; updateInt();
+      intTimer?.(); intTimer = regs[REG.intCtrl] & 0x04 ? null : io.after(2500, () => { intTimer = null; intActive = false; updateInt(); });
+    }
+    const result = bmp388Compensate(calib, raw.t, raw.p);
+    io.emit('measure', { temperature: result.temperature, pressure: result.pressure / 100, rawTemperature: raw.t, rawPressure: raw.p, conversions });
+    io.mark();
+    if (mode() === 1 || mode() === 2) regs[REG.pwrCtrl] &= ~0x30;
+  };
+  const startConversion = () => { conversion?.(); conversion = io.after(durationUs(), finish); };
+  const stopNormal = () => { normal?.(); normal = null; };
+  const runNormal = () => {
+    stopNormal();
+    const tick = () => { startConversion(); normal = io.after(periodUs(), tick); };
+    tick();
+  };
+  const applyMode = (prev) => {
+    const now = (regs[REG.pwrCtrl] >> 4) & 3; const was = (prev >> 4) & 3;
+    const e = enabled();
+    if ((prev & 1) && !e.p) filter.p = null;
+    if ((prev & 2) && !e.t) filter.t = null;
+    if (now === 3) { if (was !== 3) { if (was === 0) filter = { p: null, t: null }; runNormal(); } return; }
+    stopNormal();
+    if (now === 0) { conversion?.(); conversion = null; return; }
+    startConversion();
+  };
 
-    const reset = () => {
-      conversion?.(); conversion = null; stopNormal(); intTimer?.(); intTimer = null;
-      regs.fill(0);
-      for (const [a, v] of Object.entries(RESET)) regs[a] = v;
-      regs[REG.chipId] = CHIP_ID; regs[REG.event] = 0x01;
-      setData(0x04, 0x800000); setData(0x07, 0x800000); raw = { p: 0x800000, t: 0x800000 };
-      filter = { p: null, t: null }; intActive = false; updateInt();
-    };
+  const reset = () => {
+    conversion?.(); conversion = null; stopNormal(); intTimer?.(); intTimer = null;
+    regs.fill(0);
+    for (const [a, v] of Object.entries(RESET)) regs[a] = v;
+    regs[REG.chipId] = CHIP_ID; regs[REG.event] = 0x01;
+    setData(0x04, 0x800000); setData(0x07, 0x800000); raw = { p: 0x800000, t: 0x800000 };
+    filter = { p: null, t: null }; intActive = false; updateInt();
+  };
 
-    const command = (v) => {
-      if (v === 0xb6) { reset(); io.mark(); return; }
-      if (v === 0xb0) return; // fifo_flush: the FIFO is not modelled and stays empty
-      if (v === 0x00) return;
-      report(v === 0x34 ? 'extmode_en_middle is not described by the datasheet' : 'command code outside Table 46', { command: v });
-    };
-    const writeRegister = (a, v) => {
-      if (a === REG.cmd) { command(v); return; }
-      if (!WRITABLE.has(a)) return;
-      const prev = regs[a];
-      regs[a] = v;
-      if (a === REG.config) filter = { p: null, t: null };
-      if (a === REG.fifoConfig1 && v & 1) report('FIFO mode is not modelled; FIFO_LENGTH stays 0');
-      if (a === REG.ifConf && v & 2) report('I2C watchdog is not modelled');
-      if (a === REG.pwrCtrl) applyMode(prev);
-      if (a === REG.intCtrl) updateInt();
-      io.mark();
-    };
-    const readRegister = (a) => {
-      if (a === REG.status) return regs[REG.status] | CMD_RDY;
-      if (a >= 0x04 && a <= 0x06) { const v = regs[a]; regs[REG.status] &= ~DRDY_PRESS; return v; }
-      if (a >= 0x07 && a <= 0x09) { const v = regs[a]; regs[REG.status] &= ~DRDY_TEMP; return v; }
-      if (a === REG.err) { const v = regs[a]; regs[a] &= 0x01; return v; }
-      if (a === REG.event) { const v = regs[a]; regs[a] = 0; return v; }
-      if (a === REG.intStatus) { const v = regs[a]; regs[a] = 0; intTimer?.(); intTimer = null; intActive = false; updateInt(); return v; }
-      if (a === REG.crc) return crc;
-      if (a >= REG.calib && a < REG.calib + calibBytes.length) return calibBytes[a - REG.calib];
-      if (a === REG.cmd) return 0;
-      return regs[a];
-    };
+  const command = (v) => {
+    if (v === 0xb6) { reset(); io.mark(); return; }
+    if (v === 0xb0) return; // fifo_flush: the FIFO is not modelled and stays empty
+    if (v === 0x00) return;
+    report(v === 0x34 ? 'extmode_en_middle is not described by the datasheet' : 'command code outside Table 46', { command: v });
+  };
+  const writeRegister = (a, v) => {
+    if (a === REG.cmd) { command(v); return; }
+    if (!WRITABLE.has(a)) return;
+    const prev = regs[a];
+    regs[a] = v;
+    if (a === REG.config) filter = { p: null, t: null };
+    if (a === REG.fifoConfig1 && v & 1) report('FIFO mode is not modelled; FIFO_LENGTH stays 0');
+    if (a === REG.ifConf && v & 2) report('I2C watchdog is not modelled');
+    if (a === REG.pwrCtrl) applyMode(prev);
+    if (a === REG.intCtrl) updateInt();
+    io.mark();
+  };
+  const peekRegister = (a) => {
+    if (a === REG.status) return regs[REG.status] | CMD_RDY;
+    if (a === REG.crc) return crc;
+    if (a >= REG.calib && a < REG.calib + calibBytes.length) return calibBytes[a - REG.calib];
+    if (a === REG.cmd) return 0;
+    return regs[a];
+  };
+  const readRegister = (a) => {
+    if (a === REG.status) return regs[REG.status] | CMD_RDY;
+    if (a >= 0x04 && a <= 0x06) { const v = regs[a]; regs[REG.status] &= ~DRDY_PRESS; return v; }
+    if (a >= 0x07 && a <= 0x09) { const v = regs[a]; regs[REG.status] &= ~DRDY_TEMP; return v; }
+    if (a === REG.err) { const v = regs[a]; regs[a] &= 0x01; return v; }
+    if (a === REG.event) { const v = regs[a]; regs[a] = 0; return v; }
+    if (a === REG.intStatus) { const v = regs[a]; regs[a] = 0; intTimer?.(); intTimer = null; intActive = false; updateInt(); return v; }
+    if (a === REG.crc) return crc;
+    if (a >= REG.calib && a < REG.calib + calibBytes.length) return calibBytes[a - REG.calib];
+    if (a === REG.cmd) return 0;
+    return regs[a];
+  };
 
-    io.i2c(io.params.address, {
-      begin: (write) => { if (write) { expectAddress = true; pending = null; } },
-      write(byte) {
-        if (expectAddress) { pointer = byte & 0x7f; pending = pointer; expectAddress = false; return true; }
-        writeRegister(pending, byte); expectAddress = true; return true;
-      },
-      read: () => { const v = readRegister(pointer); pointer = (pointer + 1) & 0x7f; return v; },
-    });
-    if (io.has('int')) updateInt();
-    reset();
+  if (io.has('int')) updateInt();
+  reset();
 
-    const valid = (key, value) => {
-      const spec = SCENE[key]; const v = spec.parse(value);
-      if (!spec.check(v)) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (bmp388): set ${key} = ${JSON.stringify(value)} is invalid (${spec.hint})`, { exit: EXIT.USAGE });
-      return v;
-    };
-    return {
+  const valid = (key, value) => {
+    const spec = SCENE[key]; const v = spec.parse(value);
+    if (!spec.check(v)) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (${typeName}): set ${key} = ${JSON.stringify(value)} is invalid (${spec.hint})`, { exit: EXIT.USAGE });
+    return v;
+  };
+  return {
+    regs, report, writeRegister, readRegister, peekRegister,
+    device: {
       state: () => {
         const o = osr(); const e = enabled();
         return {
@@ -244,6 +242,70 @@ export const bmp388 = {
           Object.assign(scene, next);
         },
       },
+    },
+  };
+}
+
+export const bmp388 = {
+  type: 'bmp388', chips: ['BMP388'], needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['int'], actions: ['set'],
+  observations: OBSERVATIONS, setParams: SET_PARAMS,
+  params: { ...SCENE, address: { ...address(0x77), check: (v) => v === 0x76 || v === 0x77, hint: '0x76 (SDO to GND) | 0x77 (SDO to VDDIO)' } },
+  create(io) {
+    const core = createBmp388(io, 'bmp388');
+    let pointer = 0; let expectAddress = true; let pending = null;
+    io.i2c(io.params.address, {
+      begin: (write) => { if (write) { expectAddress = true; pending = null; } },
+      write(byte) {
+        if (expectAddress) { pointer = byte & 0x7f; pending = pointer; expectAddress = false; return true; }
+        core.writeRegister(pending, byte); expectAddress = true; return true;
+      },
+      read: () => { const v = core.readRegister(pointer); pointer = (pointer + 1) & 0x7f; return v; },
+    });
+    return core.device;
+  },
+};
+
+export const bmp388Spi = {
+  type: 'bmp388-spi', chips: ['BMP388'], needs: ['spi'], pins: ['mosi', 'sck', 'cs'], optionalPins: ['miso', 'int'], actions: ['set'],
+  observations: OBSERVATIONS, setParams: SET_PARAMS,
+  params: { ...SCENE },
+  create(io) {
+    const core = createBmp388(io, 'bmp388-spi');
+    let selected = false; let expectAddr = true; let reading = false; let dummy = false; let pointer = 0; let lost = false;
+    const misoDriven = () => (core.regs[REG.ifConf] & 1) === 0;
+    io.spi({
+      clock: { cpol: 'auto', cpha: 'cpol' },
+      select(on) { selected = on; expectAddr = true; reading = false; dummy = false; lost = false; },
+      next() {
+        if (!selected || lost || expectAddr || !reading || !misoDriven()) return undefined;
+        return dummy ? 0x00 : core.peekRegister(pointer);
+      },
+      byte(b, mode) {
+        if (!selected || lost) return undefined;
+        if (mode !== null && mode !== 0 && mode !== 3) { lost = true; core.report(`SPI mode ${mode}; BMP388 requires mode 0 or 3`, { mode }); return undefined; }
+        if (b === null && (expectAddr || !reading)) { lost = true; core.report('no data on MOSI for BMP388 SPI header or write'); return undefined; }
+        if (expectAddr) {
+          reading = (b & 0x80) !== 0;
+          pointer = b & 0x7f;
+          expectAddr = false;
+          dummy = reading;
+          return undefined;
+        }
+        if (reading) {
+          if (dummy) { dummy = false; return misoDriven() ? 0x00 : undefined; }
+          const v = core.readRegister(pointer);
+          pointer = (pointer + 1) & 0x7f;
+          return misoDriven() ? v : undefined;
+        }
+        core.writeRegister(pointer, b);
+        expectAddr = true;
+        return undefined;
+      },
+    });
+    const origPower = core.device.power;
+    return {
+      ...core.device,
+      power(on) { if (!on) { selected = false; expectAddr = true; reading = false; dummy = false; lost = false; } origPower(on); },
     };
   },
 };

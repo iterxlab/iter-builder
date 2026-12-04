@@ -1,14 +1,14 @@
 /**
- * [INPUT]: 依赖 ./engine 的 describedDevice、i2cSensor，以及本目录的描述文件。
+ * [INPUT]: 依赖 ./engine 的 describedDevice、describedSpiDevice、i2cSensor、spiSensor，以及本目录的描述文件。
  * [OUTPUT]: 对外提供 DESCRIPTORS（type → 内置描述文件）、sht3x、bh1750、tmp102（描述文件变成的设备定义）、MORE_DESCRIBED（其余内置描述文件设备的列表，声明了 spi 的另有 <type>-spi）
- *           与 i2cSensor（电路内联描述文件的通用设备）。
+ *           与 i2cSensor、spiSensor（电路内联描述文件的通用 I2C / SPI 设备）。
  * [POS]: sim/devices/described 的出口；新增一颗“简单 I2C / SPI 寄存器传感器” = 新增一份描述文件并在 DESCRIPTORS 里登记一行（MORE_DESCRIBED 随之进入注册表）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { ads1015, ads1115 } from './ads1x15.mjs';
 import adxl345Descriptor from './adxl345.mjs';
 import bh1750Descriptor from './bh1750.mjs';
-import { describedDevice, describedSpiDevice, i2cSensor } from './engine.mjs';
+import { describedDevice, describedSpiDevice, i2cSensor, spiSensor } from './engine.mjs';
 import hdc1080Descriptor from './hdc1080.mjs';
 import ina3221Descriptor from './ina3221.mjs';
 import sgp40Descriptor from './sgp40.mjs';
@@ -48,6 +48,8 @@ import adxl346Descriptor from './adxl346.mjs';
 import { lsm303dlhcAccel, lsm303dlhcMag } from './lsm303dlhc.mjs';
 import mt6816Descriptor from './mt6816.mjs';
 import ad7793Descriptor from './ad7793.mjs';
+import nsht30Descriptor from './nsht30.mjs';
+import icm20948Descriptor from './icm20948.mjs';
 
 export const DESCRIPTORS = {
   sht3x: sht3xDescriptor, bh1750: bh1750Descriptor, tmp102: tmp102Descriptor,
@@ -83,6 +85,8 @@ export const DESCRIPTORS = {
   'lsm303dlhc-mag': lsm303dlhcMag,
   mt6816: mt6816Descriptor,
   ad7793: ad7793Descriptor,
+  nsht30: nsht30Descriptor,
+  icm20948: icm20948Descriptor,
 };
 export const sht3x = describedDevice(sht3xDescriptor);
 export const bh1750 = describedDevice(bh1750Descriptor);
@@ -90,4 +94,4 @@ export const tmp102 = describedDevice(tmp102Descriptor);
 /* 注册表里按手写设备之后的顺序排列的其余描述文件设备；声明了 spi 的描述文件紧跟一个 <type>-spi 设备 */
 export const MORE_DESCRIBED = Object.entries(DESCRIPTORS).filter(([type]) => !['sht3x', 'bh1750', 'tmp102'].includes(type))
   .flatMap(([, d]) => (!d.spi ? [describedDevice(d)] : d.address === undefined ? [describedSpiDevice(d)] : [describedDevice(d), describedSpiDevice(d)]));
-export { i2cSensor };
+export { i2cSensor, spiSensor };
