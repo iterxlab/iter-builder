@@ -1,10 +1,12 @@
 /**
- * [INPUT]: 依赖 Renode 官方便携发行包（MIT，1.17.0，按宿主固定 sha256，运行时下载），store/download、store/extract，core/proc。
- * [OUTPUT]: 对外提供 renodeProfile(board) → profile|null、runRenode({ctx, profile, elf, durationMs, onSerial}) → {serial, simulatedMs, uarts}。
- * [POS]: sim/engines 的 ARM 引擎；按板卡档案加载 Renode 自带平台描述，把描述里（含 using 引用）的全部 UART 挂到文件，
- *        按仿真时间 RunFor；档案含 Renode 自带描述与自写的生成描述（SAM3X8E、Wio SAMD51），
- *        只启用实测能跑到 Arduino 主循环的组合，其它 ARM 板诚实返回不支持。STM32 档案带 series，由 renode/session 走桥接运行，这里只负责 Renode 本体。
- *        这条无头路径是一次 RunFor 子进程，运行中读不到仿真时刻，不发 simtime（STM32 的桥接路径发）。
+ * [INPUT]: 依赖 Renode 官方便携发行包（MIT，1.17.0，按宿主固定 sha256，运行时下载），store/download、store/extract、store/hosts，core/config、core/errors、core/fsx、core/proc，./renode/stm32 的 STM32_SERIES。
+ * [OUTPUT]: 对外提供 RENODE_PROFILES（全部档案清单）、renodeProfile(board) → profile|null、ensureRenode(ctx) → {dir, exe}、
+ *           uartsOf(root, rel) → string[]（递归解析平台描述及 using 引用的 UART 外设）、renodeScript({repl, init?, elf, uarts?, work, durationMs?, gdb?}) → .resc 脚本文本、
+ *           runRenode({ctx, profile, elf, durationMs, onSerial, signal, gdb}) → {serial, simulatedMs, uarts}。
+ * [POS]: sim/engines 的 ARM 引擎；按板卡档案加载 Renode 1.17.0 自带平台描述或生成描述，把描述里（含 using 引用）的全部 UART 挂到文件，按虚拟仿真时间 RunFor。
+ *        STM32F4 / STM32F1 档案带 series，由 renode/session 走 C# 桥接 + McuPort 完整外设世界与同步虚拟时间协议；
+ *        其余档案走无头 RunFor 路径（无 McuPort 桥接，运行中读不到仿真时刻，不发 simtime）：含生成描述（SAMD21、SAM3X8E、Wio SAMD51）与 Renode 1.17.0 实测存在的自带 .repl
+ *        （UNO R4 WiFi、nRF52840、STM32 非桥接扩展系列 F072/F0/G0/F7/H7/L0）；未收录或无已核实平台描述的 ARM 板诚实返回 null。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import fs from 'node:fs/promises';
@@ -93,23 +95,98 @@ async function renderWio(work) {
 }
 
 /* ------------------------------------------------------------------ *
- *  板卡档案：只收录实测 Arduino 固件能在该平台描述上跑到主循环、串口有输出的组合
+ *  板卡档案：只映射 Renode 1.17.0 便携包已核实存在的真实 .repl 或已核对芯片手册的生成描述；
+ *  series = 走 renode/session 的 STM32 C# 桥接路径（McuPort + 完整外设世界）；
  *  repl = Renode 自带描述；render = 生成描述（写进本次工作目录）；init = 加载 ELF 前的寄存器预置
  * ------------------------------------------------------------------ */
 const fqbnBase = (b) => `${b.id.vendor}:${b.id.arch}:${b.id.board}`;
+const prop = (b, key) => b.props.resolve(key);
+const boardHints = (b, keys) => [b.id.board, ...keys.map((k) => prop(b, k))].filter(Boolean).join(' ');
+
+/* nRF52840：Renode 1.17.0 自带 platforms/cpus/nrf52840.repl（含 uart0 @ 0x40002000、uart1 @ 0x40028000）；
+ * 覆盖 Arduino Nano 33 BLE、Seeed XIAO nRF52840（mbed/nrf52 双核心）、Adafruit Feather/ItsyBitsy/PCA10056、RAK4631 与 Nordic/Zephyr nRF52840；
+ * 明确排除同属 mbed_nano 的 Nano RP2040 Connect 与同属 nrf52/nRF5 的 nRF52832 等非 52840 芯片。 */
+const NRF52840_FQBNS = new Set([
+  'arduino:mbed_nano:nano33ble',
+  'arduino:mbed:nano33ble',
+  'rakwireless:nrf52:WisCoreRAK4631Board',
+]);
+const NRF52_ARCHES = new Set(['nrf52', 'nrf5']);
+const NRF52840_EXPLICIT_ARCHES = new Set(['mbed', 'mbed_nano', 'zephyr']);
+const NRF52840_HINT_KEYS = ['build.mcu', 'build.chip', 'build.board', 'build.variant', 'build.extra_flags'];
+
+function matchNrf52840(b) {
+  if (NRF52840_FQBNS.has(fqbnBase(b))) return true;
+  const arch = String(b.id.arch ?? '').toLowerCase();
+  const hints = boardHints(b, NRF52840_HINT_KEYS);
+  if (NRF52_ARCHES.has(arch)) return /(?<!\d)52840(?!\d)|\bpca10056\b/i.test(hints);
+  if (NRF52840_EXPLICIT_ARCHES.has(arch)) return /nrf52840|\bpca10056\b/i.test(hints);
+  return false;
+}
+
+/* STM32 非桥接扩展系列（排在带 series 的 stm32f4 / stm32f103 桥接档案之后，绝不覆盖 F1/F4）：
+ * 仅映射 Renode 1.17.0 便携包 platforms/cpus/ 已核实存在的真实 .repl；无 C# 桥，只走无头 RunFor 捕获 UART。 */
+const stm32Series = (b) => prop(b, 'build.series') || prop(b, 'build.product_line');
+const isStm32F072 = (b) => /f072/i.test([
+  b.id.board, b.menus?.pnum, prop(b, 'build.series'), prop(b, 'build.product_line'), prop(b, 'build.board'),
+].filter(Boolean).join(' '));
+
+const STM32_HEADLESS_PROFILES = [
+  {
+    id: 'stm32f072', seriesPrefix: /^STM32F0/i, extraMatch: isStm32F072,
+    repl: 'platforms/cpus/stm32f072.repl',
+    note: 'headless RunFor (no device bridge); UARTs in stock stm32f072.repl are captured, USB and external circuits are not modelled',
+  },
+  {
+    id: 'stm32f0', seriesPrefix: /^STM32F0/i,
+    repl: 'platforms/cpus/stm32f0.repl',
+    note: 'headless RunFor (no device bridge); UARTs in stock stm32f0.repl are captured, clock/peripherals follow stock Renode F0 model',
+  },
+  {
+    id: 'stm32g0', seriesPrefix: /^STM32G0/i,
+    repl: 'platforms/cpus/stm32g0.repl',
+    note: 'headless RunFor (no device bridge); UARTs in stock stm32g0.repl are captured, external circuits are not modelled',
+  },
+  {
+    id: 'stm32f7', seriesPrefix: /^STM32F7/i,
+    repl: 'platforms/cpus/stm32f746.repl',
+    note: 'headless RunFor (no device bridge); mapped to stock stm32f746.repl, UARTs are captured, external circuits are not modelled',
+  },
+  {
+    id: 'stm32h7', seriesPrefix: /^STM32H7/i,
+    repl: 'platforms/cpus/stm32h7.repl',
+    note: 'headless RunFor (no device bridge); mapped to stock single-core stm32h7.repl, UARTs are captured, dual-core M4 and external circuits are not modelled',
+  },
+  {
+    id: 'stm32l0', seriesPrefix: /^STM32L0/i,
+    repl: 'platforms/cpus/stm32l072.repl',
+    note: 'headless RunFor (no device bridge); mapped to stock stm32l072.repl, UARTs are captured, low-power sleep and external circuits are not modelled',
+  },
+].map(({ seriesPrefix, extraMatch, ...spec }) => ({
+  ...spec,
+  match: (b) => b.id.arch === 'stm32' && seriesPrefix.test(stm32Series(b)) && (!extraMatch || extraMatch(b)),
+}));
+
 const PROFILES = [
-  { id: 'stm32f4', series: STM32_SERIES.f4, match: (b) => b.id.arch === 'stm32' && /^STM32F4/.test(b.props.resolve('build.series')) },
-  { id: 'stm32f103', series: STM32_SERIES.f1, match: (b) => b.id.arch === 'stm32' && /^STM32F1/.test(b.props.resolve('build.series')) },
-  { id: 'samd21', render: async () => SAMD21_REPL, match: (b) => b.id.arch === 'samd' && b.props.resolve('build.mcu') === 'cortex-m0plus',
+  /* STM32 F4 / F1 桥接档案必须排在最前，确保走 renode/session 的 McuPort 完整外设路径 */
+  { id: 'stm32f4', series: STM32_SERIES.f4, match: (b) => b.id.arch === 'stm32' && /^STM32F4/.test(prop(b, 'build.series')) },
+  { id: 'stm32f103', series: STM32_SERIES.f1, match: (b) => b.id.arch === 'stm32' && /^STM32F1/.test(prop(b, 'build.series')) },
+  { id: 'samd21', render: async () => SAMD21_REPL, match: (b) => b.id.arch === 'samd' && prop(b, 'build.mcu') === 'cortex-m0plus',
     note: 'native-USB Serial is not modelled; Serial1 (SERCOM UART) is captured' },
   { id: 'ra4m1-wifi', repl: 'platforms/boards/arduino_uno_r4_minima.repl', match: (b) => fqbnBase(b) === 'arduino:renesas_uno:unor4wifi' },
   { id: 'sam3x8e', render: async () => SAM3X8E_REPL, init: ['sysbus WriteDoubleWord 0x400e0668 0x0001004b', 'sysbus WriteDoubleWord 0x400ac804 0x00004000'],
-    match: (b) => b.id.arch === 'sam' && b.props.resolve('build.mcu') === 'cortex-m3' },
+    match: (b) => b.id.arch === 'sam' && prop(b, 'build.mcu') === 'cortex-m3' },
   { id: 'samd51-wio', render: renderWio, match: (b) => fqbnBase(b) === 'Seeeduino:samd:seeed_wio_terminal',
     note: 'Serial1 (SERCOM2) is captured; clock tree is stubbed, so delay() timing is approximate' },
+  { id: 'nrf52840', repl: 'platforms/cpus/nrf52840.repl', match: matchNrf52840,
+    note: 'headless RunFor (no device bridge); captures uart0/uart1 (Serial1) only — native-USB Serial, BLE radio/SoftDevice and Mbed USB boot waits are not modelled' },
+  ...STM32_HEADLESS_PROFILES,
 ];
 
+export const RENODE_PROFILES = PROFILES;
+
 export function renodeProfile(board) {
+  if (!board?.id || !board?.props) return null;
   return PROFILES.find((p) => p.match(board)) ?? null;
 }
 
@@ -142,18 +219,45 @@ export async function ensureRenode(ctx) {
   return { dir, exe };
 }
 
-/** 平台描述里的 UART 外设（递归跟随 using 引用；rel 可为绝对路径）。 */
-async function uartsOf(root, rel, seen = new Set()) {
-  if (seen.has(rel)) return [];
-  seen.add(rel);
-  const text = await fs.readFile(path.isAbsolute(rel) ? rel : path.join(root, rel), 'utf8').catch(() => '');
+async function resolveReplPath(root, rel, fromFile = null) {
+  if (path.isAbsolute(rel)) return rel;
+  const fromRoot = path.join(root, rel.replace(/^\.\//, ''));
+  if (await exists(fromRoot)) return fromRoot;
+  if (fromFile) {
+    const fromDir = path.resolve(path.dirname(fromFile), rel);
+    if (await exists(fromDir)) return fromDir;
+  }
+  return fromRoot;
+}
+
+/** 平台描述里的 UART 外设（递归跟随 using 引用；rel 可为绝对路径、相对 Renode 根目录或相对当前 .repl 所在目录）。 */
+export async function uartsOf(root, rel, seen = new Set(), fromFile = null) {
+  const file = await resolveReplPath(root, rel, fromFile);
+  const key = path.normalize(file);
+  if (seen.has(key)) return [];
+  seen.add(key);
+  const text = await fs.readFile(file, 'utf8').catch(() => '');
   const own = [...text.matchAll(/^([A-Za-z0-9_]+):\s*[A-Za-z0-9_.]*(UART|Uart|USART|SCI)/gm)].map((m) => m[1]);
   const nested = [];
-  for (const m of text.matchAll(/^using\s+"([^"]+)"/gm)) nested.push(...(await uartsOf(root, m[1].replace(/^\.\//, ''), seen)));
+  for (const m of text.matchAll(/^using\s+"([^"]+)"/gm)) nested.push(...(await uartsOf(root, m[1], seen, file)));
   return [...new Set([...nested, ...own])];
 }
 
 const at = (p) => `@${p.replace(/\\/g, '/')}`;
+
+/** 生成无头 Renode 运行脚本（.resc）；供 runRenode 与离线单测共用。 */
+export function renodeScript({ repl, init = [], elf, uarts = [], work, durationMs = 2000, gdb }) {
+  return [
+    'mach create "iterb"',
+    `machine LoadPlatformDescription ${at(repl)}`,
+    ...init,
+    `sysbus LoadELF ${at(elf)}`,
+    ...uarts.map((u) => `sysbus.${u} CreateFileBackend ${at(path.join(work, `${u}.txt`))} true`),
+    /* --gdb：Renode 的 GDB 服务器 + 持续运行，直到 signal 结束进程；否则按仿真时长跑完退出 */
+    ...(gdb ? [`machine StartGdbServer ${gdb}`, 'start'] : [`emulation RunFor "${(durationMs / 1000).toFixed(3)}"`, 'quit']),
+    '',
+  ].join('\n');
+}
 
 export async function runRenode({ ctx, profile, elf, durationMs, onSerial, signal, gdb }) {
   const { dir, exe } = await ensureRenode(ctx);
@@ -163,12 +267,7 @@ export async function runRenode({ ctx, profile, elf, durationMs, onSerial, signa
     if (profile.render) { repl = path.join(work, `${profile.id}.repl`); await fs.writeFile(repl, await profile.render(work)); }
     const uarts = await uartsOf(dir, repl);
     const script = path.join(work, 'run.resc');
-    await fs.writeFile(script, [
-      'mach create "iterb"', `machine LoadPlatformDescription ${at(repl)}`, ...(profile.init ?? []), `sysbus LoadELF ${at(elf)}`,
-      ...uarts.map((u) => `sysbus.${u} CreateFileBackend ${at(path.join(work, `${u}.txt`))} true`),
-      /* --gdb：Renode 的 GDB 服务器 + 持续运行，直到 signal 结束进程；否则按仿真时长跑完退出 */
-      ...(gdb ? [`machine StartGdbServer ${gdb}`, 'start'] : [`emulation RunFor "${(durationMs / 1000).toFixed(3)}"`, 'quit']), '',
-    ].join('\n'));
+    await fs.writeFile(script, renodeScript({ repl, init: profile.init, elf, uarts, work, durationMs, gdb }));
     ctx.log.verbose(`${exe} --disable-gui --plain -e "include ${at(script)}"`);
     const r = await run(exe, ['--disable-gui', '--plain', '-e', `include ${at(script)}`], { cwd: dir, signal, timeoutMs: gdb ? undefined : 60_000 + durationMs * 120 });
     if (r.timedOut) throw fail('SIM_TIMEOUT', 'Renode did not finish in time', { exit: EXIT.ENV, details: { stderr: r.stderr.slice(-2000) } });
