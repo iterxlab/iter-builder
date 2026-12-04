@@ -133,12 +133,28 @@ export async function loadCatalog(ctx, { autoUpdate = true } = {}) {
  * 仍查不到而仍有索引没取到 → INDEX_UNAVAILABLE（details.failed 逐源列出 URL 与原因），因为答案可能就在没取到的索引里；
  * optional 时改为返回 null（调用方对“没有”另有合法去处）。索引齐全仍查不到 → null，由调用方报 *_UNKNOWN。
  */
+/* 并发调 findInCatalog 时合并同一 ctx 的首次加载与补取，避免多工具并发安装重复拉取索引 */
+const catalogLoads = new WeakMap();
+const catalogRefills = new WeakMap();
+
 export async function findInCatalog(ctx, find, { subject, optional = false } = {}) {
-  ctx.catalog ??= await loadCatalog(ctx);
+  if (!ctx.catalog) {
+    let p = catalogLoads.get(ctx);
+    if (!p) {
+      p = loadCatalog(ctx).then((c) => { ctx.catalog = c; return c; }).finally(() => { catalogLoads.delete(ctx); });
+      catalogLoads.set(ctx, p);
+    }
+    await p;
+  }
   let hit = find(ctx.catalog);
   if (hit) return hit;
   if (ctx.catalog.missing.length && !ctx.catalog.failed) {
-    ctx.catalog = await refillCatalog(ctx, ctx.catalog);
+    let p = catalogRefills.get(ctx);
+    if (!p) {
+      p = refillCatalog(ctx, ctx.catalog).then((c) => { ctx.catalog = c; return c; }).finally(() => { catalogRefills.delete(ctx); });
+      catalogRefills.set(ctx, p);
+    }
+    await p;
     hit = find(ctx.catalog);
     if (hit) return hit;
   }

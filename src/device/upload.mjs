@@ -140,7 +140,7 @@ export async function prepareUpload(ctx, { fqbn, platformVersion, build = false,
   const board = await resolveBoard(ctx, fqbn, { buildPath: os.tmpdir(), version: platformVersion });
   const tool = await toolProps(ctx, board);
   const props = uploadProps(board, tool, { port: 'PORT', inputDir: os.tmpdir(), project: 'sketch.ino' });
-  const uploadBoard = { ...board, props };
+  const uploadBoard = { ...board, props, tools: [...board.tools] };
   const recipes = build ? board.props.keys().filter((k) => k.startsWith('recipe.')) : [];
   const deps = new Map();
   for (const dep of [
@@ -149,9 +149,11 @@ export async function prepareUpload(ctx, { fqbn, platformVersion, build = false,
     ...(await Promise.all(SERIAL_TOOLS.map((name) => builtinToolDep(ctx, name)))),
   ]) deps.set(toolId(dep), dep);
   reportPlan(ctx, [...platformItems, ...(await pendingToolArchives(ctx, [...deps.values()]))], true);
-  const buildTools = build ? await ensureReferencedTools(ctx, board, recipes) : [];
-  const tools = await ensureReferencedTools(ctx, uploadBoard, ['upload.pattern']);
-  for (const name of SERIAL_TOOLS) await ensureBuiltinTool(ctx, name);
+  const [buildTools, tools] = await Promise.all([
+    build ? ensureReferencedTools(ctx, board, recipes) : Promise.resolve([]),
+    ensureReferencedTools(ctx, uploadBoard, ['upload.pattern']),
+    ...SERIAL_TOOLS.map((name) => ensureBuiltinTool(ctx, name)),
+  ]);
   return {
     fqbn: board.fqbn, platform: `${board.platform.id}@${board.platform.version}`, uploader: tool.name, tools: tools.map(toolId),
     ...(build ? { buildTools: buildTools.map(toolId) } : {}),

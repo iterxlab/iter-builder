@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 ./directives 的 includeLookups，core/proc 的 run（binary），core/fsx 的 sha256/writeFileAtomic。
- * [OUTPUT]: 对外提供 searchScope(props, source)（GCC 系编译/发现预处理命令的 cmd.search 描述）、runSearched(cmd, exec, {signal})（按缩短的搜索链执行，
- *           可变输入在运行期间变了就作废、以原命令为准）、searchPlan(cmd, {signal}) → {argv, chain, dropped, stale()}，
+ * [INPUT]: 依赖 ./directives 的 includeLookups，core/config 的 dirs，core/proc 的 run（binary），core/fsx 的 sha256/writeFileAtomic。
+ * [OUTPUT]: 对外提供 searchScope(props, source)（GCC 系编译/发现预处理命令的 cmd.search 描述）、runSearched(cmd, exec, {signal, cacheDir?})（按缩短的搜索链执行，
+ *           可变输入在运行期间变了就作废、以原命令为准）、searchPlan(cmd, {signal, builtin?, cacheDir?}) → {argv, chain, dropped, stale()}，
  *           以及供单测：parseResponseFile(text)、responseFileText(args)。
  * [POS]: build 的头文件搜索层：命令本身（日志、缓存键、命令指纹、compile_commands）不变，只缩短实际执行的 include 搜索链。
  *        ESP32 平台的 @flags/includes 给出约 325 个 SDK 目录，GCC 对每个 #include 从链首逐个目录尝试打开：
@@ -15,16 +15,22 @@
  *        预处理结果、-H 列表、.d、诊断与目标文件逐字节相同；其余目录原样、原顺序保留（@参数文件里的写一份内容寻址的副本）。
  *        无法证明时（宏算出的名字、不认识的搜索类选项、@参数文件写法在各版本间有歧义、读不到文件、编译器内建目录取不到）照原命令执行。
  *        可变的文件与目录（sketch、构建目录、版本库以外的目录）记下 stat 与闭包名字的存在性，运行后再核对；运行期间变了，前提不再成立，以原命令为准。
+ *        跨进程持久化只读缓存（<ITERB_HOME>/cache/search-index/）：仅限不可变目录（fixed(r) === true）的三类静态事实——
+ *        编译器内建搜索目录（builtin/，按编译器真实路径、stat、probe 参数、lang、cwd/root、GCC_ENV 键控并复验目录存在且不可变）、
+ *        按不可变根目录打包的目录递归清单与头文件查找名索引（roots/，按不可变根指纹、目录 mtimeMs 与文件 size+mtimeMs 核对，指向外部的符号链接不入盘）。
+ *        严禁持久化任何可变路径；写盘用 writeFileAtomic，读盘损坏、版本不匹配、stat 不符或目录只读时安全无感回退重扫。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { dirs } from '../core/config.mjs';
 import { sha256, writeFileAtomic } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
 import { includeLookups } from './directives.mjs';
 
 const isWin = process.platform === 'win32';
+const INDEX_VERSION = 1;
 /* 名字与清单一律折叠大小写比较：Windows 与 macOS 缺省文件系统不区分大小写；区分大小写的文件系统上多算只会少拿掉目录 */
 const fold = (s) => s.toLowerCase();
 const absolute = (p) => path.isAbsolute(p) || /^[a-zA-Z]:/.test(p);
@@ -40,7 +46,145 @@ export function searchScope(props, source) {
   const roots = [props.get('runtime.platform.path'), platformOf('build.core.path'), platformOf('build.variant.path'),
     ...props.keys().filter((k) => /^runtime\.tools\..+\.path$/.test(k)).map((k) => props.get(k))];
   const build = props.resolve('build.path');
-  return { source, roots: [...new Set(roots.filter((r) => r && absolute(r)))], scratch: build ? path.join(build, 'search') : null };
+  const recipeCwd = props.get('iterb.recipe.cwd');
+  const cacheDir = props.get('iterb.search.cache') || (recipeCwd ? path.join(path.dirname(recipeCwd), 'search-index') : undefined);
+  return {
+    source,
+    roots: [...new Set(roots.filter((r) => r && absolute(r)))],
+    scratch: build ? path.join(build, 'search') : null,
+    ...(cacheDir !== undefined ? { cacheDir } : {}),
+  };
+}
+
+function resolveCacheDir(scope, opts) {
+  if (opts?.cacheDir !== undefined) return opts.cacheDir || null;
+  if (scope?.cacheDir !== undefined) return scope.cacheDir || null;
+  if (process.env.ITERB_HOME) return path.join(dirs(process.env).cache, 'search-index');
+  return null;
+}
+
+const normPath = (p) => (isWin ? fold(p) : p);
+
+function relKey(rootReal, targetReal) {
+  const rel = path.relative(rootReal, targetReal).split(path.sep).join('/');
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  return isWin ? fold(rel) : rel;
+}
+
+/* ------------------------------------------------------------------ *
+ *  跨进程只读持久化缓存（<ITERB_HOME>/cache/search-index/）：
+ *  仅限不可变目录（fixed(r) === true）的静态事实；按不可变根打包索引避免小文件 IO 爆炸。
+ *  损坏、版本不匹配、stat 不符或目录只读时一律无感回退重新扫描，绝不抛错阻断编译。
+ * ------------------------------------------------------------------ */
+const rootStores = new Map(); // `${cacheDir}\n${fp}` -> Promise<RootStore>
+
+async function rootFingerprint(rootReal) {
+  const st = await statOf(rootReal);
+  if (!st?.isDirectory()) return null;
+  const markers = await Promise.all(['iterb.json', 'installed.json', 'platform.txt'].map(async (f) => {
+    const ms = await statOf(path.join(rootReal, f));
+    return ms?.isFile() ? `${f}:${ms.size}:${ms.mtimeMs}` : null;
+  }));
+  return sha256(JSON.stringify({
+    v: INDEX_VERSION,
+    p: process.platform,
+    r: normPath(rootReal),
+    d: `${st.mtimeMs}:${st.ctimeMs}`,
+    m: markers.filter(Boolean),
+  }));
+}
+
+async function loadRootIndexFile(file, fp, rootReal) {
+  try {
+    const data = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (!data || data.v !== INDEX_VERSION || data.platform !== process.platform || data.fp !== fp || data.root !== normPath(rootReal)) return null;
+    const listings = data.listings && typeof data.listings === 'object' && !Array.isArray(data.listings) ? data.listings : {};
+    const names = data.names && typeof data.names === 'object' && !Array.isArray(data.names) ? data.names : {};
+    return { listings, names };
+  } catch {
+    return null;
+  }
+}
+
+async function getRootStore(cacheDir, rootReal) {
+  const fp = await rootFingerprint(rootReal);
+  if (!fp) return null;
+  const id = `${cacheDir}\n${fp}`;
+  if (!rootStores.has(id)) {
+    rootStores.set(id, (async () => {
+      const file = path.join(cacheDir, 'roots', `${fp.slice(0, 32)}.json`);
+      const loaded = await loadRootIndexFile(file, fp, rootReal);
+      const listings = Object.assign(Object.create(null), loaded?.listings);
+      const names = Object.assign(Object.create(null), loaded?.names);
+      let pendingListings = Object.create(null);
+      let pendingNames = Object.create(null);
+      let dirty = false;
+      let flushing = null;
+      return {
+        file,
+        fp,
+        getListing(dirKey, dirMtimeMs) {
+          const e = listings[dirKey];
+          if (!e || typeof e !== 'object' || e.m !== dirMtimeMs || !Array.isArray(e.f) || !e.f.every((x) => typeof x === 'string')) return undefined;
+          return new Set(e.f);
+        },
+        setListing(dirKey, dirMtimeMs, files) {
+          const entry = { m: dirMtimeMs, f: files };
+          listings[dirKey] = entry;
+          pendingListings[dirKey] = entry;
+          dirty = true;
+        },
+        getNames(fileKey, size, mtimeMs) {
+          const e = names[fileKey];
+          if (!e || typeof e !== 'object' || e.s !== size || e.m !== mtimeMs) return undefined;
+          if (e.n !== null && (!Array.isArray(e.n) || !e.n.every((x) => typeof x === 'string'))) return undefined;
+          return e.n;
+        },
+        setNames(fileKey, size, mtimeMs, list) {
+          const entry = { s: size, m: mtimeMs, n: list };
+          names[fileKey] = entry;
+          pendingNames[fileKey] = entry;
+          dirty = true;
+        },
+        async flush() {
+          if (!dirty) return;
+          if (flushing) {
+            await flushing;
+            if (!dirty) return;
+          }
+          flushing = (async () => {
+            while (dirty) {
+              const nextListings = pendingListings;
+              const nextNames = pendingNames;
+              pendingListings = Object.create(null);
+              pendingNames = Object.create(null);
+              dirty = false;
+              try {
+                const disk = await loadRootIndexFile(file, fp, rootReal);
+                const mergedListings = Object.assign(Object.create(null), disk?.listings, listings, nextListings);
+                const mergedNames = Object.assign(Object.create(null), disk?.names, names, nextNames);
+                Object.assign(listings, mergedListings);
+                Object.assign(names, mergedNames);
+                const payload = JSON.stringify({
+                  v: INDEX_VERSION,
+                  platform: process.platform,
+                  root: normPath(rootReal),
+                  fp,
+                  listings: mergedListings,
+                  names: mergedNames,
+                });
+                await writeFileAtomic(file, payload);
+              } catch {
+                /* 只读目录、权限不足或并发写异常：静默跳过，绝不阻断编译 */
+              }
+            }
+          })().finally(() => { flushing = null; });
+          return flushing;
+        },
+      };
+    })());
+  }
+  return rootStores.get(id);
 }
 
 /* ------------------------------------------------------------------ *
@@ -177,14 +321,72 @@ function analyze(flat, source, cwd) {
 const builtinMemo = new Map();
 const GCC_ENV = ['CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'OBJC_INCLUDE_PATH', 'GCC_EXEC_PREFIX', 'COMPILER_PATH'];
 
-function builtinDirs(exe, probe, lang, cwd) {
+async function exeInfo(exe, cwd) {
+  if (!/[\\/]/.test(exe)) return null;
+  const abs = path.resolve(cwd, exe);
+  const cands = isWin && !/\.exe$/i.test(abs) ? [abs, `${abs}.exe`] : [abs];
+  for (const p of cands) {
+    const st = await statOf(p);
+    if (!st?.isFile()) continue;
+    const real = await realOf(p);
+    if (real) return { real, size: st.size, mtimeMs: st.mtimeMs };
+  }
+  return null;
+}
+
+async function readBuiltinCache(file, expectedKey, fixed) {
+  try {
+    const data = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (!data || data.v !== INDEX_VERSION || data.key !== expectedKey || !Array.isArray(data.dirs)
+      || !data.dirs.every((d) => typeof d === 'string')) return null;
+    const ok = await Promise.all(data.dirs.map(async (d) => {
+      const [st, r] = await Promise.all([statOf(d), realOf(d)]);
+      return Boolean(st?.isDirectory() && r && fixed(r));
+    }));
+    return ok.every(Boolean) ? data.dirs : null;
+  } catch {
+    return null;
+  }
+}
+
+function builtinDirs(exe, probe, lang, cwd, { cacheDir = null, fixed = () => false, exec = run } = {}) {
   const root = /[\\/]/.test(exe) ? path.dirname(path.dirname(path.resolve(cwd, exe))) : null;
   const args = [...probe, ...(root ? ['-idirafter', root] : []), '-E', '-v', '-x', lang, '-o', os.devNull, '-'];
-  const key = JSON.stringify([exe, args, cwd, GCC_ENV.map((k) => process.env[k] ?? null)]);
+  const envVals = GCC_ENV.map((k) => process.env[k] ?? null);
+  const key = JSON.stringify([exe, args, cwd, envVals, cacheDir ?? '']);
   if (!builtinMemo.has(key)) {
     /* 不随调用者取消：结果进程内共用；空输入的 -E 很快结束，超时只兜住异常的编译器 */
-    builtinMemo.set(key, run(exe, args, { cwd, input: '', timeoutMs: 60_000, binary: true })
-      .then((r) => (r.code === 0 ? searchList(r.stderr.toString('latin1'), root) : null)));
+    builtinMemo.set(key, (async () => {
+      let diskFile = null;
+      let diskKey = null;
+      if (cacheDir) {
+        const info = await exeInfo(exe, cwd);
+        if (info && fixed(info.real)) {
+          diskKey = JSON.stringify({
+            v: INDEX_VERSION,
+            p: process.platform,
+            exe: normPath(info.real),
+            s: info.size,
+            m: info.mtimeMs,
+            args,
+            lang,
+            cwd: normPath(cwd),
+            root: root ? normPath(root) : null,
+            env: envVals,
+          });
+          diskFile = path.join(cacheDir, 'builtin', `${sha256(diskKey).slice(0, 32)}.json`);
+          const cached = await readBuiltinCache(diskFile, diskKey, fixed);
+          if (cached) return cached;
+        }
+      }
+      const r = await exec(exe, args, { cwd, input: '', timeoutMs: 60_000, binary: true });
+      const result = r.code === 0 ? await searchList(r.stderr.toString('latin1'), root) : null;
+      if (result && diskFile) {
+        const allFixed = (await Promise.all(result.map(async (d) => fixed(await realOf(d))))).every(Boolean);
+        if (allFixed) await writeFileAtomic(diskFile, JSON.stringify({ v: INDEX_VERSION, key: diskKey, dirs: result })).catch(() => {});
+      }
+      return result;
+    })());
   }
   return builtinMemo.get(key);
 }
@@ -216,23 +418,32 @@ async function searchList(text, root) {
 /* ------------------------------------------------------------------ *
  *  目录清单（相对路径，折叠大小写，跟随链接；链接指回上层成环时为 null）与文件的查找名：不可变的进程级记忆，可变的每个计划重新取。
  * ------------------------------------------------------------------ */
-async function listDir(root) {
+async function scanDir(root, isFixed = null) {
   const out = new Set();
   let cyclic = false;
+  let external = false;
   const visit = async (dir, rel, stack) => {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     await Promise.all(entries.map(async (e) => {
       const full = path.join(dir, e.name); const name = rel ? `${rel}/${e.name}` : e.name;
       const st = e.isSymbolicLink() ? await statOf(full) : e;
+      let linkReal = null;
+      if (e.isSymbolicLink()) {
+        linkReal = await realOf(full);
+        if (isFixed && (!linkReal || !isFixed(linkReal))) external = true;
+      }
       if (st?.isDirectory()) {
-        const real = e.isSymbolicLink() ? await realOf(full) : null;
-        if (real && stack.some((s) => fold(s) === fold(real))) { cyclic = true; return; }
-        await visit(full, name, real ? [...stack, real] : stack);
+        if (linkReal && stack.some((s) => fold(s) === fold(linkReal))) { cyclic = true; return; }
+        await visit(full, name, linkReal ? [...stack, linkReal] : stack);
       } else if (st?.isFile()) out.add(fold(name));
     }));
   };
   await visit(root, '', [(await realOf(root)) ?? root]);
-  return cyclic ? null : out;
+  return { list: cyclic ? null : out, external };
+}
+
+async function listDir(root) {
+  return (await scanDir(root)).list;
 }
 
 /* 进程级记忆，只存不可变路径的事实（各计划按自己的 roots 再判断可变与否） */
@@ -240,11 +451,12 @@ const fixedListings = new Map(); // 目录（原样写法）→ Promise<Set|null
 const fixedEntries = new Map(); // 目录 → Promise<Set|null>：只列一层（含 .. 的名字逐段走）
 const fixedNames = new Map(); // 文件（实际路径）→ Promise<string[]|null>
 const fixedReals = new Map(); // 路径 → 实际路径
-const fixedFiles = new Map(); // 原样路径 → {file, dir}（文件与所在目录的实际路径）
-const fixedDirs = new Map(); // 原样路径 → Promise<boolean>：是不是目录
+const fixedFiles = new Map(); // 原样路径 → {file, dir, size, mtimeMs}（文件与所在目录的实际路径及 stat）
+const fixedDirStats = new Map(); // 原样路径 → Promise<fs.Stats|null>：目录 stat（存在性 + mtimeMs）
 const fixedDotted = new Map(); // 不可变锚点下拼出的路径 → Promise<boolean>：是不是文件
 
-const namesIn = (file) => fs.readFile(file).then((b) => includeLookups(b.toString('utf8')), () => null);
+const readNames = (file) => fs.readFile(file).then((b) => ({ ok: true, names: includeLookups(b.toString('utf8')) }), () => ({ ok: false, names: null }));
+const namesIn = (file) => readNames(file).then((r) => r.names);
 const entriesOf = (dir) => fs.readdir(dir).then((names) => new Set(names.map(fold)), () => null);
 
 /* 查找名的形状：普通相对名（清单里的键）、开头若干个 .. 再接普通路径（逐段走）、其余（中间夹 ..）无法证明 */
@@ -262,18 +474,44 @@ function shapeOf(n) {
 const identity = (cmd) => ({ argv: cmd.argv, chain: 0, dropped: 0, stale: async () => false });
 
 /** builtin：编译器内建目录（缺省对编译器跑一次 -E -v 探测；单测可直接给）。 */
-export async function searchPlan(cmd, { signal, builtin: given } = {}) {
+export async function searchPlan(cmd, opts = {}) {
+  const { signal, builtin: given } = opts;
   const scope = cmd.search;
   if (!scope?.scratch) return identity(cmd);
   const cwd = path.resolve(cmd.cwd ?? process.cwd());
   const roots = (await Promise.all(scope.roots.map(realOf))).filter(Boolean);
+  const cacheDir = resolveCacheDir(scope, opts);
+  const rootInfos = [...new Set(roots)].map((r) => {
+    const norm = normPath(r).replace(/[\\/]+$/, '');
+    let storePromise = null;
+    return {
+      real: r,
+      norm,
+      prefix: norm + path.sep,
+      store: () => {
+        if (!cacheDir) return Promise.resolve(null);
+        storePromise ??= getRootStore(cacheDir, r);
+        return storePromise;
+      },
+      loadedStore: () => storePromise,
+    };
+  }).sort((a, b) => b.norm.length - a.norm.length);
   /* 实际路径（realpath 的规范写法）在不在某个根下：按前缀比较（Windows 不分大小写），本计划内记忆 */
-  const prefixes = roots.map((r) => (isWin ? fold(r) : r).replace(/[\\/]+$/, '') + path.sep);
-  const verdicts = new Map();
-  const fixed = (r) => {
-    if (!r) return false;
-    if (!verdicts.has(r)) { const k = (isWin ? fold(r) : r) + path.sep; verdicts.set(r, prefixes.some((p) => k.startsWith(p))); }
-    return verdicts.get(r);
+  const owners = new Map();
+  const ownerRoot = (r) => {
+    if (!r) return null;
+    if (!owners.has(r)) {
+      const k = normPath(r).replace(/[\\/]+$/, '') + path.sep;
+      owners.set(r, rootInfos.find((info) => k.startsWith(info.prefix)) ?? null);
+    }
+    return owners.get(r);
+  };
+  const fixed = (r) => Boolean(ownerRoot(r));
+  const flushStores = async () => {
+    if (!cacheDir || signal?.aborted) return;
+    const loaded = (await Promise.all(rootInfos.map((i) => i.loadedStore()).filter(Boolean))).filter(Boolean);
+    const stores = [...new Set(loaded)];
+    await Promise.all(stores.map((s) => s.flush()));
   };
   const reals = new Map();
   const real = (p) => {
@@ -289,224 +527,262 @@ export async function searchPlan(cmd, { signal, builtin: given } = {}) {
     return reals.get(p);
   };
 
-  /* 可变事实：文件 stat（含 @参数文件；不存在也记）与可变目录里闭包名字的存在性 */
-  const watched = new Map();
-  const watch = (file, st) => { if (!watched.has(file)) watched.set(file, stampOf(st)); };
-  const tree = await expandArgs(cmd.argv.slice(1), cwd, 0, watch);
-  const info = tree && analyze(flatten(tree), scope.source, cwd);
-  if (!info) return identity(cmd);
-  const builtin = given ?? await builtinDirs(cmd.argv[0], info.probe, info.lang, cwd);
-  if (!builtin) return identity(cmd);
+  try {
+    /* 可变事实：文件 stat（含 @参数文件；不存在也记）与可变目录里闭包名字的存在性 */
+    const watched = new Map();
+    const watch = (file, st) => { if (!watched.has(file)) watched.set(file, stampOf(st)); };
+    const tree = await expandArgs(cmd.argv.slice(1), cwd, 0, watch);
+    const info = tree && analyze(flatten(tree), scope.source, cwd);
+    if (!info) return identity(cmd);
+    const builtin = given ?? await builtinDirs(cmd.argv[0], info.probe, info.lang, cwd, { cacheDir, fixed, exec: opts.execBuiltin });
+    if (!builtin) return identity(cmd);
 
-  /* 位置 = 一个会被拼上查找名去打开的目录：搜索链（命令里的目录 + 内建目录）与包含者所在目录 */
-  const mutableListings = new Map();
-  const locations = new Map();
-  const location = (raw) => {
-    if (!locations.has(raw)) {
-      locations.set(raw, (async () => {
-        const r = await real(raw);
-        if (fixed(r) && !fixedDirs.has(raw)) fixedDirs.set(raw, statOf(raw).then((st) => Boolean(st?.isDirectory())));
-        const st = fixed(r) ? null : await statOf(raw);
-        const exists = fixed(r) ? await fixedDirs.get(raw) : Boolean(st?.isDirectory());
-        if (!fixed(r)) watch(path.resolve(cwd, raw), st);
-        const memo = fixed(r) ? fixedListings : mutableListings;
-        if (!memo.has(raw)) memo.set(raw, exists ? listDir(raw) : Promise.resolve(new Set()));
-        return { raw, real: r, fixed: fixed(r), exists, list: await memo.get(raw) };
-      })());
-    }
-    return locations.get(raw);
-  };
-  const chain = [];
-  const seen = new Set();
-  for (const raw of [...info.dirs.map((d) => d.raw), ...builtin]) {
-    if (seen.has(fold(raw))) continue;
-    seen.add(fold(raw));
-    chain.push(location(raw));
-  }
-  const chainLocs = await Promise.all(chain);
-  if (chainLocs.some((l) => l.list === null)) return identity(cmd);
-
-  /* 含 .. 的名字：Windows 按字面规范化路径（Win32 的语义），POSIX 从目录的实际路径往上；之后逐段在一层清单里找，不逐个目录试打开 */
-  /* 锚点 = 位置往上 up 层（同一位置、同一层数本计划内只算一次）；不可变锚点下的结论进程级记忆 */
-  const anchors = new Map();
-  const anchorOf = (loc, up) => {
-    const id = `${loc.raw}\n${up}`;
-    if (!anchors.has(id)) {
-      anchors.set(id, (async () => {
-        const base = isWin ? path.resolve(cwd, loc.raw) : loc.real;
-        if (!base) return null;
-        const anchor = path.resolve(base, ...Array(up).fill('..'));
-        return { anchor, fixed: fixed(await real(anchor)) };
-      })());
-    }
-    return anchors.get(id);
-  };
-  const dottedIn = async (a, shape) => {
-    if (!a) return false;
-    const target = a.anchor + path.sep + shape.rest.split('/').join(path.sep);
-    if (!a.fixed) {
-      const st = await statOf(target);
-      watch(target, st);
-      return Boolean(st?.isFile());
-    }
-    if (!fixedDotted.has(target)) {
-      fixedDotted.set(target, (async () => {
-        let dir = a.anchor;
-        for (const seg of shape.rest.split('/')) {
-          if (!fixedEntries.has(dir)) fixedEntries.set(dir, entriesOf(dir));
-          if (!(await fixedEntries.get(dir))?.has(fold(seg))) return false;
-          dir = path.join(dir, seg);
-        }
-        return Boolean((await statOf(target))?.isFile());
-      })());
-    }
-    return fixedDotted.get(target);
-  };
-  const dottedAt = async (loc, n, shape) => dottedIn(await anchorOf(loc, shape.up), shape);
-  /* 搜索链按锚点分组：几百个目录往上同样层数只落在几十个锚点上，含 .. 的名字每个锚点只问一次 */
-  const groups = new Map();
-  const groupsFor = (up) => {
-    if (!groups.has(up)) {
-      groups.set(up, Promise.all(chainLocs.map((loc) => anchorOf(loc, up))).then((as) => {
-        const byAnchor = new Map();
-        as.forEach((a, i) => { if (a) { if (!byAnchor.has(a.anchor)) byAnchor.set(a.anchor, { a, locs: [] }); byAnchor.get(a.anchor).locs.push(chainLocs[i]); } });
-        return [...byAnchor.values()];
-      }));
-    }
-    return groups.get(up);
-  };
-  const dottedHolders = new Set(); // 链上有含 .. 的闭包名字的目录
-
-  /* 闭包：同一实际文件从不同目录到达时按（文件, 所在目录）各算一次——引号形式先找各自的所在目录 */
-  const names = new Map(); // 普通名字的键 → 原写法
-  const dotted = new Map(); // 含 .. 的名字 → 形状
-  const usedLocations = new Map();
-  const visited = new Set();
-  const scanned = new Map();
-  let work = [];
-  let ok = true;
-  const absolutes = [];
-  const fresh = [];
-  /* 名字登记：新名字之后要在整条搜索链里找；每个名字只展开一次 */
-  const addName = (n) => {
-    if (nonAscii(n)) { ok = false; return null; }
-    if (absolute(n)) { absolutes.push(n); return null; }
-    const shape = shapeOf(n);
-    if (!shape) { ok = false; return null; }
-    if (shape.key !== undefined) { if (!names.has(shape.key)) { names.set(shape.key, n); fresh.push(n); } }
-    else if (!dotted.has(n)) { dotted.set(n, shape); fresh.push(n); }
-    return shape;
-  };
-  const probeAt = async (loc, n, shape) => {
-    if (shape.key !== undefined ? loc.list.has(shape.key) : await dottedAt(loc, n, shape)) work.push(`${loc.raw}/${n}`);
-  };
-  const visit = async (p) => {
-    let known = fixedFiles.get(p);
-    if (!known || !fixed(known.file) || !fixed(known.dir)) {
-      const st = await statOf(p);
-      if (!st?.isFile()) return [];
-      const [file, dir] = await Promise.all([real(p), real(path.dirname(p))]);
-      if (!file || !dir) { ok = false; return []; }
-      known = { file, dir };
-      if (fixed(file) && fixed(dir)) fixedFiles.set(p, known);
-      else if (!fixed(file)) watch(file, st);
-    }
-    const id = `${fold(known.file)}\n${fold(known.dir)}`;
-    if (visited.has(id)) return [];
-    visited.add(id);
-    if (!scanned.has(known.file)) {
-      const memo = fixed(known.file) ? fixedNames : null;
-      if (memo && !memo.has(known.file)) memo.set(known.file, namesIn(p));
-      scanned.set(known.file, memo ? memo.get(known.file) : namesIn(p));
-    }
-    const found = await scanned.get(known.file);
-    if (found === null) { ok = false; return []; }
-    const loc = await location(path.dirname(p));
-    if (loc.list === null) { ok = false; return []; }
-    if (!loc.fixed) usedLocations.set(loc.raw, loc);
-    return found.map((n) => ({ n, loc }));
-  };
-
-  /* 起点：源文件；-include / -imacros 的相对名字先找 cwd（再走搜索链）；GCC 在 glibc 目标上隐式预包含的 stdc-predef.h 只走搜索链 */
-  absolutes.push(path.resolve(cwd, scope.source));
-  for (const n of info.forced) if (!absolute(n)) absolutes.push(path.resolve(cwd, n));
-  for (const n of [...info.forced, 'stdc-predef.h']) addName(n);
-  for (const loc of chainLocs) if (!loc.fixed) usedLocations.set(loc.raw, loc);
-  const pairs = [];
-  while (ok && (work.length || fresh.length || pairs.length || absolutes.length)) {
-    if (signal?.aborted) return identity(cmd);
-    for (const p of absolutes.splice(0)) {
-      const st = await statOf(p);
-      const r = st ? await real(p) : null;
-      if (!fixed(r)) watch(r ?? path.resolve(cwd, p), st);
-      if (st?.isFile()) work.push(p);
-    }
-    const batch = work; work = [];
-    for (const found of await Promise.all(batch.map(visit))) {
-      for (const { n, loc } of found) { const shape = addName(n); if (shape) pairs.push({ n, loc, shape }); }
-    }
-    if (!ok) break;
-    for (const n of fresh.splice(0)) {
-      const shape = shapeOf(n);
-      if (shape.key !== undefined) { for (const loc of chainLocs) if (loc.list.has(shape.key)) work.push(`${loc.raw}/${n}`); continue; }
-      for (const { a, locs } of await groupsFor(shape.up)) {
-        if (!(await dottedIn(a, shape))) continue;
-        for (const loc of locs) { dottedHolders.add(loc.raw); work.push(`${loc.raw}/${n}`); }
+    /* 位置 = 一个会被拼上查找名去打开的目录：搜索链（命令里的目录 + 内建目录）与包含者所在目录 */
+    const mutableListings = new Map();
+    const locations = new Map();
+    const location = (raw) => {
+      if (!locations.has(raw)) {
+        locations.set(raw, (async () => {
+          const r = await real(raw);
+          const owner = ownerRoot(r);
+          const isFixed = Boolean(owner);
+          if (isFixed && !fixedDirStats.has(raw)) fixedDirStats.set(raw, statOf(raw));
+          const st = isFixed ? await fixedDirStats.get(raw) : await statOf(raw);
+          const exists = Boolean(st?.isDirectory());
+          if (!isFixed) watch(path.resolve(cwd, raw), st);
+          const memo = isFixed ? fixedListings : mutableListings;
+          if (!memo.has(raw)) {
+            if (!exists) {
+              memo.set(raw, Promise.resolve(new Set()));
+            } else if (isFixed) {
+              memo.set(raw, (async () => {
+                const store = await owner.store();
+                const dirKey = relKey(owner.real, r);
+                const cached = store && dirKey !== null ? store.getListing(dirKey, st.mtimeMs) : undefined;
+                if (cached !== undefined) return cached;
+                const { list, external } = await scanDir(raw, fixed);
+                if (list !== null && !external && store && dirKey !== null) store.setListing(dirKey, st.mtimeMs, [...list].sort());
+                return list;
+              })());
+            } else {
+              memo.set(raw, listDir(raw));
+            }
+          }
+          return { raw, real: r, fixed: isFixed, exists, list: await memo.get(raw) };
+        })());
       }
+      return locations.get(raw);
+    };
+    const chain = [];
+    const seen = new Set();
+    for (const raw of [...info.dirs.map((d) => d.raw), ...builtin]) {
+      if (seen.has(fold(raw))) continue;
+      seen.add(fold(raw));
+      chain.push(location(raw));
     }
-    await Promise.all(pairs.splice(0).map(({ n, loc, shape }) => probeAt(loc, n, shape)));
-  }
-  if (!ok) return identity(cmd);
+    const chainLocs = await Promise.all(chain);
+    if (chainLocs.some((l) => l.list === null)) return identity(cmd);
 
-  /* 拿掉：命令里来自不可变目录、存在、没有任何闭包名字（含 .. 的按拼出的路径问）、也没有预编译头的目录 */
-  const keys = [...names.keys()];
-  const needed = async (loc) => {
-    if (keys.some((k) => loc.list.has(k))) return true;
-    for (const f of loc.list) if (f.endsWith('.gch') || f.includes('.gch/')) return true;
-    return dottedHolders.has(loc.raw);
-  };
-  const needs = new Map();
-  let dropped = 0;
-  const byRaw = new Map(chainLocs.map((l) => [fold(l.raw), l]));
-  for (const d of info.dirs) {
-    const loc = byRaw.get(fold(d.raw));
-    if (!loc.fixed || !loc.exists) continue; // 可变目录不动；不存在的留给 GCC 照常忽略（-Wmissing-include-dirs 等诊断不变）
-    if (!needs.has(fold(loc.raw))) needs.set(fold(loc.raw), await needed(loc));
-    if (needs.get(fold(loc.raw))) continue;
-    for (const it of d.items) it.dropped = true;
-    dropped++;
-  }
-  if (!dropped) return identity(cmd);
+    /* 含 .. 的名字：Windows 按字面规范化路径（Win32 的语义），POSIX 从目录的实际路径往上；之后逐段在一层清单里找，不逐个目录试打开 */
+    /* 锚点 = 位置往上 up 层（同一位置、同一层数本计划内只算一次）；不可变锚点下的结论进程级记忆 */
+    const anchors = new Map();
+    const anchorOf = (loc, up) => {
+      const id = `${loc.raw}\n${up}`;
+      if (!anchors.has(id)) {
+        anchors.set(id, (async () => {
+          const base = isWin ? path.resolve(cwd, loc.raw) : loc.real;
+          if (!base) return null;
+          const anchor = path.resolve(base, ...Array(up).fill('..'));
+          return { anchor, fixed: fixed(await real(anchor)) };
+        })());
+      }
+      return anchors.get(id);
+    };
+    const dottedIn = async (a, shape) => {
+      if (!a) return false;
+      const target = a.anchor + path.sep + shape.rest.split('/').join(path.sep);
+      if (!a.fixed) {
+        const st = await statOf(target);
+        watch(target, st);
+        return Boolean(st?.isFile());
+      }
+      if (!fixedDotted.has(target)) {
+        fixedDotted.set(target, (async () => {
+          let dir = a.anchor;
+          for (const seg of shape.rest.split('/')) {
+            if (!fixedEntries.has(dir)) fixedEntries.set(dir, entriesOf(dir));
+            if (!(await fixedEntries.get(dir))?.has(fold(seg))) return false;
+            dir = path.join(dir, seg);
+          }
+          return Boolean((await statOf(target))?.isFile());
+        })());
+      }
+      return fixedDotted.get(target);
+    };
+    const dottedAt = async (loc, n, shape) => dottedIn(await anchorOf(loc, shape.up), shape);
+    /* 搜索链按锚点分组：几百个目录往上同样层数只落在几十个锚点上，含 .. 的名字每个锚点只问一次 */
+    const groups = new Map();
+    const groupsFor = (up) => {
+      if (!groups.has(up)) {
+        groups.set(up, Promise.all(chainLocs.map((loc) => anchorOf(loc, up))).then((as) => {
+          const byAnchor = new Map();
+          as.forEach((a, i) => { if (a) { if (!byAnchor.has(a.anchor)) byAnchor.set(a.anchor, { a, locs: [] }); byAnchor.get(a.anchor).locs.push(chainLocs[i]); } });
+          return [...byAnchor.values()];
+        }));
+      }
+      return groups.get(up);
+    };
+    const dottedHolders = new Set(); // 链上有含 .. 的闭包名字的目录
 
-  /* 改写：顶层参数直接去掉；@参数文件里有被拿掉的就写一份内容寻址的副本，放在原位置（GCC 相对 cwd 解析 @file） */
-  const scratch = path.resolve(cwd, scope.scratch);
-  const render = async (items) => {
-    const out = [];
-    for (const it of items) {
-      if (!it.items) { if (!it.dropped) out.push(it.value); continue; }
-      if (!flatten(it.items).some((x) => x.dropped)) { out.push(it.ref); continue; }
-      const inner = await render(it.items);
-      const text = inner && responseFileText(inner);
-      if (!text) return null;
-      const file = path.join(scratch, `${sha256(text).slice(0, 24)}.rsp`);
-      if (!(await statOf(file))?.isFile()) await writeFileAtomic(file, Buffer.from(text, 'latin1'));
-      /* 与 scratch 给出的写法相同：非 ASCII 构建目录时相对 cwd，否则绝对（固定工作目录下也保持绝对，不让旧 GCC 拼出超长路径） */
-      out.push(`@${absolute(scope.scratch) ? file : path.relative(cwd, file).split(path.sep).join('/')}`);
+    /* 闭包：同一实际文件从不同目录到达时按（文件, 所在目录）各算一次——引号形式先找各自的所在目录 */
+    const names = new Map(); // 普通名字的键 → 原写法
+    const dotted = new Map(); // 含 .. 的名字 → 形状
+    const usedLocations = new Map();
+    const visited = new Set();
+    const scanned = new Map();
+    let work = [];
+    let ok = true;
+    const absolutes = [];
+    const fresh = [];
+    /* 名字登记：新名字之后要在整条搜索链里找；每个名字只展开一次 */
+    const addName = (n) => {
+      if (nonAscii(n)) { ok = false; return null; }
+      if (absolute(n)) { absolutes.push(n); return null; }
+      const shape = shapeOf(n);
+      if (!shape) { ok = false; return null; }
+      if (shape.key !== undefined) { if (!names.has(shape.key)) { names.set(shape.key, n); fresh.push(n); } }
+      else if (!dotted.has(n)) { dotted.set(n, shape); fresh.push(n); }
+      return shape;
+    };
+    const probeAt = async (loc, n, shape) => {
+      if (shape.key !== undefined ? loc.list.has(shape.key) : await dottedAt(loc, n, shape)) work.push(`${loc.raw}/${n}`);
+    };
+    const visit = async (p) => {
+      let known = fixedFiles.get(p);
+      if (!known || !fixed(known.file) || !fixed(known.dir)) {
+        const st = await statOf(p);
+        if (!st?.isFile()) return [];
+        const [file, dir] = await Promise.all([real(p), real(path.dirname(p))]);
+        if (!file || !dir) { ok = false; return []; }
+        known = { file, dir, size: st.size, mtimeMs: st.mtimeMs };
+        if (fixed(file) && fixed(dir)) fixedFiles.set(p, known);
+        else if (!fixed(file)) watch(file, st);
+      }
+      const id = `${fold(known.file)}\n${fold(known.dir)}`;
+      if (visited.has(id)) return [];
+      visited.add(id);
+      if (!scanned.has(known.file)) {
+        const owner = ownerRoot(known.file);
+        if (owner) {
+          if (!fixedNames.has(known.file)) {
+            const pending = (async () => {
+              const store = await owner.store();
+              const fileKey = relKey(owner.real, known.file);
+              const cached = store && fileKey !== null ? store.getNames(fileKey, known.size, known.mtimeMs) : undefined;
+              if (cached !== undefined) return cached;
+              const res = await readNames(p);
+              if (!res.ok) { fixedNames.delete(known.file); return null; }
+              if (store && fileKey !== null) store.setNames(fileKey, known.size, known.mtimeMs, res.names);
+              return res.names;
+            })();
+            fixedNames.set(known.file, pending);
+          }
+          scanned.set(known.file, fixedNames.get(known.file));
+        } else {
+          scanned.set(known.file, namesIn(p));
+        }
+      }
+      const found = await scanned.get(known.file);
+      if (found === null) { ok = false; return []; }
+      const loc = await location(path.dirname(p));
+      if (loc.list === null) { ok = false; return []; }
+      if (!loc.fixed) usedLocations.set(loc.raw, loc);
+      return found.map((n) => ({ n, loc }));
+    };
+
+    /* 起点：源文件；-include / -imacros 的相对名字先找 cwd（再走搜索链）；GCC 在 glibc 目标上隐式预包含的 stdc-predef.h 只走搜索链 */
+    absolutes.push(path.resolve(cwd, scope.source));
+    for (const n of info.forced) if (!absolute(n)) absolutes.push(path.resolve(cwd, n));
+    for (const n of [...info.forced, 'stdc-predef.h']) addName(n);
+    for (const loc of chainLocs) if (!loc.fixed) usedLocations.set(loc.raw, loc);
+    const pairs = [];
+    while (ok && (work.length || fresh.length || pairs.length || absolutes.length)) {
+      if (signal?.aborted) return identity(cmd);
+      for (const p of absolutes.splice(0)) {
+        const st = await statOf(p);
+        const r = st ? await real(p) : null;
+        if (!fixed(r)) watch(r ?? path.resolve(cwd, p), st);
+        if (st?.isFile()) work.push(p);
+      }
+      const batch = work; work = [];
+      for (const found of await Promise.all(batch.map(visit))) {
+        for (const { n, loc } of found) { const shape = addName(n); if (shape) pairs.push({ n, loc, shape }); }
+      }
+      if (!ok) break;
+      for (const n of fresh.splice(0)) {
+        const shape = shapeOf(n);
+        if (shape.key !== undefined) { for (const loc of chainLocs) if (loc.list.has(shape.key)) work.push(`${loc.raw}/${n}`); continue; }
+        for (const { a, locs } of await groupsFor(shape.up)) {
+          if (!(await dottedIn(a, shape))) continue;
+          for (const loc of locs) { dottedHolders.add(loc.raw); work.push(`${loc.raw}/${n}`); }
+        }
+      }
+      await Promise.all(pairs.splice(0).map(({ n, loc, shape }) => probeAt(loc, n, shape)));
     }
-    return out;
-  };
-  const rendered = await render(tree);
-  if (!rendered) return identity(cmd);
+    if (!ok) return identity(cmd);
 
-  /* 运行后核对：可变文件的 stat、可变目录里闭包名字的存在性（重新列目录） */
-  const presence = (lists) => JSON.stringify(lists.map((l) => (l === null ? null : keys.filter((k) => l.has(k)))));
-  const mutable = [...usedLocations.values()];
-  const before = presence(mutable.map((l) => l.list));
-  const stale = async () => {
-    for (const [file, stamp] of watched) if (stampOf(await statOf(file)) !== stamp) return true;
-    return presence(await Promise.all(mutable.map((l) => (l.exists ? listDir(l.raw) : Promise.resolve(new Set()))))) !== before;
-  };
-  return { argv: [cmd.argv[0], ...rendered], chain: chainLocs.length, dropped, stale };
+    /* 拿掉：命令里来自不可变目录、存在、没有任何闭包名字（含 .. 的按拼出的路径问）、也没有预编译头的目录 */
+    const keys = [...names.keys()];
+    const needed = async (loc) => {
+      if (keys.some((k) => loc.list.has(k))) return true;
+      for (const f of loc.list) if (f.endsWith('.gch') || f.includes('.gch/')) return true;
+      return dottedHolders.has(loc.raw);
+    };
+    const needs = new Map();
+    let dropped = 0;
+    const byRaw = new Map(chainLocs.map((l) => [fold(l.raw), l]));
+    for (const d of info.dirs) {
+      const loc = byRaw.get(fold(d.raw));
+      if (!loc.fixed || !loc.exists) continue; // 可变目录不动；不存在的留给 GCC 照常忽略（-Wmissing-include-dirs 等诊断不变）
+      if (!needs.has(fold(loc.raw))) needs.set(fold(loc.raw), await needed(loc));
+      if (needs.get(fold(loc.raw))) continue;
+      for (const it of d.items) it.dropped = true;
+      dropped++;
+    }
+    if (!dropped) return identity(cmd);
+
+    /* 改写：顶层参数直接去掉；@参数文件里有被拿掉的就写一份内容寻址的副本，放在原位置（GCC 相对 cwd 解析 @file） */
+    const scratch = path.resolve(cwd, scope.scratch);
+    const render = async (items) => {
+      const out = [];
+      for (const it of items) {
+        if (!it.items) { if (!it.dropped) out.push(it.value); continue; }
+        if (!flatten(it.items).some((x) => x.dropped)) { out.push(it.ref); continue; }
+        const inner = await render(it.items);
+        const text = inner && responseFileText(inner);
+        if (!text) return null;
+        const file = path.join(scratch, `${sha256(text).slice(0, 24)}.rsp`);
+        if (!(await statOf(file))?.isFile()) await writeFileAtomic(file, Buffer.from(text, 'latin1'));
+        /* 与 scratch 给出的写法相同：非 ASCII 构建目录时相对 cwd，否则绝对（固定工作目录下也保持绝对，不让旧 GCC 拼出超长路径） */
+        out.push(`@${absolute(scope.scratch) ? file : path.relative(cwd, file).split(path.sep).join('/')}`);
+      }
+      return out;
+    };
+    const rendered = await render(tree);
+    if (!rendered) return identity(cmd);
+
+    /* 运行后核对：可变文件的 stat、可变目录里闭包名字的存在性（重新列目录） */
+    const presence = (lists) => JSON.stringify(lists.map((l) => (l === null ? null : keys.filter((k) => l.has(k)))));
+    const mutable = [...usedLocations.values()];
+    const before = presence(mutable.map((l) => l.list));
+    const stale = async () => {
+      for (const [file, stamp] of watched) if (stampOf(await statOf(file)) !== stamp) return true;
+      return presence(await Promise.all(mutable.map((l) => (l.exists ? listDir(l.raw) : Promise.resolve(new Set()))))) !== before;
+    };
+    return { argv: [cmd.argv[0], ...rendered], chain: chainLocs.length, dropped, stale };
+  } finally {
+    await flushStores();
+  }
 }
 
 /**

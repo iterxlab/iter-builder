@@ -70,7 +70,7 @@ export async function collectGarbage(ctx, { all = false, scope } = {}) {
   }
   const d = dirs(ctx.env);
   const targets = [...(await staleStaging(d.packages)), ...(await staleStaging(d.libraries, 2)), ...(await supersededTools(ctx, d.packages))];
-  if (all) targets.push(path.join(d.cache, 'core'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
+  if (all) targets.push(path.join(d.cache, 'core'), path.join(d.cache, 'search-index'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
   targets.push(...(await staleEvictions(d.cache)), ...(await staleUseMarkers(d.cache)));
   let freedBytes = 0;
   for (const t of targets) { freedBytes += await sizeOf(t); await rmrf(t); }

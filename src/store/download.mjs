@@ -3,7 +3,8 @@
  * [OUTPUT]: 对外提供 download({url, checksum, size, fileName}, {env, log, fetch, signal}) → 本地归档路径、parseChecksum、
  *           exportMirror（导出内容寻址镜像树 sha256/<hex>/<文件名> 与索引快照 indexes/，附 manifest.json）。
  * [POS]: store 的字节层；按校验和内容寻址落盘，依次尝试镜像候选（core/mirror）再回退官方源，Range 断点续传，
- *        校验通过才提升为正式文件，已存在直接复用（离线安全）。调用方取消（ctx.signal）与 30 分钟超时合并成请求的 signal；取消即删 .part、释放锁、抛 ABORTED。
+ *        整文件下载在流式落盘的同时计算校验和（省掉二次全量读盘；断点续传与 416 仍走 hashFile 复验），校验通过才提升为正式文件，已存在直接复用（离线安全）。
+ *        调用方取消（ctx.signal）与 30 分钟超时合并成请求的 signal；取消即删 .part、释放锁、抛 ABORTED。
  *        .part 只按校验和归属（同一份字节，换源接着续）：网络失败保留，下次调用（含进程重启后）从断点继续；只有校验不符才作废。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -11,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { dirs } from '../core/config.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
@@ -46,17 +47,27 @@ async function fetchRange(fetchImpl, url, offset, signal) {
   return { res, append: offset > 0 && res.status === 206 };
 }
 
-async function fetchTo(fetchImpl, item, url, part, log, cancel) {
+async function fetchTo(fetchImpl, item, url, part, algo, log, cancel) {
   const signal = anySignal([cancel, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]);
   const have = await fs.stat(part).then((s) => s.size, () => 0);
   const { res, append, done } = await fetchRange(fetchImpl, url, have, signal);
-  if (done) return;
+  if (done) return null;
   const total = Number(res.headers.get('content-length') || 0) + (append ? have : 0);
   let got = append ? have : 0;
-  const body = Readable.fromWeb(res.body);
-  body.on('data', (c) => { got += c.length; log.progress(item.fileName, got, total || item.size); });
-  await pipeline(body, createWriteStream(part, { flags: append ? 'a' : 'w' }), { signal });
+  /* 整文件下载（!append）：落盘同时流式计算哈希，省掉下载后的二次全量读盘；断点续传（append）走 hashFile 全量复验 */
+  const hash = !append ? createHash(algo) : null;
+  const body = res.body ? Readable.fromWeb(res.body) : Readable.from([]);
+  const tap = new Transform({
+    transform(chunk, _enc, cb) {
+      got += chunk.length;
+      hash?.update(chunk);
+      log.progress(item.fileName, got, total || item.size);
+      cb(null, chunk);
+    },
+  });
+  await pipeline(body, tap, createWriteStream(part, { flags: append ? 'a' : 'w' }), { signal });
   log.done();
+  return hash ? hash.digest('hex') : null;
 }
 
 /**
@@ -79,8 +90,8 @@ export async function download(item, { env = process.env, log, fetch: fetchImpl 
     for (const url of candidates(item.url, { env, algo, hex, fileName: item.fileName })) {
       log.step(`download ${item.fileName}${url === item.url ? '' : ` (mirror ${new URL(url).host})`}`);
       try {
-        await fetchWithRetry(fetchImpl, item, url, part, log, signal);
-        const actual = await hashFile(part, algo);
+        const streamed = await fetchWithRetry(fetchImpl, item, url, part, algo, log, signal);
+        const actual = streamed ?? await hashFile(part, algo);
         if (actual === hex) { await renameRetry(part, dest); return dest; }
         await fs.rm(part, { force: true });
         errors.push(`${new URL(url).host}: ${algo} mismatch (${actual.slice(0, 12)}…)`);
@@ -98,9 +109,9 @@ export async function download(item, { env = process.env, log, fetch: fetchImpl 
   }, { signal });
 }
 
-async function fetchWithRetry(fetchImpl, item, url, part, log, signal) {
+async function fetchWithRetry(fetchImpl, item, url, part, algo, log, signal) {
   for (let attempt = 1; ; attempt++) {
-    try { return await fetchTo(fetchImpl, item, url, part, log, signal); }
+    try { return await fetchTo(fetchImpl, item, url, part, algo, log, signal); }
     catch (e) { if (signal?.aborted || attempt >= 3 || /HTTP 4\d\d/.test(e.message)) throw e; log.info(`  retry ${attempt}: ${e.message}`); }
   }
 }
