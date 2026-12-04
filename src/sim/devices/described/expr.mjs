@@ -9,7 +9,7 @@
 
 const HEX = /^0x[0-9a-f]+$/i;
 /* 引用：命名空间.名字[.名字]，或几个不带命名空间的上下文名 */
-const REF = /^(?:(?:q|p|r|l|c|w|f|run|reset|pin)\.[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)?|cmd|arg|v|now|last)$/;
+const REF = /^(?:(?:q|p|r|l|c|w|f|run|reset|gate|pin)\.[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)?|cmd|arg|v|now|last)$/;
 
 export const isRef = (text) => typeof text === 'string' && REF.test(text);
 
@@ -77,7 +77,7 @@ export function refsOf(expr, out = []) {
 /** 表达式形状问题（未知算子、不是表达式的值）；没有问题返回 []。 */
 export function shapeProblems(expr, where) {
   if (expr === null || typeof expr === 'number' || typeof expr === 'boolean' || isLit(expr)) return [];
-  if (typeof expr === 'string') return HEX.test(expr) || isRef(expr) ? [] : [`${where}: "${expr}" is neither a 0x.. number nor a reference (q./p./r./l./c./w./f./run./reset. names, cmd, arg, v, now, last)`];
+  if (typeof expr === 'string') return HEX.test(expr) || isRef(expr) ? [] : [`${where}: "${expr}" is neither a 0x.. number nor a reference (q./p./r./l./c./w./f./run./reset./gate./pin. names, cmd, arg, v, now, last)`];
   if (!Array.isArray(expr) || !expr.length) return [`${where}: ${JSON.stringify(expr)} is not an expression`];
   const problems = shapeProblems(expr[0], where);
   for (const step of expr.slice(1)) {

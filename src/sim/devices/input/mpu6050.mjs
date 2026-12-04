@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ../define 的 address、num，core/errors 的 fail、EXIT。
- * [OUTPUT]: 对外提供 mpu6050、mpu6500、mpu9250、icm20689（InvenSense / TDK 六轴加速度计 + 陀螺仪，I2C）设备定义。
+ * [OUTPUT]: 对外提供 mpu6050、mpu6500、mpu9250、icm20689（InvenSense / TDK 六轴加速度计 + 陀螺仪，I2C）与 mpu6500Spi（MPU-6500 四线 SPI，模式 0/3）设备定义。
  * [POS]: sim/devices/input 的 I2C 寄存器传感器；三种型号共用一个寄存器引擎，差异全在芯片表。依据：
  *        MPU-6050：RM-MPU-6000A-00 Rev 4.2（2013-08-19）第 3、4 章，PS-MPU-6000A-00 Rev 3.2（6.1/6.2 灵敏度、6.3 温度、9.2/9.3 I2C）；
  *        MPU-6500/MPU-9250：RM-MPU-9250A-00 Rev 1.4（加速度计与陀螺仪寄存器，即 MPU-6500 那一套），PS-MPU-6500A-01 Rev 1.0 与 PS-MPU-9250A-01 Rev 1.0（灵敏度、温度 333.87 LSB/°C、21 °C 时 0 LSB），
@@ -23,7 +23,7 @@
  *        不建模：DMP（手册未公开）、FIFO（计数恒 0，FIFO_R_W 读 0）、辅助 I2C 主机与 EXT_SENS_DATA（读 0）、MPU-9250 内的 AK8963 磁力计（总线上没有 0x0C）、
  *        自检响应、DLPF 的频响与群延迟（阶跃在下一次采样完整出现）、加速度计自身 1 kHz 采样相位、上电 30/100 ms 启动时间与零偏稳定（上电即可读写）、
  *        6500/9250 的用户偏置寄存器（XG_OFFSET、XA_OFFSET 只存不参与输出：手册文字写“减去”、公式未给符号）、I2C_IF_DIS（只有 I2C 接线）、运动/自由落体/WOM 中断。
- *        表外（保留、未公开）地址写入忽略、读 0。set 改加速度（g）、角速度（°/s）、温度（°C），取值与参数同一规格，非法值按用法错误失败。
+ *        表外（保留、未公开）地址写入忽略、读 0。MPU-6500 SPI（PS-MPU-6500A-01 §7.4）：模式 0/3，头字节 bit7 = R/W（1 读），bits[6:0] = 地址，自动递增，CS 有效期间冻结数据副本。set 改加速度（g）、角速度（°/s）、温度（°C），取值与参数同一规格，非法值按用法错误失败。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { fail, EXIT } from '../../../core/errors.mjs';
@@ -106,169 +106,165 @@ const SCENE = {
 
 const code = (value) => Math.min(32767, Math.max(-32768, Math.round(value))) + 0; /* +0 把 -0 归成 0，state() 与 expect 比对才一致 */
 
-const define = (type) => ({
-  type, ...(CHIPS[type].chips ? { chips: CHIPS[type].chips } : {}), needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['int'], actions: ['set'],
-  observations: observe({number: 'ax ay az gx gy gz temperature rateHz accelRange gyroRange intStatus samples reads unmodeled', string: 'mode', object: 'raw'}, {ax: 'g', ay: 'g', az: 'g', gx: '°/s', gy: '°/s', gz: '°/s', temperature: '°C', rateHz: 'Hz', accelRange: 'g', gyroRange: '°/s'}),
-  params: { address: ad0Address, ...SCENE },
-  setParams: inputs(SCENE, {
-    ...Object.fromEntries(AXES.flatMap((axis) => [[`a${axis}`, ['g', `Acceleration along ${axis.toUpperCase()}.`]], [`g${axis}`, ['°/s', `Angular rate around ${axis.toUpperCase()}.`]]])),
-    temperature: ['°C', 'Die temperature.'],
-  }),
-  create(io) {
-    const chip = CHIPS[type];
-    const scene = Object.fromEntries(Object.keys(SCENE).map((k) => [k, io.params[k]]));
-    const regs = new Uint8Array(256);
-    const internal = new Array(7).fill(0); let user = internal.slice();
-    let pointer = 0; let expectReg = true; let busy = false; let readData = false;
-    let run = null; let current = null; let taken = 0; let status = 0;
-    let samples = 0; let reads = 0; let unmodeled = 0;
-    let intActive = false; let intDriven; let intTimer = null; let pulseTimer = null;
+const OBSERVATIONS = observe({ number: 'ax ay az gx gy gz temperature rateHz accelRange gyroRange intStatus samples reads unmodeled', string: 'mode', object: 'raw' }, { ax: 'g', ay: 'g', az: 'g', gx: '°/s', gy: '°/s', gz: '°/s', temperature: '°C', rateHz: 'Hz', accelRange: 'g', gyroRange: '°/s' });
+const SET_PARAMS = inputs(SCENE, {
+  ...Object.fromEntries(AXES.flatMap((axis) => [[`a${axis}`, ['g', `Acceleration along ${axis.toUpperCase()}.`]], [`g${axis}`, ['°/s', `Angular rate around ${axis.toUpperCase()}.`]]])),
+  temperature: ['°C', 'Die temperature.'],
+});
 
-    const timing = () => {
-      const p1 = regs[PWR_MGMT_1];
-      if (p1 & SLEEP) return { mode: 'sleep', hz: null };
-      if ((p1 & 7) === 7) return { mode: 'stopped', hz: null };
-      /* 低功耗循环语义与芯片表不符的型号（ICM-20689）：不采样，由 retime 计 unmodeled */
-      if (!chip.cycle && (p1 & CYCLE || (chip.gyroCycle && regs[chip.gyroCycle.reg] & chip.gyroCycle.bit))) return { mode: 'low-power', hz: null };
-      if (p1 & CYCLE && !(p1 & chip.cycle.blockedBy)) {
-        const { reg, shift, mask: m, hz, needsAccel } = chip.cycle;
-        const accelOff = (regs[PWR_MGMT_2] & 0x38) === 0x38;
-        return { mode: 'cycle', hz: needsAccel && accelOff ? null : hz[(regs[reg] >> shift) & m] ?? null };
-      }
-      if (chip.bypassHz && regs[GYRO_CONFIG] & 3) return { mode: 'normal', hz: chip.bypassHz };
-      const dlpf = regs[CONFIG] & 7;
-      const divided = !chip.dividerNeedsDlpf || (dlpf > 0 && dlpf < 7);
-      return { mode: 'normal', hz: DLPF_HZ[dlpf] / (divided ? 1 + regs[SMPLRT_DIV] : 1) };
-    };
+function createMpuCore(io, type, baseType) {
+  const chip = CHIPS[baseType];
+  const scene = Object.fromEntries(Object.keys(SCENE).map((k) => [k, io.params[k]]));
+  const regs = new Uint8Array(256);
+  const internal = new Array(7).fill(0); let user = internal.slice();
+  let busy = false; let readData = false;
+  let run = null; let current = null; let taken = 0; let status = 0;
+  let samples = 0; let reads = 0; let unmodeled = 0;
+  let intActive = false; let intDriven; let intTimer = null; let pulseTimer = null;
 
-    /* 一个采样时刻：只写活动的传感器；EXT_SYNC_SET 选中的字最低位换成 FSYNC（接地 = 0） */
-    const sample = () => {
-      const p1 = regs[PWR_MGMT_1]; const p2 = regs[PWR_MGMT_2];
-      const afs = (regs[ACCEL_CONFIG] >> 3) & 3; const gfs = (regs[GYRO_CONFIG] >> 3) & 3;
-      const fsync = FSYNC_WORD[(regs[CONFIG] >> 3) & 7];
-      const put = (i, value) => { internal[i] = fsync === i ? code(value) & ~1 : code(value); };
-      AXES.forEach((axis, i) => {
-        if (!(p2 & (0x20 >> i))) put(i, scene[`a${axis}`] * ACCEL_LSB[afs]);
-        if (!(p2 & (0x04 >> i)) && !(p1 & chip.gyroStandby)) put(4 + i, scene[`g${axis}`] * GYRO_LSB[gfs]);
-      });
-      if (!(p1 & TEMP_OFF)) put(3, (scene.temperature - chip.tempZeroC) * chip.tempLsbPerC);
-    };
+  const timing = () => {
+    const p1 = regs[PWR_MGMT_1];
+    if (p1 & SLEEP) return { mode: 'sleep', hz: null };
+    if ((p1 & 7) === 7) return { mode: 'stopped', hz: null };
+    /* 低功耗循环语义与芯片表不符的型号（ICM-20689）：不采样，由 retime 计 unmodeled */
+    if (!chip.cycle && (p1 & CYCLE || (chip.gyroCycle && regs[chip.gyroCycle.reg] & chip.gyroCycle.bit))) return { mode: 'low-power', hz: null };
+    if (p1 & CYCLE && !(p1 & chip.cycle.blockedBy)) {
+      const { reg, shift, mask: m, hz, needsAccel } = chip.cycle;
+      const accelOff = (regs[PWR_MGMT_2] & 0x38) === 0x38;
+      return { mode: 'cycle', hz: needsAccel && accelOff ? null : hz[(regs[reg] >> shift) & m] ?? null };
+    }
+    if (chip.bypassHz && regs[GYRO_CONFIG] & 3) return { mode: 'normal', hz: chip.bypassHz };
+    const dlpf = regs[CONFIG] & 7;
+    const divided = !chip.dividerNeedsDlpf || (dlpf > 0 && dlpf < 7);
+    return { mode: 'normal', hz: DLPF_HZ[dlpf] / (divided ? 1 + regs[SMPLRT_DIV] : 1) };
+  };
 
-    /* 惰性结算：自上次结算以来落在网格上的采样时刻只取最后一个；物理量与配置在两次结算之间不变（每次改动前先结算） */
-    const sync = () => {
-      if (!run) return;
-      const n = Math.floor((io.nowUs() - run.anchor + EPS_US) / run.period);
-      if (n <= taken) return;
-      samples += n - taken; taken = n;
-      sample();
-      if (!chip.readyNeedsEnable || regs[INT_ENABLE] & DATA_RDY) status |= DATA_RDY;
-    };
-
-    /* ---------------- INT 脚 ---------------- */
-    const driveInt = () => {
-      if (!io.has('int')) return;
-      const cfg = regs[INT_PIN_CFG];
-      const level = intActive !== Boolean(cfg & 0x80) ? 1 : 0;
-      const out = cfg & 0x40 ? (level ? null : 0) : level;
-      if (out !== intDriven) { intDriven = out; io.drive('int', out); }
-    };
-    const latched = () => Boolean(regs[INT_PIN_CFG] & 0x20);
-    const refreshInt = () => { if (latched()) intActive = Boolean(status & regs[INT_ENABLE] & DATA_RDY); driveInt(); };
-    const fire = () => {
-      if (latched()) return refreshInt();
-      intActive = true; driveInt();
-      pulseTimer?.();
-      pulseTimer = io.after(PULSE_US, () => { pulseTimer = null; intActive = false; driveInt(); });
-    };
-    /* 只有接了 int 且使能数据就绪时才按网格排下一个采样时刻 */
-    const armInt = () => {
-      intTimer?.(); intTimer = null;
-      if (!io.has('int') || !run || !(regs[INT_ENABLE] & DATA_RDY)) return;
-      const due = run.anchor + (taken + 1) * run.period;
-      intTimer = io.after(Math.max(0, due - io.nowUs()), () => { intTimer = null; sync(); fire(); armInt(); });
-    };
-    const rearmInt = () => { pulseTimer?.(); pulseTimer = null; intActive = false; refreshInt(); armInt(); };
-    const clearStatus = () => { status = 0; if (latched()) refreshInt(); };
-
-    /* 采样率或模式变了（或刚复位）才重新锚定网格；量程变化只发 config 事件 */
-    const retime = (force = false) => {
-      const t = timing();
-      const key = { mode: t.mode, rateHz: t.hz, accelRange: ACCEL_RANGE[(regs[ACCEL_CONFIG] >> 3) & 3], gyroRange: GYRO_RANGE[(regs[GYRO_CONFIG] >> 3) & 3] };
-      const restart = force || !current || key.mode !== current.mode || key.rateHz !== current.rateHz;
-      if (current && Object.keys(key).some((k) => key[k] !== current[k])) io.emit('config', key);
-      if (key.mode === 'low-power' && current?.mode !== 'low-power') { unmodeled++; io.emit('unmodeled', { reason: 'low-power cycle mode (ACCEL_CYCLE / GYRO_CYCLE) is not modeled for this chip' }); }
-      current = key;
-      if (!restart) return;
-      run = t.hz ? { period: 1e6 / t.hz, anchor: io.nowUs() } : null;
-      taken = 0;
-      armInt();
-    };
-
-    const cancel = () => { intTimer?.(); pulseTimer?.(); intTimer = null; pulseTimer = null; };
-    const reset = () => {
-      cancel();
-      regs.fill(0); regs[PWR_MGMT_1] = chip.pwrMgmt1;
-      internal.fill(0); user = internal.slice();
-      status = 0; run = null; taken = 0; intActive = false;
-      retime(true); driveInt();
-    };
-    const powerUp = () => { current = null; pointer = 0; expectReg = true; busy = false; intDriven = undefined; reset(); };
-
-    const store = (reg, raw) => {
-      if (!chip.writable[reg]) return;
-      sync();
-      let value = raw;
-      if (reg === PWR_MGMT_1 && value & 0x80) return reset();
-      if (reg === USER_CTRL) { if (value & 1) internal.fill(0); value &= ~0x07; }
-      regs[reg] = value;
-      if (TIMING.has(reg)) retime();
-      if (reg === INT_PIN_CFG || reg === INT_ENABLE) rearmInt();
-    };
-    const load = (reg) => {
-      if (reg === INT_STATUS) { sync(); const v = status; clearStatus(); return v; }
-      if (reg >= DATA_FIRST && reg <= DATA_LAST) {
-        readData = true;
-        const word = user[(reg - DATA_FIRST) >> 1];
-        return (reg - DATA_FIRST) & 1 ? word & 0xff : (word >> 8) & 0xff;
-      }
-      if (reg === WHO_AM_I) return chip.whoAmI;
-      return chip.writable[reg] ? regs[reg] : 0;
-    };
-    const words = (list) => Object.fromEntries(WORDS.map((w, i) => [w, list[i]]));
-
-    /* 写首字节 = 寄存器地址；从写地址到 STOP 之间串口忙，用户可读的数据副本冻结 */
-    io.i2c(io.params.address, {
-      begin: (write) => {
-        if (write) expectReg = true;
-        if (write || !busy) { sync(); user = internal.slice(); }
-        busy = true; readData = false;
-      },
-      write(byte) {
-        if (expectReg) { pointer = byte; expectReg = false; return true; }
-        store(pointer, byte); pointer = (pointer + 1) & 0xff;
-        return true;
-      },
-      read() {
-        const byte = load(pointer); pointer = (pointer + 1) & 0xff;
-        if (regs[INT_PIN_CFG] & 0x10) { sync(); clearStatus(); }
-        return byte;
-      },
-      end: () => {
-        busy = false;
-        if (readData) { reads++; readData = false; io.emit('read', { raw: words(user), reads }); }
-      },
+  /* 一个采样时刻：只写活动的传感器；EXT_SYNC_SET 选中的字最低位换成 FSYNC（接地 = 0） */
+  const sample = () => {
+    const p1 = regs[PWR_MGMT_1]; const p2 = regs[PWR_MGMT_2];
+    const afs = (regs[ACCEL_CONFIG] >> 3) & 3; const gfs = (regs[GYRO_CONFIG] >> 3) & 3;
+    const fsync = FSYNC_WORD[(regs[CONFIG] >> 3) & 7];
+    const put = (i, value) => { internal[i] = fsync === i ? code(value) & ~1 : code(value); };
+    AXES.forEach((axis, i) => {
+      if (!(p2 & (0x20 >> i))) put(i, scene[`a${axis}`] * ACCEL_LSB[afs]);
+      if (!(p2 & (0x04 >> i)) && !(p1 & chip.gyroStandby)) put(4 + i, scene[`g${axis}`] * GYRO_LSB[gfs]);
     });
-    powerUp();
+    if (!(p1 & TEMP_OFF)) put(3, (scene.temperature - chip.tempZeroC) * chip.tempLsbPerC);
+  };
 
-    /* set 与参数同一规格：先全部校验再生效，非法值不进时间线 */
-    const quantity = (key, raw) => {
-      const spec = SCENE[key];
-      const value = spec.parse(raw);
-      if (!spec.check(value)) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (${type}): set ${key} = ${JSON.stringify(raw)} is invalid (${spec.hint})`, { exit: EXIT.USAGE });
-      return value;
-    };
+  /* 惰性结算：自上次结算以来落在网格上的采样时刻只取最后一个；物理量与配置在两次结算之间不变（每次改动前先结算） */
+  const sync = () => {
+    if (!run) return;
+    const n = Math.floor((io.nowUs() - run.anchor + EPS_US) / run.period);
+    if (n <= taken) return;
+    samples += n - taken; taken = n;
+    sample();
+    if (!chip.readyNeedsEnable || regs[INT_ENABLE] & DATA_RDY) status |= DATA_RDY;
+  };
 
-    return {
+  /* ---------------- INT 脚 ---------------- */
+  const driveInt = () => {
+    if (!io.has('int')) return;
+    const cfg = regs[INT_PIN_CFG];
+    const level = intActive !== Boolean(cfg & 0x80) ? 1 : 0;
+    const out = cfg & 0x40 ? (level ? null : 0) : level;
+    if (out !== intDriven) { intDriven = out; io.drive('int', out); }
+  };
+  const latched = () => Boolean(regs[INT_PIN_CFG] & 0x20);
+  const refreshInt = () => { if (latched()) intActive = Boolean(status & regs[INT_ENABLE] & DATA_RDY); driveInt(); };
+  const fire = () => {
+    if (latched()) return refreshInt();
+    intActive = true; driveInt();
+    pulseTimer?.();
+    pulseTimer = io.after(PULSE_US, () => { pulseTimer = null; intActive = false; driveInt(); });
+  };
+  /* 只有接了 int 且使能数据就绪时才按网格排下一个采样时刻 */
+  const armInt = () => {
+    intTimer?.(); intTimer = null;
+    if (!io.has('int') || !run || !(regs[INT_ENABLE] & DATA_RDY)) return;
+    const due = run.anchor + (taken + 1) * run.period;
+    intTimer = io.after(Math.max(0, due - io.nowUs()), () => { intTimer = null; sync(); fire(); armInt(); });
+  };
+  const rearmInt = () => { pulseTimer?.(); pulseTimer = null; intActive = false; refreshInt(); armInt(); };
+  const clearStatus = () => { status = 0; if (latched()) refreshInt(); };
+
+  /* 采样率或模式变了（或刚复位）才重新锚定网格；量程变化只发 config 事件 */
+  const retime = (force = false) => {
+    const t = timing();
+    const key = { mode: t.mode, rateHz: t.hz, accelRange: ACCEL_RANGE[(regs[ACCEL_CONFIG] >> 3) & 3], gyroRange: GYRO_RANGE[(regs[GYRO_CONFIG] >> 3) & 3] };
+    const restart = force || !current || key.mode !== current.mode || key.rateHz !== current.rateHz;
+    if (current && Object.keys(key).some((k) => key[k] !== current[k])) io.emit('config', key);
+    if (key.mode === 'low-power' && current?.mode !== 'low-power') { unmodeled++; io.emit('unmodeled', { reason: 'low-power cycle mode (ACCEL_CYCLE / GYRO_CYCLE) is not modeled for this chip' }); }
+    current = key;
+    if (!restart) return;
+    run = t.hz ? { period: 1e6 / t.hz, anchor: io.nowUs() } : null;
+    taken = 0;
+    armInt();
+  };
+
+  const cancel = () => { intTimer?.(); pulseTimer?.(); intTimer = null; pulseTimer = null; };
+  const reset = () => {
+    cancel();
+    regs.fill(0); regs[PWR_MGMT_1] = chip.pwrMgmt1;
+    internal.fill(0); user = internal.slice();
+    status = 0; run = null; taken = 0; intActive = false;
+    retime(true); driveInt();
+  };
+  const powerUp = () => { current = null; busy = false; intDriven = undefined; reset(); };
+
+  const store = (reg, raw) => {
+    if (!chip.writable[reg]) return;
+    sync();
+    let value = raw;
+    if (reg === PWR_MGMT_1 && value & 0x80) return reset();
+    if (reg === USER_CTRL) { if (value & 1) internal.fill(0); value &= ~0x07; }
+    regs[reg] = value;
+    if (TIMING.has(reg)) retime();
+    if (reg === INT_PIN_CFG || reg === INT_ENABLE) rearmInt();
+  };
+  const peek = (reg) => {
+    if (reg === INT_STATUS) { sync(); return status; }
+    if (reg >= DATA_FIRST && reg <= DATA_LAST) {
+      const word = user[(reg - DATA_FIRST) >> 1];
+      return (reg - DATA_FIRST) & 1 ? word & 0xff : (word >> 8) & 0xff;
+    }
+    if (reg === WHO_AM_I) return chip.whoAmI;
+    return chip.writable[reg] ? regs[reg] : 0;
+  };
+  const load = (reg) => {
+    if (reg === INT_STATUS) { sync(); const v = status; clearStatus(); return v; }
+    if (reg >= DATA_FIRST && reg <= DATA_LAST) {
+      readData = true;
+      const word = user[(reg - DATA_FIRST) >> 1];
+      return (reg - DATA_FIRST) & 1 ? word & 0xff : (word >> 8) & 0xff;
+    }
+    if (reg === WHO_AM_I) return chip.whoAmI;
+    return chip.writable[reg] ? regs[reg] : 0;
+  };
+  const words = (list) => Object.fromEntries(WORDS.map((w, i) => [w, list[i]]));
+  const beginTxn = (refresh) => {
+    if (refresh || !busy) { sync(); user = internal.slice(); }
+    busy = true; readData = false;
+  };
+  const afterRead = () => { if (regs[INT_PIN_CFG] & 0x10) { sync(); clearStatus(); } };
+  const endTxn = () => {
+    busy = false;
+    if (readData) { reads++; readData = false; io.emit('read', { raw: words(user), reads }); }
+  };
+  const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
+  powerUp();
+
+  /* set 与参数同一规格：先全部校验再生效，非法值不进时间线 */
+  const quantity = (key, raw) => {
+    const spec = SCENE[key];
+    const value = spec.parse(raw);
+    if (!spec.check(value)) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (${type}): set ${key} = ${JSON.stringify(raw)} is invalid (${spec.hint})`, { exit: EXIT.USAGE });
+    return value;
+  };
+
+  return {
+    store, load, peek, beginTxn, afterRead, endTxn, report,
+    device: {
       state: () => { sync(); return { ...scene, ...current, raw: words(internal), intStatus: status, samples, reads, unmodeled }; },
       power: (on) => { if (on) powerUp(); else { cancel(); run = null; busy = false; intDriven = undefined; } },
       actions: {
@@ -278,7 +274,72 @@ const define = (type) => ({
           Object.assign(scene, next);
         },
       },
-    };
+    },
+  };
+}
+
+const define = (type) => ({
+  type, ...(CHIPS[type].chips ? { chips: CHIPS[type].chips } : {}), needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['int'], actions: ['set'],
+  observations: OBSERVATIONS, params: { address: ad0Address, ...SCENE }, setParams: SET_PARAMS,
+  create(io) {
+    const core = createMpuCore(io, type, type);
+    let pointer = 0; let expectReg = true;
+    /* 写首字节 = 寄存器地址；从写地址到 STOP 之间串口忙，用户可读的数据副本冻结 */
+    io.i2c(io.params.address, {
+      begin: (write) => { if (write) expectReg = true; core.beginTxn(write); },
+      write(byte) {
+        if (expectReg) { pointer = byte; expectReg = false; return true; }
+        core.store(pointer, byte); pointer = (pointer + 1) & 0xff;
+        return true;
+      },
+      read() {
+        const byte = core.load(pointer); pointer = (pointer + 1) & 0xff;
+        core.afterRead();
+        return byte;
+      },
+      end: () => core.endTxn(),
+    });
+    const origPower = core.device.power;
+    return { ...core.device, power(on) { pointer = 0; expectReg = true; origPower(on); } };
+  },
+});
+
+const defineSpi = (type, baseType, chips) => ({
+  type, chips, needs: ['spi'], pins: ['mosi', 'sck', 'cs'], optionalPins: ['miso', 'int'], actions: ['set'],
+  observations: OBSERVATIONS, params: { ...SCENE }, setParams: SET_PARAMS,
+  create(io) {
+    const core = createMpuCore(io, type, baseType);
+    let selected = false; let expectHdr = true; let reading = false; let pointer = 0; let lost = false;
+    io.spi({
+      clock: { cpol: 'auto', cpha: 'cpol' },
+      select(on) {
+        selected = on; expectHdr = true; reading = false; lost = false;
+        if (on) core.beginTxn(true); else core.endTxn();
+      },
+      next() { return selected && !lost && !expectHdr && reading ? core.peek(pointer) : undefined; },
+      byte(b, mode) {
+        if (!selected || lost) return undefined;
+        if (mode !== null && mode !== 0 && mode !== 3) { lost = true; core.report(`SPI mode ${mode}; ${type} requires mode 0 or 3`, { mode }); return undefined; }
+        if (b === null && (expectHdr || !reading)) { lost = true; core.report(`no data on MOSI for ${type} SPI header or write`); return undefined; }
+        if (expectHdr) {
+          reading = (b & 0x80) !== 0;
+          pointer = b & 0x7f;
+          expectHdr = false;
+          return undefined;
+        }
+        if (reading) {
+          const byte = core.load(pointer);
+          pointer = (pointer + 1) & 0x7f;
+          core.afterRead();
+          return byte;
+        }
+        core.store(pointer, b);
+        pointer = (pointer + 1) & 0x7f;
+        return undefined;
+      },
+    });
+    const origPower = core.device.power;
+    return { ...core.device, power(on) { if (!on) { selected = false; expectHdr = true; reading = false; lost = false; } origPower(on); } };
   },
 });
 
@@ -286,3 +347,4 @@ export const mpu6050 = define('mpu6050');
 export const mpu6500 = define('mpu6500');
 export const mpu9250 = define('mpu9250');
 export const icm20689 = define('icm20689');
+export const mpu6500Spi = defineSpi('mpu6500-spi', 'mpu6500', ['MPU-6500', 'MPU6500']);
