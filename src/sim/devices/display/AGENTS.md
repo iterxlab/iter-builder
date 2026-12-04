@@ -11,7 +11,8 @@ epaper-ext.mjs: 多色 SPI 电子纸：uc8151（UC8151/IL0373 黑白红三色，
 mono-lcd.mjs: 单色点阵液晶：st7920（128x64 3 线串行同步协议 0xF8/0xFA，支持流式半字节对、DDRAM 文本、扩展 0x36 GDRAM 上下半屏映射与原生高有效 rs / 可选低有效 cs）与 uc1701（JLX12864G / UC1701 128x64 四线 SPI，132x8 页显存、0xA0+0xC8 正向、0xE2 软复位留 RAM）；均输出 mono1-msb-rows 标准 frame；导出 MONO_LCD_DEVICES。
 phase2-displays.mjs: Phase 2C 新增 12 款显示器汇总出口（PHASE2_DISPLAYS：st7796s、ili9225、ssd1327、ssd1327Spi、ssd1331、ssd1322、ch1115、ch1115Spi、uc8151、jd79667、st7920、uc1701）。
 ili9486.mjs: ILITEK ILI9486/ILI9486L 320x480 四线 SPI 彩屏（含可选 Waveshare 16 位移位桥 spi16），输出 rgb565be 帧事件。
-ht1621b.mjs: Holtek HT1621/HT1621B 三线段码液晶驱动（32x4 RAM、可选 RD 读回）。
+ht1621b.mjs: Holtek HT1621/HT1621B 及天微兼容型 TM1621/TM1621B 三线段码液晶驱动（32x4 RAM、可选 RD 读回）。
+ht16k33.mjs: Holtek HT16K33/HT16K33A/VK16K33 16×8 I2C LED 点阵/数码管驱动（0x70..0x77，Rev. 1.20）；系统振荡器 0x20/0x21、显示开关与闪烁 0x80..0x87（常亮/2/1/0.5 Hz）、亮度调光 0xE0..0xEF（0..15）、ROW/INT 0xA0..0xAF、键扫/INT 读指针与 16 字节显示 RAM 0x00..0x0F 自动递增读写，导出帧摘要 frameSha256、mono1-msb-rows 16×8 frame 观测与 display 发布状态。
 max7219.mjs: LED 驱动；级联就是一条移位寄存器，LOAD 上升沿每片锁存自己位置的 16 位；segments 事件每片带 on（显示测试越过关断）。
 tm1637.mjs: 四位（1..6 位）七段数码管驱动；两线 CLK/DIO 只看边沿次序（CLK 高时 DIO 下降开始、上升结束，上升沿采样低位先行，第 8 个下降沿拉低应答、第 9 个下降沿释放），AVR 与 ESP 替身同一套逻辑；命令（数据 / 地址 / 显示控制）按手册表，地址 C6H 起丢弃；模块接线是参数（digits 位数、points 冒号 / 小数点 / 不接、pullups 板载上拉随模块供电）；segments 事件带显存原值、开关、亮度与译出的 glyphs / text。
 tm1650.mjs: Titan Micro TM1650 V2.1；命令字节即 I2C 地址字节：48H 系统参数（亮度 / 七段 / 待机 / 开关）、68H..6EH 四位显存、0100_1XX1 读键码（P6 按下、行列码、初值 2EH）；只在开显示且非待机时扫键，七段模式 DP/KP 作按键标志；48H 之外的写命令与多余数据字节计 unmodeled。
