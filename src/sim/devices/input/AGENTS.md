@@ -68,6 +68,11 @@ gnss.mjs: GNSS 定位模块（NEO-6M、AT6558、AT6558R）；上电 1 s 热启�
 keypad.mjs: 无源薄膜矩阵键盘（4x4、4x3/3x4、1x4、自定义键位）；按下的键把行列线并成导通网，网内最强一档的源定电平并驱动其余没在输出的脚：直接输出（含 common 接死的 GND/VCC）> 经串联电阻的输出（series 选 rows 或 cols，如 Parallax 图 2 列线上的 1 kΩ）> 内部上下拉（弱传递），同一档两种电平如实报 short（驱动落定后才计数，一次冲突持续期间只计一次）；一次端口写入整批落定后才解算（McuPort.drivers），驱动在同一端口的两只脚之间交接时网里其余的脚不闪中间电平；扫描行或列、扫低或扫高、多键与鬼键都出自同一算式；press/release/hold/type 按标签操作；键是机械开关，掉电不松手：按着的键与 hold/type 的步骤（io.handAfter，没电也照时发生）都与供电无关，没电时不解算、不驱动，上电时按此刻按着的键重新解算。
 uart-peer.mjs: 通用串口对端（GPS、蓝牙透传……）；不解释协议，按波特率收发字节；send 内容 text/hex/bytes/data 四选一（validate 在调度前检查），收到的字节与行记在 state，serial 事件（rx 合并发布、tx 立即发），断电不收不发。 收到字节的记录 byteLog() 与 serialEvent() 导出给 uart/ 的透传模组共用（空中一侧同形）。
 touch.mjs: 三大触摸控制器（导出 xpt2046、ft6236、gt911 及 TOUCH_DEVICES）：xpt2046（SPI 电阻触摸，8 位控制字 0x90 Y / 0xD0 X / 0xB0 Z1 / 0xC0 Z2 返回 12 位 ADC，支持 24 时钟单次、16 时钟流水线与位翻转 SPI，可选低有效 penirq）、ft6236（I2C 0x38 电容触摸，0x02 TD_STATUS、0x03..0x06 X/Y 与事件标志、0xA3/0xA8 芯片与厂商 ID，可选低脉冲 int 与低复位 rst）、gt911（I2C 16 位大端 0x5D/0x14，0x8140 "911" ID、0x814E 状态字节与写 0 清缓冲、0x814F..0x8157 小端坐标，可选 int 与 rst 复位选址）；三者均支持标准 touch({x, y, pressure?} | {pressed}) 与 release 动作及严格参数校验。
+tca9548a.mjs: TI TCA9548A / NXP PCA9548A 8 通道 I2C 多路复用开关（0x70..0x77，SCPS207G / Rev. 6）；单字节控制寄存器写入与回读（多字节写保留末字节），可选低有效 rst 异步清零并不应答 I2C；导出 mask / channels / reset 发布状态。
+hc165.mjs: 74HC165 / 74HCT165 / CD74HC165 8 位并入串出移位寄存器（TI SCLS116G / Nexperia Rev. 6）；shld 低电平异步装入（已接线 d0..d7 覆盖配置/set 的 inputs 字节），shld 高电平时由内部 CLK|CLK_INH 或门上升沿移出至 qh/qhn，支持 clkinh 禁止、count=1..32 内部级联及外部 ser 逐沿级联；导出 inputs / qh / loading / inhibited 发布状态。
+mcp3008.mjs: Microchip MCP3008 / MCP3004 / MCP3208 / MCP3204 SPI 10/12 位多通道 ADC（DS21295D / DS21298E，chipsBy 按 chip 导出 4 型号）；逐位 SPI 状态机支持任意起始位对齐、Mode 0/3 硬件 SPI 与软件位翻转 SPI、SGL/DIFF 单端/伪差分、4 通道忽略 D2、Null 位 + MSB 输出 + LSB 镜像重复；vref 与 ch0..ch7 可经 set 调整，导出 adc 发布遥测。
+pcf8591.mjs: NXP PCF8591 8 位 4 路 ADC + 1 路 DAC（I2C 0x48..0x4F，Rev. 7）；控制字节决定模拟输出使能、四种输入模式（四单端 / 三差分 / 混合 / 两差分）、自动递增与通道号，严格建模上电 0x80 与通道切换滞后一字节的流水线读回、8 位无符号/补码量化及 DAC aout 输出；导出 converter 发布状态与 ain0..ain3/vref 可调物理量。
+hlw8012.mjs: HLW8012 / BL0937 交流功率/电压/电流脉冲频率计量芯片（chipsBy 按 chip 导出 HLW8012 与 BL0937）；cf 持续输出与 activePower 线性对应的 50% 方波，sel 切换 cf1 输出与 voltage（高）或 current（低）线性对应的频率，边沿排在绝对时间网格上无漂移，物理量 set 阶跃平滑重定时；导出 meter 发布遥测。
 
 [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 

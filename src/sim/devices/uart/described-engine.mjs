@@ -3,11 +3,11 @@
  * [OUTPUT]: 对外提供 FIELD_TYPES、CHECKSUM_KINDS、computeChecksum(kind, bytes)、encodeField(value, spec)、decodeField(bytes, offset, spec)、compileUartDescriptor(raw)、describedUartDevice(descriptor) 与内联通用设备 uartSensor（type: 'uart-sensor'）。
  * [POS]: sim/devices/uart 的纯数据驱动声明式 UART 协议引擎（仿照 devices/described/engine.mjs 理念）：
  *        - 帧解析：支持魔数帧头对齐、定长帧、长度字节变长帧（u8/u16le/u16be）、帧尾核对、Modbus RTU t3.5 帧界；
- *        - 校验和：sum8、negSum8（补码和）、xor8、modbusCrc16（低字节在前）；校验错误可配置计 badFrames 或同时计 unmodeled；
+ *        - 校验和：sum8、negSum8（补码和）、invSum8（反码累加，可选 seed / seedRxByte / seedRxBytes）、xor8、modbusCrc16（低字节在前）；校验错误可配置计 badFrames 或同时计 unmodeled；
  *        - 指令表与 Modbus 寄存器表：按前缀/命令码/匹配字节分发请求帧、解码参数、执行纯数据状态更新与范围检查、按 replyPort 安静规则回复响应帧；
  *          Modbus 模式支持 0x03 读保持寄存器 / 0x04 读输入寄存器 / 0x06 写单寄存器、异常码 01/02/03 与自定义功能码；
  *        - 周期上报：按上电绝对网格定时发出编码帧，可受状态条件门控（active / qa 模式切换）；
- *        - 多物理量编解码：u8 / u16be / u16le / i16be / i16le / u32be / u32le / u32cdab / f32be / f32le，支持 scale / offset / clamp；
+ *        - 多物理量编解码：u8 / u16be / u16le / i16be / i16le / u24le / i24le / u32be / u32le / u32cdab / f32be / f32le，支持 scale / offset / clamp；
  *        - 芯片/型号差异全部在描述数据里（models + chipsBy），引擎本身无任何芯片分支。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -21,13 +21,15 @@ const TYPE_NAME = /^[a-z0-9][a-z0-9-]*$/;
 const RESERVED_PARAMS = new Set(['baud', 'model', 'address', 'intervalMs', 'mode', 'descriptor', 'values']);
 const I2C_PROTOCOLS = new Set(['command', 'register', 'stream']);
 
-export const CHECKSUM_KINDS = Object.freeze(['sum8', 'negSum8', 'xor8', 'modbusCrc16']);
+export const CHECKSUM_KINDS = Object.freeze(['sum8', 'negSum8', 'invSum8', 'xor8', 'modbusCrc16']);
 export const FIELD_TYPES = Object.freeze({
   u8: { bytes: 1, min: 0, max: 0xff, float: false },
   u16be: { bytes: 2, min: 0, max: 0xffff, float: false },
   u16le: { bytes: 2, min: 0, max: 0xffff, float: false },
   i16be: { bytes: 2, min: -0x8000, max: 0x7fff, float: false },
   i16le: { bytes: 2, min: -0x8000, max: 0x7fff, float: false },
+  u24le: { bytes: 3, min: 0, max: 0xffffff, float: false },
+  i24le: { bytes: 3, min: -0x800000, max: 0x7fffff, float: false },
   u32be: { bytes: 4, min: 0, max: 0xffffffff, float: false },
   u32le: { bytes: 4, min: 0, max: 0xffffffff, float: false },
   u32cdab: { bytes: 4, min: 0, max: 0xffffffff, float: false },
@@ -45,21 +47,26 @@ const clampNum = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
  *  校验和与多物理量编解码
  * ------------------------------------------------------------------ */
 
-/** 计算校验和字节数组：sum8 / negSum8 / xor8 为 1 字节，modbusCrc16 为 2 字节（低字节在前）。 */
-export function computeChecksum(kind, bytes) {
+/** 计算校验和字节数组：sum8 / negSum8 / invSum8 / xor8 为 1 字节，modbusCrc16 为 2 字节（低字节在前）。 */
+export function computeChecksum(kind, bytes, seed = 0) {
   switch (kind) {
     case 'sum8': {
-      let s = 0;
+      let s = seed & 0xff;
       for (const b of bytes) s = (s + b) & 0xff;
       return [s];
     }
     case 'negSum8': {
-      let s = 0;
+      let s = seed & 0xff;
       for (const b of bytes) s = (s + b) & 0xff;
       return [(-s) & 0xff];
     }
+    case 'invSum8': {
+      let s = seed & 0xff;
+      for (const b of bytes) s = (s + b) & 0xff;
+      return [(~s) & 0xff];
+    }
     case 'xor8': {
-      let x = 0;
+      let x = seed & 0xff;
       for (const b of bytes) x = (x ^ b) & 0xff;
       return [x];
     }
@@ -91,6 +98,14 @@ export function encodeField(value, spec) {
     case 'u16le': view.setUint16(0, v, true); break;
     case 'i16be': view.setInt16(0, v, false); break;
     case 'i16le': view.setInt16(0, v, true); break;
+    case 'u24le': {
+      const u = v >>> 0;
+      return [u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff];
+    }
+    case 'i24le': {
+      const u = (v < 0 ? v + 0x1000000 : v) & 0xffffff;
+      return [u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff];
+    }
     case 'u32be': view.setUint32(0, v >>> 0, false); break;
     case 'u32le': view.setUint32(0, v >>> 0, true); break;
     case 'u32cdab': {
@@ -121,6 +136,12 @@ export function decodeField(bytes, offset, spec) {
     case 'u16le': raw = view.getUint16(0, true); break;
     case 'i16be': raw = view.getInt16(0, false); break;
     case 'i16le': raw = view.getInt16(0, true); break;
+    case 'u24le': raw = arr[0] | (arr[1] << 8) | (arr[2] << 16); break;
+    case 'i24le': {
+      const u = arr[0] | (arr[1] << 8) | (arr[2] << 16);
+      raw = u & 0x800000 ? u - 0x1000000 : u;
+      break;
+    }
     case 'u32be': raw = view.getUint32(0, false); break;
     case 'u32le': raw = view.getUint32(0, true); break;
     case 'u32cdab': raw = ((view.getUint16(2, false) << 16) | view.getUint16(0, false)) >>> 0; break;
@@ -139,14 +160,22 @@ export function decodeField(bytes, offset, spec) {
 function validateChecksum(cs, where, problems) {
   if (cs === undefined || cs === null) return null;
   if (!isObject(cs) || !CHECKSUM_KINDS.includes(cs.kind)) {
-    problems.push(`${where}.checksum must be {kind: ${CHECKSUM_KINDS.join(' | ')}, from?, position?}`);
+    problems.push(`${where}.checksum must be {kind: ${CHECKSUM_KINDS.join(' | ')}, from?, position?, seed?, seedRxByte?, seedRxBytes?}`);
     return null;
   }
   const from = cs.from ?? 0;
   if (!isIntRange(from, 0, 255)) problems.push(`${where}.checksum.from must be an integer 0..255`);
   const position = cs.position ?? 'beforeTail';
   if (!['beforeTail', 'end'].includes(position)) problems.push(`${where}.checksum.position must be "beforeTail" or "end"`);
-  return { kind: cs.kind, from, position };
+  const seed = cs.seed ?? 0;
+  if (!isIntRange(seed, 0, 255)) problems.push(`${where}.checksum.seed must be an integer 0..255`);
+  const seedRxByte = cs.seedRxByte ?? null;
+  if (seedRxByte !== null && !isIntRange(seedRxByte, 0, 255)) problems.push(`${where}.checksum.seedRxByte must be an integer 0..255`);
+  const seedRxBytes = cs.seedRxBytes ?? null;
+  if (seedRxBytes !== null && (!Array.isArray(seedRxBytes) || !seedRxBytes.every((idx) => isIntRange(idx, 0, 255)))) {
+    problems.push(`${where}.checksum.seedRxBytes must be an array of integers 0..255`);
+  }
+  return { kind: cs.kind, from, position, seed, seedRxByte, seedRxBytes: seedRxBytes ? [...seedRxBytes] : null };
 }
 
 function validateQuantities(raw, problems) {
@@ -522,6 +551,18 @@ function resolveValue(field, ctx) {
   return 0;
 }
 
+function resolveChecksumSeed(cs, ctx) {
+  if (cs.seedRxBytes?.length && ctx?.rxFrame) {
+    let s = cs.seed ?? 0;
+    for (const idx of cs.seedRxBytes) s = (s + (ctx.rxFrame[idx] ?? 0)) & 0xff;
+    return s;
+  }
+  if (cs.seedRxByte !== null && cs.seedRxByte !== undefined && ctx?.rxFrame) {
+    return ctx.rxFrame[cs.seedRxByte] ?? cs.seed ?? 0;
+  }
+  return cs.seed ?? 0;
+}
+
 function buildFrameBytes(frameDef, ctx) {
   const parts = [];
   let lengthIndex = -1;
@@ -544,11 +585,12 @@ function buildFrameBytes(frameDef, ctx) {
   const tail = frameDef.tail;
   const cs = frameDef.checksum;
   if (!cs) return [...body, ...tail];
+  const seed = resolveChecksumSeed(cs, ctx);
   if (cs.position === 'end') {
     const withTail = [...body, ...tail];
-    return [...withTail, ...computeChecksum(cs.kind, withTail.slice(cs.from))];
+    return [...withTail, ...computeChecksum(cs.kind, withTail.slice(cs.from), seed)];
   }
-  return [...body, ...computeChecksum(cs.kind, body.slice(cs.from)), ...tail];
+  return [...body, ...computeChecksum(cs.kind, body.slice(cs.from), seed), ...tail];
 }
 
 function verifyFrameIntegrity(frame, rxSpec) {
@@ -559,7 +601,7 @@ function verifyFrameIntegrity(frame, rxSpec) {
   const csLen = checksumSize(cs.kind);
   const endOfData = cs.position === 'beforeTail' ? frame.length - tailLen - csLen : frame.length - csLen;
   if (endOfData < cs.from) return false;
-  const expected = computeChecksum(cs.kind, frame.slice(cs.from, endOfData));
+  const expected = computeChecksum(cs.kind, frame.slice(cs.from, endOfData), cs.seed ?? 0);
   const actual = frame.slice(endOfData, endOfData + csLen);
   return bytesEqual(expected, actual);
 }
