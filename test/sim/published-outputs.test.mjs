@@ -54,7 +54,7 @@ async function bench(device) {
 
 test('every published observation belongs to the one event its device publishes, with a description and a unique path', () => {
   assert.deepEqual(PUBLISHING.map((d) => d.type).sort(),
-    ['ad9833', 'at-modem', 'audio-amp', 'dfplayer-mini', 'digital-sensor', 'dy-player', 'esp-at', 'fingerprint', 'ir-transmitter', 'jq-dy-player', 'ld2410', 'ld2450', 'mcp23017', 'mcp4725', 'mfrc522', 'mhz19', 'mmwave-radar', 'modbus-meter', 'ndir-gas', 'pca9685', 'pcf8574', 'pir', 'pms3003', 'pms5003', 'pms5003st', 'pms7003', 'pn532', 'rf-transmitter', 'rs485', 'scd30', 'serial-hmi', 'syn6288', 'tcs3200', 'touch-key', 'trigger-player', 'uart-bridge', 'winsen-gas', 'xl9535', 'xl9555', 'yx5300']);
+    ['ad9833', 'analog-conditioner', 'at-modem', 'audio-amp', 'bl0942', 'can-transceiver', 'dfplayer-mini', 'digital-sensor', 'dy-player', 'esp-at', 'fingerprint', 'hc165', 'hlw8012', 'ht16k33', 'ir-transmitter', 'jq-dy-player', 'ld2410', 'ld2450', 'mcp23017', 'mcp3008', 'mcp4725', 'mfrc522', 'mhz19', 'mmwave-radar', 'modbus-meter', 'ndir-gas', 'opto-coupler', 'pca9685', 'pcf8574', 'pcf8591', 'pir', 'pms3003', 'pms5003', 'pms5003st', 'pms7003', 'pn532', 'rf-transmitter', 'rs485', 'scd30', 'serial-hmi', 'sx127x', 'syn6288', 'tca9548a', 'tcs3200', 'touch-key', 'trigger-player', 'uart-bridge', 'winsen-gas', 'xl9535', 'xl9555', 'yx5300']);
   for (const d of PUBLISHING) {
     assert.equal(new Set(published(d).map((o) => o.published)).size, 1, `${d.type}: one event kind`);
     for (const o of published(d)) assert.ok(typeof o.description === 'string' && o.description.length > 20, `${d.type}.${o.path}: description`);

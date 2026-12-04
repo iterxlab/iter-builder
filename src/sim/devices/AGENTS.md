@@ -1,5 +1,6 @@
 # devices/
 
+2026-12-05（Phase 3 总装）：index.mjs 汇总接入 260 种设备类型（+11）：新增 Phase 3A（phase3-physical.mjs：`opto-coupler` 光耦隔离、`analog-conditioner` 运放/比较器/电参调理与 world/rf-air 闭环空口 OOK/IR/nRF24/LoRa）、Phase 3B（net/phase3-net.mjs：`can-bus.mjs`、`can-transceiver`、`sx127x` LoRa）、Phase 3C（phase3-ic-pack.mjs：`tca9548a`、`hc165`、`mcp3008`、`pcf8591`、`hlw8012`、`bl0942`、`ht16k33` 与 uart/described-engine `u24le`/`i24le`/`invSum8` 增量扩展）。
 2026-12-05（Phase 2 总装）：index.mjs 汇总接入 249 种设备类型（+31）：新增 Phase 2A（rs485 autoDirection 与 sp485e/tp8485e/RS232 别名、uart/described-engine.mjs 声明式 UART 引擎与 modbus-meter/ndir-gas/mmwave-radar/dy-player/uart-sensor）、Phase 2B（described SPI 扩展、nsht30、icm20948/icm20948-spi 与 phase2-spi-companions）、Phase 2C（display/phase2-displays.mjs 12 块单/彩/墨水屏 + ST7789V2/ST7796S/GC9A01 flip-x、input/touch.mjs 电阻/电容触摸 xpt2046/ft6236/gt911）、Phase 2D（net/ethernet-lan.mjs、w5500、enc28j60）。
 2026-12-04（Phase 2B）：described 引擎升级 5 项能力（spi-sensor 内联、spi.addrBytes: 2、spi.statusByte、i2c.pec: true、readLenFrom 与 gatePin），新增 nsht30 与 icm20948/icm20948-spi；新增 phase2-spi-companions.mjs 汇总导出 spiSensor 与 5 颗手写 I2C→SPI 伴生模型（bmp388-spi、ens160-spi、lis3dh-spi、mpu6500-spi、ms5611-spi）供 index.mjs 统一注册。
 

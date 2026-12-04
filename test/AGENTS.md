@@ -30,6 +30,10 @@ store.test.mjs: 版本库并存与 A/B/A 锁视图、空锁、冲突锁拒绝、
 discover-cache.test.mjs 新增跨项目/设备仿真共享，以及本地头文件内容、遮蔽和宏变化失效检查。
 
 成员清单
+sim-phase3-physical-rf.test.mjs: Phase 3A 闭环物理/射频离线回归（opto-coupler 延时与通道、analog-conditioner 比较器/PWM-电压/传感器放大、world/rf-air OOK/NEC IR/双 nRF24L01/LoRa 通道）。
+sim-phase3-can-lora.test.mjs: Phase 3B 共享 CAN 2.0B 总线、`can-transceiver` 与 Semtech `sx127x` LoRa（含双节点 `rfAir.lora` 闭环）离线回归。
+sim-phase3-ic-pack.test.mjs: Phase 3C 7 颗高频 IC（tca9548a、hc165、mcp3008、pcf8591、hlw8012、bl0942、ht16k33）与 TM1621B 离线回归。
+sim-phase3-renode.test.mjs: Phase 3D Renode `nrf52840`/STM32 扩展档案、`uartsOf`、`renodeScript` 与 5 大引擎受控时钟边界离线回归。
 sim-described-phase2.test.mjs: Phase 2B described 引擎 5 项协议升级（spi-sensor 内联、spi.addrBytes=2 大端/小端、spi.statusByte、i2c.pec=true SMBus CRC-8、readLenFrom 与 gatePin 及形状验证器）、nsht30、icm20948/icm20948-spi（4-Bank REG_BANK_SEL + AK09916 磁力计）与 5 颗伴生 SPI 模型（bmp388-spi、ens160-spi、lis3dh-spi、mpu6500-spi、ms5611-spi）离线回归。
 sim/check-failfast.test.mjs: 断言确定失败后保留同刻探针、停止后续刺激，网络豁免与窗口边界保持原判据。
 sim/oled-frame-cache.test.mjs: SSD1306/SH1106 像素帧缓存的显存、映射、复位失效和返回对象隔离。

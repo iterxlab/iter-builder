@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖各设备定义（手写模型、./described 描述文件设备、./phase2-spi-companions、./display/phase2-displays、./input/touch、./net/{w5500,enc28j60} 与 ./uart/described）。
- * [OUTPUT]: DEVICE_TYPES（249 种 type → 定义）、describeDevices({descriptor?, uartDescriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
+ * [INPUT]: 依赖各设备定义（手写模型、./described 描述文件设备、./phase2-spi-companions、./display/phase2-displays、./input/touch、./net/{w5500,enc28j60,phase3-net}、./uart/described、./phase3-physical 与 ./phase3-ic-pack）。
+ * [OUTPUT]: DEVICE_TYPES（260 种 type → 定义）、describeDevices({descriptor?, uartDescriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
  * [POS]: sim/devices 的注册表；设备增删只改这张表，世界层与 CLI 不感知具体类型。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -15,6 +15,9 @@ import { TOUCH_DEVICES } from './input/touch.mjs';
 import { enc28j60 } from './net/enc28j60.mjs';
 import { w5500 } from './net/w5500.mjs';
 import { PHASE2_UART_DEVICES } from './uart/described/index.mjs';
+import { PHASE3_PHYSICAL_DEVICES } from './phase3-physical.mjs';
+import { PHASE3_NET_DEVICES } from './net/phase3-net.mjs';
+import { PHASE3_IC_PACK_DEVICES } from './phase3-ic-pack.mjs';
 import { ads1118 } from './described/ads1118.mjs';
 import { ads1256 } from './described/ads1256.mjs';
 import { adxl362 } from './described/adxl362.mjs';
@@ -137,6 +140,7 @@ const ALL = [
   speaker, i2sAmp, i2sMic, audioAmp, wm8960, dfplayerMini, yx5300, jqDyPlayer, triggerPlayer, syn6288,
   wifiAp, wifiClient, bleCentral, blePeripheral, mcp2515, nrf24l01, w5500, enc28j60,
   atModem, espAt, serialHmi, rs485, rs232, uartBridge, uartEvent, fingerprint, ...PHASE2_UART_DEVICES,
+  ...PHASE3_PHYSICAL_DEVICES, ...PHASE3_NET_DEVICES, ...PHASE3_IC_PACK_DEVICES,
 ];
 
 /* 动作参数合同：set 由 setParams 校验，其余每个动作必须在 validate 里声明参数校验（不读参数的写 noArgs），
