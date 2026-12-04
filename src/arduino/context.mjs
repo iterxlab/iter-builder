@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 store/install 的 ensurePlatform/resolveTools/ensureTool，./platform 与 ./properties。
+ * [INPUT]: 依赖 store/install 的 ensurePlatform/resolveTools/ensureTools/locateAnyTools，./platform 与 ./properties。
  * [OUTPUT]: 对外提供 resolveBoard(ctx, fqbn, opts) → BoardContext {fqbn, props, platform, corePlatform, menus, tools}、
  *           referencedTools(board, keys)（配方键引用、尚未解析的工具，不安装）、ensureReferencedTools(ctx, board, keys)。
  * [POS]: arduino 的构建上下文装配器；平台 + 引用核心 + 板卡菜单 + 宿主覆盖 + 运行时 + 工具路径合成一张属性表。
@@ -8,7 +8,7 @@
  */
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { ensurePlatform, ensureTool, locateAnyTool, resolveTools } from '../store/install.mjs';
+import { ensurePlatform, ensureTools, locateAnyTools, resolveTools } from '../store/install.mjs';
 import { loadPlatformFiles, parseFqbn, formatFqbn } from './platform.mjs';
 import { HOST, PropertyMap, applyHost, boardProperties, defaultMenus, menuOptions } from './properties.mjs';
 
@@ -112,8 +112,11 @@ export async function resolveBoard(ctx, fqbn, opts = {}) {
  */
 export async function ensureReferencedTools(ctx, board, keys) {
   const wanted = referencedTools(board, keys);
-  for (const [mark, dep] of wanted) {
-    const t = await ensureTool(ctx, dep);
+  const entries = [...wanted.entries()];
+  const installed = await ensureTools(ctx, entries.map(([, dep]) => dep));
+  for (let i = 0; i < entries.length; i++) {
+    const [mark, dep] = entries[i];
+    const t = installed[i];
     for (const k of board.props.keys()) if (board.props.get(k) === mark) board.props.set(k, t.dir);
     const rec = board.tools.find((x) => x.name === dep.name && x.version === dep.version);
     if (rec) rec.dir = t.dir;
@@ -134,12 +137,12 @@ export function referencedTools(board, keys) {
 /* 平台引用了没声明为依赖的工具（如第三方 AVR 核心直接用 {runtime.tools.avr-gcc.path}）：
  * Arduino 会把所有已装工具都设成运行时属性；这里按需定位或安装同名工具 */
 async function fillUndeclaredTools(ctx, board, keys) {
-  const names = new Set();
-  for (const k of keys) for (const m of board.props.resolve(k).matchAll(/\{runtime\.tools\.([^{}]+?)\.path\}/g)) names.add(m[1]);
-  for (const name of names) {
-    const t = await locateAnyTool(ctx, name, [board.platform.vendor, board.corePlatform.vendor, 'arduino']);
+  const names = [...new Set(keys.flatMap((k) => [...board.props.resolve(k).matchAll(/\{runtime\.tools\.([^{}]+?)\.path\}/g)].map((m) => m[1])))];
+  const found = await locateAnyTools(ctx, names, [board.platform.vendor, board.corePlatform.vendor, 'arduino']);
+  for (let i = 0; i < names.length; i++) {
+    const t = found[i];
     if (!t) continue;
-    board.props.set(`runtime.tools.${name}.path`, t.dir);
-    board.tools.push({ packager: t.packager, name, version: t.version, dir: t.dir });
+    board.props.set(`runtime.tools.${names[i]}.path`, t.dir);
+    board.tools.push({ packager: t.packager, name: names[i], version: t.version, dir: t.dir });
   }
 }

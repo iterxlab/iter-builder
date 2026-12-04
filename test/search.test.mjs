@@ -1,19 +1,27 @@
 /**
- * [INPUT]: 依赖 src/build/search 的 searchPlan/runSearched/parseResponseFile/responseFileText，src/build/directives 的 includeLookups。
+ * [INPUT]: 依赖 src/build/search 的 searchPlan/runSearched/parseResponseFile/responseFileText，src/build/directives 的 includeLookups，node:child_process。
  * [OUTPUT]: include 搜索链缩短的离线回归（假目录树，内建目录直接给）：同名头文件在两个目录、#include_next、__has_include、含 .. 的名字、
  *           预编译头、不存在的目录、可变目录都保留，只拿掉不可变且没有任何闭包名字的目录；宏算出的名字、未知搜索选项不缩短；
- *           @参数文件按原位置改写；运行期间可变输入变了 stale；runSearched 以原命令为准。ITERB_TEST_GCC 指向真 GCC 时另比对 -E -H 输出逐字节相同。
+ *           @参数文件按原位置改写；运行期间可变输入变了 stale；runSearched 以原命令为准；
+ *           跨进程持久化 search-index（builtin/fixedListings/fixedNames）命中验证、严禁持久化可变路径断言、损坏 JSON/版本不匹配/stat 变化/只读目录安全回退。
+ *           ITERB_TEST_GCC 指向真 GCC 时另比对 -E -H 输出逐字节相同。
  * [POS]: test 的搜索层单测；不需要工具链（真 GCC 那条在没有时跳过）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { run } from '../src/core/proc.mjs';
 import { includeLookups } from '../src/build/directives.mjs';
 import { parseResponseFile, responseFileText, runSearched, searchPlan } from '../src/build/search.mjs';
+
+const execFileAsync = promisify(execFile);
+const SEARCH_MODULE_URL = pathToFileURL(path.resolve('src/build/search.mjs')).href;
 
 async function tree(root, files) {
   for (const [rel, body] of Object.entries(files)) {
@@ -193,4 +201,159 @@ test('a real GCC preprocesses the shortened command byte-identically (-E -H), in
   assert.equal(b.trace, a.trace);
   assert.ok(a.text.equals(b.text));
   assert.match(a.trace, /sdk[\\/]d[\\/]next\.h/);
+});
+
+/* 在子进程里运行 searchPlan；传入模拟 -E -v 的 execBuiltin（不依赖宿主是否安装真 GCC），并可选 spy fs 读盘次数 */
+async function runPlanChild(cmd, cacheDir, { sysDir, counterFile, spy = false } = {}) {
+  const script = `
+    import fs from 'node:fs/promises';
+    import fsSync from 'node:fs';
+    import path from 'node:path';
+    import { searchPlan } from ${JSON.stringify(SEARCH_MODULE_URL)};
+    const readFiles = [];
+    const readDirs = [];
+    if (${JSON.stringify(spy)}) {
+      const origReadFile = fs.readFile;
+      const origReaddir = fs.readdir;
+      fs.readFile = function(p, ...rest) {
+        if (typeof p === 'string') readFiles.push(path.resolve(p));
+        return origReadFile.call(this, p, ...rest);
+      };
+      fs.readdir = function(p, ...rest) {
+        if (typeof p === 'string') readDirs.push(path.resolve(p));
+        return origReaddir.call(this, p, ...rest);
+      };
+    }
+    const counter = ${JSON.stringify(counterFile)};
+    const sysDir = ${JSON.stringify(sysDir)};
+    const execBuiltin = async (_exe, args) => {
+      const n = fsSync.existsSync(counter) ? Number(fsSync.readFileSync(counter, 'utf8')) : 0;
+      fsSync.writeFileSync(counter, String(n + 1));
+      const i = args.indexOf('-idirafter');
+      const root = i >= 0 ? args[i + 1] : null;
+      const lines = ['#include "..." search starts here:', '#include <...> search starts here:', ' ' + sysDir];
+      if (root) lines.push(' ' + root);
+      lines.push('End of search list.');
+      return { code: 0, stdout: Buffer.alloc(0), stderr: Buffer.from(lines.join('\\n') + '\\n', 'latin1') };
+    };
+    const plan = await searchPlan(${JSON.stringify(cmd)}, { cacheDir: ${JSON.stringify(cacheDir)}, execBuiltin });
+    process.stdout.write(JSON.stringify({ argv: plan.argv, chain: plan.chain, dropped: plan.dropped, readFiles, readDirs }));
+  `;
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script]);
+  return JSON.parse(stdout);
+}
+
+test('persistent search-index caches immutable builtin/listings/names across processes and never persists mutable paths', async (t) => {
+  const f = await fixture({
+    'proj/main.cpp': '#include "local.h"\n#include <a.h>\n',
+    'proj/local.h': '#include <b.h>\n',
+    'sdk/a/a.h': '#include <deep.h>\n',
+    'sdk/b/b.h': '\n',
+    'sdk/deep/deep.h': '\n',
+    'sdk/unused/unused.h': '\n',
+    'sdk/sys/std.h': '\n',
+    'sdk/bin/cc': 'fake-compiler-v1\n',
+    'sdk/iterb.json': '{"kind":"platform","version":"1.0.0"}\n',
+  });
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const counter = f.dir('cc.count');
+  const cc = f.dir('sdk/bin/cc');
+  const sysDir = f.dir('sdk/sys');
+  const cacheDir = f.dir('iterb-home/cache/search-index');
+  const source = f.dir('proj/main.cpp');
+  const cmd = {
+    argv: [cc, `-I${f.dir('proj')}`, `-I${f.dir('sdk/a')}`, `-I${f.dir('sdk/b')}`, `-I${f.dir('sdk/deep')}`, `-I${f.dir('sdk/unused')}`, '-c', source, '-o', f.dir('out.o')],
+    cwd: f.root,
+    search: { source, roots: [f.sdk], scratch: f.dir('build/search') },
+  };
+
+  /* 进程 1：冷启动写盘 */
+  const r1 = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter });
+  assert.equal(r1.dropped, 1);
+  assert.deepEqual(dirsIn(r1.argv), ['proj', 'a', 'b', 'deep']);
+  assert.equal(Number(await fs.readFile(counter, 'utf8')), 1, 'cold process invokes compiler -E -v once');
+
+  const builtinFiles = await fs.readdir(path.join(cacheDir, 'builtin'));
+  const rootFiles = await fs.readdir(path.join(cacheDir, 'roots'));
+  assert.equal(builtinFiles.length, 1, 'builtin cache persisted');
+  assert.equal(rootFiles.length, 1, 'immutable root index persisted');
+
+  /* 铁门禁：磁盘索引严禁包含任何可变目录/文件 */
+  const rootText = await fs.readFile(path.join(cacheDir, 'roots', rootFiles[0]), 'utf8');
+  assert.ok(!rootText.includes('local.h') && !rootText.includes('main.cpp') && !rootText.includes('proj'), 'mutable paths are never persisted');
+
+  /* 进程 2：跨进程命中 builtin / fixedListings / fixedNames */
+  const r2 = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter, spy: true });
+  assert.equal(r2.dropped, 1);
+  assert.deepEqual(r2.argv, r1.argv);
+  assert.equal(Number(await fs.readFile(counter, 'utf8')), 1, 'warm process skips compiler -E -v via persistent builtin cache');
+  const sdkPrefix = (await fs.realpath(f.sdk)).toLowerCase() + path.sep;
+  const sdkReads = r2.readFiles.filter((p) => p.toLowerCase().startsWith(sdkPrefix));
+  const sdkDirScans = r2.readDirs.filter((p) => p.toLowerCase().startsWith(sdkPrefix));
+  assert.deepEqual(sdkReads, [], 'warm process skips fs.readFile on immutable SDK headers');
+  assert.deepEqual(sdkDirScans, [], 'warm process skips fs.readdir on immutable SDK directories');
+  assert.ok(r2.readFiles.some((p) => p.endsWith('local.h')), 'mutable headers are still freshly read');
+
+  /* 修改可变头文件新增引用 sdk/unused/unused.h：新进程立即感知，不脏读 */
+  await fs.writeFile(f.dir('proj/local.h'), '#include <b.h>\n#include <unused.h>\n');
+  const r3 = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter });
+  assert.equal(r3.dropped, 0);
+  assert.deepEqual(dirsIn(r3.argv), ['proj', 'a', 'b', 'deep', 'unused']);
+});
+
+test('persistent search-index safely falls back on corrupt JSON, version mismatch, stat changes, and unwritable cacheDir', async (t) => {
+  const f = await fixture({
+    'proj/main.cpp': '#include <a.h>\n',
+    'sdk/a/a.h': '\n',
+    'sdk/g/g.h': '\n',
+    'sdk/sys/std.h': '\n',
+    'sdk/bin/cc': 'fake-compiler-v1\n',
+  });
+  t.after(() => fs.rm(f.root, { recursive: true, force: true }));
+  const counter = f.dir('cc.count');
+  const cc = f.dir('sdk/bin/cc');
+  const sysDir = f.dir('sdk/sys');
+  const cacheDir = f.dir('cache/search-index');
+  const source = f.dir('proj/main.cpp');
+  const cmd = {
+    argv: [cc, `-I${f.dir('sdk/a')}`, `-I${f.dir('sdk/g')}`, '-c', source, '-o', f.dir('out.o')],
+    cwd: f.root,
+    search: { source, roots: [f.sdk], scratch: f.dir('build/search') },
+  };
+
+  /* 首次写盘 */
+  const r1 = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter });
+  assert.equal(r1.dropped, 1);
+  assert.equal(Number(await fs.readFile(counter, 'utf8')), 1);
+
+  /* 1) 破坏磁盘 JSON：自动无感回退并重写 */
+  const bFile = path.join(cacheDir, 'builtin', (await fs.readdir(path.join(cacheDir, 'builtin')))[0]);
+  const rFile = path.join(cacheDir, 'roots', (await fs.readdir(path.join(cacheDir, 'roots')))[0]);
+  await fs.writeFile(bFile, '{corrupt json', 'utf8');
+  await fs.writeFile(rFile, JSON.stringify({ v: 999, platform: process.platform, root: f.sdk, fp: 'bad' }), 'utf8');
+  const r2 = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter });
+  assert.equal(r2.dropped, 1);
+  assert.equal(Number(await fs.readFile(counter, 'utf8')), 2, 'corrupt builtin cache falls back to running compiler');
+
+  /* 2) 编译器可执行文件 (size, mtimeMs) 变化：builtin 缓存自动失效重跑 */
+  await new Promise((r) => setTimeout(r, 25));
+  await fs.writeFile(cc, 'fake-compiler-v2-longer\n');
+  const r2b = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter });
+  assert.equal(r2b.dropped, 1);
+  assert.equal(Number(await fs.readFile(counter, 'utf8')), 3, 'compiler stat change invalidates builtin cache');
+
+  /* 3) 头文件 (size, mtimeMs) 变化：自动失效重扫，拿到新 include 闭包 */
+  await new Promise((r) => setTimeout(r, 25));
+  await fs.writeFile(f.dir('sdk/a/a.h'), '#include <g.h>\n');
+  const r3 = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter });
+  assert.equal(r3.dropped, 0, 'stat change invalidates cached header lookups');
+  assert.deepEqual(dirsIn(r3.argv), ['a', 'g']);
+
+  /* 4) 缓存目录不可写（指向普通文件）：安全回退不抛错 */
+  const blockedCache = f.dir('not-a-dir');
+  await fs.writeFile(blockedCache, 'readonly-blocker');
+  await fs.writeFile(f.dir('sdk/a/a.h'), '\n');
+  const r4 = await runPlanChild(cmd, blockedCache, { sysDir, counterFile: counter });
+  assert.equal(r4.dropped, 1, 'unwritable cacheDir never blocks searchPlan');
+  assert.deepEqual(dirsIn(r4.argv), ['a']);
 });

@@ -22,9 +22,10 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { dirs } from '../../core/config.mjs';
 import { fail, EXIT } from '../../core/errors.mjs';
-import { exists, withLock, writeJsonAtomic } from '../../core/fsx.mjs';
+import { exists, sha256, withLock, writeFileAtomic, writeJsonAtomic } from '../../core/fsx.mjs';
 import { download } from '../../store/download.mjs';
 import { extractArchive } from '../../store/extract.mjs';
 import { createCpuTrace } from '../esp/cpu-trace.mjs';
@@ -122,6 +123,22 @@ const runLog = (log) => (level, value) => {
   if (level === 'error') log.info(line); else log.verbose(line);
 };
 
+/* 内容寻址包装文件：在 esp_emu.js 同目录生成 esp_emu.iterb-wrapped.<sha256前12位>.mjs（仅在不存在或内容不匹配时原子落盘），
+ * 经 file:// URL 导入让 V8 字节码缓存生效；若目录不可写则回退 data: URL（CONSOLE_BINDING / __iterbSetLog 语义不变）。 */
+async function wrappedModuleUrl(files, source) {
+  const hash = sha256(source).slice(0, 12);
+  const wrapped = path.join(path.dirname(files.js), `esp_emu.iterb-wrapped.${hash}.mjs`);
+  try {
+    const st = await fs.stat(wrapped).catch(() => null);
+    if (st && !st.isFile()) return null;
+    const existing = st ? await fs.readFile(wrapped, 'utf8').catch(() => null) : null;
+    if (existing !== source) await writeFileAtomic(wrapped, source);
+    return pathToFileURL(wrapped).href;
+  } catch {
+    return null;
+  }
+}
+
 /* esp_emu.js 的初始化（wasm-bindgen 的 __wbg_init）只在开头检查“已初始化”，之后 await 编译：同一进程里两个 simulate 并发启动时
  * 两次调用都通过检查、各自实例化一份 WASM，模块全局的 wasm 最后指向后完成的那份；在两次初始化之间已创建的模拟器，之后的调用
  * 会落到另一份实例上（实测：并发跑两个 C3 仿真时，按线性内存定位固件 RAM 约一半落在 4.7 MB 的空实例里，真正的在 43 MB 那份）。
@@ -130,10 +147,12 @@ const modules = new Map();
 function loadModule(files) {
   if (!modules.has(files.js)) {
     modules.set(files.js, (async () => {
-      const source = CONSOLE_BINDING + await fs.readFile(files.js, 'utf8');
-      const mod = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+      const [jsText, wasmBytes] = await Promise.all([fs.readFile(files.js, 'utf8'), fs.readFile(files.wasm)]);
+      const source = CONSOLE_BINDING + jsText;
+      const url = await wrappedModuleUrl(files, source);
+      const mod = await import(url ?? `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
       mod.__iterbSetLog((level, value) => logSink?.(level, value));
-      await mod.default({ module_or_path: await fs.readFile(files.wasm) });
+      await mod.default({ module_or_path: wasmBytes });
       return mod;
     })().catch((e) => { modules.delete(files.js); throw e; }));
   }

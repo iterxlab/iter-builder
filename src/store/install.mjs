@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./indexes 的 catalog 查询（findInCatalog：查不到且有索引从未取到时补取一次，仍缺报 INDEX_UNAVAILABLE）、./hosts 的 pickSystem、./download、./extract，core/config 的目录与复用根。
- * [OUTPUT]: 对外提供 packageRoots、ensurePlatform、resolveTools、ensureTool、locateAnyTool、listInstalledPlatforms、dependedTools、removePlatform，
+ * [OUTPUT]: 对外提供 packageRoots、ensurePlatform、resolveTools、ensureTool、ensureTools（无依赖多工具受控并发安装）、locateAnyTool、locateAnyTools、TOOL_CONCURRENCY、listInstalledPlatforms、dependedTools、removePlatform，
  *           pendingPlatformArchive / pendingToolArchives（还没装、将要下载的归档：文件名与索引里的字节数，供下载清单）。
  * [POS]: store 的安装编排层；按“平台 + toolsDependencies”闭包按需安装到 ITERB_HOME/packages（等锁、下载、解包都接 ctx.signal），
  *        已存在于 ITERB_HOME 或已有 Arduino15 的同版本直接复用，离线时只靠本地元数据也能解析闭包。
@@ -18,6 +18,24 @@ import { pickSystem, hostId } from './hosts.mjs';
 import { compareVersions, findInCatalog, findPlatform, findTool } from './indexes.mjs';
 
 const META = 'iterb.json';
+
+/** 无依赖多工具安装时的默认受控并发度（保留各自文件锁与按 fileName 隔离的进度输出）。 */
+export const TOOL_CONCURRENCY = 4;
+
+async function mapConcurrent(items, concurrency, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  let failed = null;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try { out[i] = await fn(items[i], i); } catch (e) { failed ??= e; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, worker));
+  if (failed) throw failed;
+  return out;
+}
 
 /** 所有 packages 根：第一个可写（ITERB_HOME），其余只读复用。 */
 export function packageRoots(ctx) {
@@ -101,6 +119,20 @@ export async function ensureTool(ctx, { packager, name, version }) {
   await installArchive(ctx, { url: sys.url, checksum: sys.checksum, size: sys.size, fileName: sys.archiveFileName }, dest,
     { kind: 'tool', packager, name, version, host: sys.host, checksum: sys.checksum, url: sys.url });
   return { packager, name, version, dir: await installedPath(dest), reused: false };
+}
+
+/** 受控并发安装多个无依赖工具；同批内相同 packager:name@version 自动去重，返回顺序与 deps 一致。 */
+export async function ensureTools(ctx, deps, { concurrency = TOOL_CONCURRENCY } = {}) {
+  if (!deps.length) return [];
+  const seen = new Map();
+  const unique = [];
+  const order = deps.map((dep) => {
+    const key = `${dep.packager}:${dep.name}@${dep.version}`;
+    if (!seen.has(key)) { seen.set(key, unique.length); unique.push(dep); }
+    return seen.get(key);
+  });
+  const resolved = await mapConcurrent(unique, concurrency, (dep) => ensureTool(ctx, dep));
+  return order.map((i) => resolved[i]);
 }
 
 async function resolveEntry(ctx, vendor, arch, version) {
@@ -192,6 +224,12 @@ export async function locateAnyTool(ctx, name, prefer = []) {
     return out.length ? out : null;
   }, { optional: true });
   return cands ? ensureTool(ctx, preferred(cands, prefer)) : null;
+}
+
+/** 受控并发按名定位或安装多个未声明为依赖的工具；返回顺序与 names 一致。 */
+export async function locateAnyTools(ctx, names, prefer = [], { concurrency = TOOL_CONCURRENCY } = {}) {
+  if (!names.length) return [];
+  return mapConcurrent(names, concurrency, (name) => locateAnyTool(ctx, name, prefer));
 }
 
 export async function listInstalledPlatforms(ctx) {

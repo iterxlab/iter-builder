@@ -1,21 +1,29 @@
 /**
- * [INPUT]: 依赖 src/store/{indexes,hosts,download,extract}.mjs、core/fsx 的锁，node:zlib 现场造 tar.gz / zip 夹具，假 fetch。
- * [OUTPUT]: 版本比较、宿主回退、校验和格式、零依赖解包（含符号链接、可执行位、路径穿越拒绝）、取消中的下载（及时 ABORTED、不留 .part/锁）、断点续传（镜像中断由下一个源 Range 接续、全部源网络失败保留 .part 下次续、校验不符作废）、
+ * [INPUT]: 依赖 src/store/{indexes,hosts,download,extract,install}.mjs、src/arduino/context.mjs、src/context.mjs、core/fsx 的锁，node:zlib 现场造 tar.gz / zip 夹具，假 fetch。
+ * [OUTPUT]: 版本比较、宿主回退、校验和格式、零依赖解包（含符号链接、可执行位、路径穿越拒绝）、取消中的下载（及时 ABORTED、不留 .part/锁）、
+ *           整文件流式哈希校验零二次读盘与 206 续传 / 416 回退 hashFile 复验、断点续传（镜像中断由下一个源 Range 接续、全部源网络失败保留 .part 下次续、校验不符作废）、
+ *           ensureTools / ensureReferencedTools 多工具受控并发安装与去重、
  *           锁回收（死进程的锁与暂存被回收、活进程的锁照常阻塞并以 STORE_LOCK_BUSY 失败、等锁可取消、回收不会放进两个持有者）的回归。
  * [POS]: test 的供应链测试；保证装进来的字节是对的、落点是安全的。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { download, parseChecksum } from '../src/store/download.mjs';
 import { extractArchive } from '../src/store/extract.mjs';
 import { pickSystem } from '../src/store/hosts.mjs';
 import { compareVersions } from '../src/store/indexes.mjs';
+import { ensureTools, TOOL_CONCURRENCY } from '../src/store/install.mjs';
+import { ensureReferencedTools, resolveBoard } from '../src/arduino/context.mjs';
+import { createContext } from '../src/context.mjs';
 import { satisfiesVersion } from '../src/store/libraries.mjs';
 import { candidates, mirrorMode } from '../src/core/mirror.mjs';
 import { stagingPath, withLock } from '../src/core/fsx.mjs';
@@ -248,4 +256,155 @@ test('bytes that do not match the checksum are discarded, not resumed', async ()
   const wrong = Buffer.alloc(BODY.length, 7);
   await assert.rejects(download(item, { env, log: quietLog, fetch: async () => new Response(wrong, { status: 200 }) }), (e) => e.code === 'CHECKSUM_MISMATCH');
   assert.deepEqual(await fs.readdir(path.join(home, 'downloads', `sha256-${sha256hex(BODY)}`)), [], 'no .part left to splice onto');
+});
+
+test('download verifies full-file stream in one pass and still falls back to hashFile on 206 resume and 416', async () => {
+  const home = await tmp();
+  const env = { ITERB_HOME: home, ITERB_MIRROR: 'off' };
+  const hex = sha256hex(BODY);
+  const item = { url: 'https://example.invalid/full.bin', checksum: `SHA-256:${hex}`, fileName: 'full.bin' };
+
+  /* 1) 分块整文件下载：流式哈希校验通过，且 progress 收到完整字节数 */
+  const chunks = [BODY.subarray(0, 200), BODY.subarray(200, 700), BODY.subarray(700)];
+  const progress = [];
+  const log = { ...quietLog, progress: (label, got, total) => progress.push([label, got, total]) };
+  const dest = await download(item, {
+    env, log,
+    fetch: async () => new Response(new ReadableStream({
+      start(c) { for (const ch of chunks) c.enqueue(new Uint8Array(ch)); c.close(); },
+    }), { status: 200, headers: { 'content-length': String(BODY.length) } }),
+  });
+  assert.deepEqual(await fs.readFile(dest), BODY);
+  assert.equal(progress.at(-1)[1], BODY.length);
+
+  /* 2) 损坏的前半截 .part + 206 续传：仍走 hashFile 复验并检出前半截篡改 */
+  const home2 = await tmp();
+  const env2 = { ITERB_HOME: home2, ITERB_MIRROR: 'off' };
+  const partDir = path.join(home2, 'downloads', `sha256-${hex}`);
+  await fs.mkdir(partDir, { recursive: true });
+  await fs.writeFile(path.join(partDir, 'full.bin.part'), Buffer.alloc(HALF, 0x55));
+  await assert.rejects(download(item, {
+    env: env2, log: quietLog,
+    fetch: async (_u, { headers }) => {
+      assert.equal(headers.Range, `bytes=${HALF}-`);
+      return new Response(BODY.subarray(HALF), { status: 206, headers: { 'content-length': String(BODY.length - HALF) } });
+    },
+  }), (e) => e.code === 'CHECKSUM_MISMATCH');
+  assert.deepEqual(await fs.readdir(partDir), [], 'corrupted resumed .part is removed');
+
+  /* 3) 416 已完整 .part：仍走 hashFile 复验 */
+  await fs.writeFile(path.join(partDir, 'full.bin.part'), BODY);
+  const dest416 = await download(item, {
+    env: env2, log: quietLog,
+    fetch: async () => new Response(null, { status: 416 }),
+  });
+  assert.deepEqual(await fs.readFile(dest416), BODY);
+
+  /* 4) 子进程监控 fs.createReadStream：整文件流式校验 0 次重读，206 续传与 416 各 1 次重读 */
+  const dlUrl = pathToFileURL(path.resolve('src/store/download.mjs')).href;
+  const spyHome = await tmp();
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import fsSync from 'node:fs';
+    import fs from 'node:fs/promises';
+    import path from 'node:path';
+    import { syncBuiltinESMExports } from 'node:module';
+    let readCount = 0;
+    const orig = fsSync.createReadStream;
+    fsSync.createReadStream = function(...args) { readCount++; return orig.apply(this, args); };
+    syncBuiltinESMExports();
+    const { download } = await import(${JSON.stringify(dlUrl)});
+    const body = Buffer.from(${JSON.stringify(BODY.toString('base64'))}, 'base64');
+    const hex = ${JSON.stringify(hex)};
+    const half = ${HALF};
+    const log = { step() {}, info() {}, progress() {}, done() {}, verbose() {} };
+    const envA = { ITERB_HOME: path.join(${JSON.stringify(spyHome)}, 'a'), ITERB_MIRROR: 'off' };
+    await download({ url: 'https://example.invalid/a.bin', checksum: 'SHA-256:' + hex, fileName: 'a.bin' }, {
+      env: envA, log, fetch: async () => new Response(body, { status: 200, headers: { 'content-length': String(body.length) } }),
+    });
+    const fullReads = readCount;
+    const envB = { ITERB_HOME: path.join(${JSON.stringify(spyHome)}, 'b'), ITERB_MIRROR: 'off' };
+    const dirB = path.join(envB.ITERB_HOME, 'downloads', 'sha256-' + hex);
+    await fs.mkdir(dirB, { recursive: true });
+    await fs.writeFile(path.join(dirB, 'b.bin.part'), body.subarray(0, half));
+    await download({ url: 'https://example.invalid/b.bin', checksum: 'SHA-256:' + hex, fileName: 'b.bin' }, {
+      env: envB, log, fetch: async () => new Response(body.subarray(half), { status: 206, headers: { 'content-length': String(body.length - half) } }),
+    });
+    const resumeReads = readCount - fullReads;
+    const envC = { ITERB_HOME: path.join(${JSON.stringify(spyHome)}, 'c'), ITERB_MIRROR: 'off' };
+    const dirC = path.join(envC.ITERB_HOME, 'downloads', 'sha256-' + hex);
+    await fs.mkdir(dirC, { recursive: true });
+    await fs.writeFile(path.join(dirC, 'c.bin.part'), body);
+    await download({ url: 'https://example.invalid/c.bin', checksum: 'SHA-256:' + hex, fileName: 'c.bin' }, {
+      env: envC, log, fetch: async () => new Response(null, { status: 416 }),
+    });
+    const r416Reads = readCount - fullReads - resumeReads;
+    process.stdout.write(JSON.stringify({ fullReads, resumeReads, r416Reads }));
+  `]);
+  assert.deepEqual(JSON.parse(stdout), { fullReads: 0, resumeReads: 1, r416Reads: 1 });
+});
+
+test('ensureTools and ensureReferencedTools download independent tools with bounded concurrency', async () => {
+  const home = await tmp();
+  const archives = new Map();
+  const indexUrl = 'https://fake.test/tools_index.json';
+  const baseUrl = 'https://fake.test/dl/';
+  const makeArchive = (fileName, files) => {
+    const bytes = tarball(files.map(([n, t]) => tarEntry(n, Buffer.from(t))));
+    archives.set(fileName, bytes);
+    return { url: baseUrl + fileName, archiveFileName: fileName, checksum: `SHA-256:${sha256hex(bytes)}`, size: String(bytes.length) };
+  };
+  const toolNames = ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8'];
+  const platform = makeArchive('plat-1.0.0.tar.gz', [
+    ['plat/boards.txt', 'b.name=B\nb.build.core=arduino\n'],
+    ['plat/platform.txt', `${toolNames.map((n, i) => `recipe.step${i}.pattern="{runtime.tools.${n}.path}/bin/${n}"`).join('\n')}\n`],
+  ]);
+  const index = {
+    packages: [{
+      name: 'fake', maintainer: 'test',
+      platforms: [{
+        name: 'Fake', architecture: 'fake', version: '1.0.0', ...platform,
+        toolsDependencies: toolNames.map((name) => ({ packager: 'fake', name, version: '1.0.0' })),
+      }],
+      tools: toolNames.map((name) => ({
+        name, version: '1.0.0',
+        systems: [{ host: '*', ...makeArchive(`fake-${name}-1.0.0.tar.gz`, [[`${name}/ok.txt`, name]]) }],
+      })),
+    }],
+  };
+  let active = 0; let peak = 0; const fetched = [];
+  const fetch = async (url) => {
+    if (url === indexUrl) return Response.json(index);
+    if (!url.startsWith(baseUrl)) return new Response('not found', { status: 404 });
+    const fileName = url.slice(baseUrl.length);
+    if (!archives.has(fileName)) return new Response('not found', { status: 404 });
+    active++; peak = Math.max(peak, active);
+    try {
+      await new Promise((r) => setTimeout(r, 60));
+      fetched.push(fileName);
+      return new Response(archives.get(fileName), { status: 200, headers: { 'content-length': String(archives.get(fileName).length) } });
+    } finally { active--; }
+  };
+  const events = [];
+  const ctx = await createContext({
+    env: { ITERB_HOME: home, ITERB_INDEXES: indexUrl, ITERB_MIRROR: 'off', ITERB_REUSE_ARDUINO: '0' },
+    onEvent: (e) => events.push(e), fetch,
+  });
+  const board = await resolveBoard(ctx, 'fake:fake:b', { version: '1.0.0' });
+  const keys = board.props.keys().filter((k) => k.startsWith('recipe.'));
+  const installed = await ensureReferencedTools(ctx, board, keys);
+  assert.deepEqual(installed.map((t) => t.name), toolNames, 'order of referenced tools is preserved');
+  assert.ok(peak >= 2 && peak <= TOOL_CONCURRENCY, `expected 2 <= peak(${peak}) <= ${TOOL_CONCURRENCY}`);
+  for (const name of toolNames) {
+    assert.ok(!board.props.get(`runtime.tools.${name}.path`).startsWith('<<iterb-tool:'));
+    assert.ok(events.some((e) => e.type === 'progress' && e.label === `fake-${name}-1.0.0.tar.gz`));
+  }
+  /* 同批内重复依赖自动去重且保持返回长度与顺序 */
+  const dup = await ensureTools(ctx, [
+    { packager: 'fake', name: 't1', version: '1.0.0' },
+    { packager: 'fake', name: 't1', version: '1.0.0' },
+    { packager: 'fake', name: 't2', version: '1.0.0' },
+  ]);
+  assert.equal(dup.length, 3);
+  assert.equal(dup[0].dir, dup[1].dir);
+  assert.equal(dup[2].name, 't2');
 });
