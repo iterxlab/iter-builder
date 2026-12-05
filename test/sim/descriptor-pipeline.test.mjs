@@ -35,7 +35,7 @@ const FORMERLY_DESKTOP_ONLY = {
   ina3221: ['INA3221', 'INA3221AIRGVR'], adxl345: ['ADXL345', 'ADXL345BCCZ'], sgp40: ['SGP40'],
 };
 /* 数据手册不同（另一地址族、另一输出、另一器件、少一路功能）或订货表没有的近亲：任何设备都不声明 */
-const RELATIVES = ['SHT21S', 'PCF8574A', 'PCF8574AT', 'SI7021', 'ADS1113', 'ADS1114', 'ADS1013', 'ADS1014', 'SGP41', 'SHT40-AD2B', 'SHT41-BD1B', 'SHT45-CD1F', 'MCP23S17'];
+const RELATIVES = ['SHT21S', 'PCF8574A', 'PCF8574AT', 'SI7021', 'ADS1113', 'ADS1114', 'ADS1013', 'ADS1014', 'SHT40-AD2B', 'SHT41-BD1B', 'SHT45-CD1F', 'MCP23S17'];
 
 test('every built-in descriptor declares its chips; the chips the desktop used to bind by hand are declared, close relatives are not', () => {
   const catalog = describeDevices();

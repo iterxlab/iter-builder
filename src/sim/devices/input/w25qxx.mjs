@@ -9,6 +9,7 @@
 import { any, chipsByParam, flag, inputs, int, observe, oneOf } from '../define.mjs';
 
 export const W25QXX_MODELS = {
+  w25q80: { size: 2 ** 20, jedec: [0xef, 0x40, 0x14], devId: 0x13, chips: ['W25Q80', 'W25Q80DV', 'W25Q80BV'] },
   w25q16: { size: 2 ** 21, jedec: [0xef, 0x40, 0x15], devId: 0x14, chips: ['W25Q16', 'W25Q16JV', 'W25Q16BV'] },
   w25q32: { size: 2 ** 22, jedec: [0xef, 0x40, 0x16], devId: 0x15, chips: ['W25Q32', 'W25Q32JV', 'W25Q32FV'] },
   w25q64: { size: 2 ** 23, jedec: [0xef, 0x40, 0x17], devId: 0x16, chips: ['W25Q64', 'W25Q64JV', 'W25Q64FV'] },

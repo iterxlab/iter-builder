@@ -73,12 +73,11 @@ test('catalog, JSON state and model-dependent stimulus bounds through loadCircui
     assert.ok(spec.description);
     assert.equal(spec.unit, null);
   }
-  const names = ['w25q16', 'w25q32', 'w25q64', 'w25q128'];
+  const names = ['w25q80', 'w25q16', 'w25q32', 'w25q64', 'w25q128'];
   assert.equal(flash.chipsBy.param, 'model');
   assert.deepEqual(Object.keys(W25QXX_MODELS), names);
-  const chips = names.flatMap((model, i) => {
-    const part = model.toUpperCase();
-    const aliases = [part, part + 'JV', part + (i ? 'FV' : 'BV')];
+  const chips = names.flatMap((model) => {
+    const aliases = W25QXX_MODELS[model].chips;
     assert.deepEqual(flash.chipsBy.values[model], aliases);
     return aliases;
   });
@@ -86,9 +85,9 @@ test('catalog, JSON state and model-dependent stimulus bounds through loadCircui
   for (const [i, model] of names.entries()) {
     const s = await make({ model });
     const state = s.state();
-    const size = 2 ** (21 + i);
+    const size = 2 ** (20 + i);
     assert.deepEqual(state, {
-      model, sizeBytes: size, pageSize: 256, jedecId: [239, 64, 21 + i], sr1: 0, sr2: 0, sr3: 96,
+      model, sizeBytes: size, pageSize: 256, jedecId: [239, 64, 20 + i], sr1: 0, sr2: 0, sr3: 96,
       busy: false, wel: false, powerDown: false, reads: 0, writes: 0, erases: 0, allocatedPages: 0, ignored: 0, unmodeled: 0,
     });
     assert.deepEqual(JSON.parse(JSON.stringify(state)), state);
@@ -110,7 +109,7 @@ test('catalog, JSON state and model-dependent stimulus bounds through loadCircui
 test('ID framing, SFDP fallback, deep power-down, valid and invalid SPI modes', async () => {
   for (const [i, model] of Object.keys(W25QXX_MODELS).entries()) {
     const s = await make({ model });
-    const id = 0x14 + i;
+    const id = 0x13 + i;
     for (const mode of [0, 3, null]) {
       assert.deepEqual(s.txn([0x9f, 0, 0, 0], mode).slice(1), [239, 64, id + 1]);
     }

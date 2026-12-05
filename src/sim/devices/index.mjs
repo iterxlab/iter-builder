@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 ../clocks 的 CLOCKS 与各设备定义模块（120 个模块、260 种设备按首次按需懒加载，不提前解析未用到的设备模型）。
- * [OUTPUT]: DEVICE_TYPES（260 种 type → 定义的按需懒加载 Map）、describeDevices({descriptor?, uartDescriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
- * [POS]: sim/devices 的注册表；按 type 查件（loadCircuit / createWorld）只加载电路实际用到的设备模块；全量枚举（describeDevices / simCapabilities）按固定顺序补齐并校验全部 260 种设备。
+ * [INPUT]: 依赖 ../clocks 的 CLOCKS 与各设备定义模块（121 个模块、284 种设备按首次按需懒加载，不提前解析未用到的设备模型）。
+ * [OUTPUT]: DEVICE_TYPES（284 种 type → 定义的按需懒加载 Map）、describeDevices({descriptor?, uartDescriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
+ * [POS]: sim/devices 的注册表；按 type 查件（loadCircuit / createWorld）只加载电路实际用到的设备模块；全量枚举（describeDevices / simCapabilities）按固定顺序补齐并校验全部 284 种设备。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { createRequire } from 'node:module';
@@ -9,13 +9,13 @@ import { CLOCKS } from '../clocks.mjs';
 
 const req = createRequire(import.meta.url);
 
-/** [moduleSpecifier, exportNames, deviceTypes] — 按需加载单个设备模块，避免电路仿真时一口气解析全部 120 个文件。 */
+/** [moduleSpecifier, exportNames, deviceTypes] — 按需加载单个设备模块，避免电路仿真时一口气解析全部 121 个文件。 */
 const DEVICE_MODULES = [
   ["./audio/amp.mjs", ["audioAmp"], ["audio-amp"]],
   ["./audio/i2s.mjs", ["i2sAmp","i2sMic"], ["i2s-amp","i2s-mic"]],
   ["./audio/speaker.mjs", ["speaker"], ["speaker"]],
   ["./described/engine.mjs", ["i2cSensor","spiSensor"], ["i2c-sensor","spi-sensor"]],
-  ["./described/ms5xxx.mjs", ["ms5611Spi"], ["ms5611-spi"]],
+  ["./described/ms5xxx.mjs", ["ms5611Spi","ms5803_01baSpi","ms5803_14baSpi"], ["ms5611-spi","ms5803-01ba-spi","ms5803-14ba-spi"]],
   ["./display/ili9225.mjs", ["ili9225"], ["ili9225"]],
   ["./display/oled-ext.mjs", ["OLED_EXT_DEVICES"], ["ssd1327","ssd1327-spi","ssd1331","ssd1322","ch1115","ch1115-spi"]],
   ["./display/epaper-ext.mjs", ["EPAPER_EXT_DEVICES"], ["uc8151","jd79667"]],
@@ -141,6 +141,7 @@ const DEVICE_MODULES = [
   ["./output/timing-relay.mjs", ["timingRelay"], ["timing-relay"]],
   ["./output/uln2003.mjs", ["uln2003Stepper"], ["uln2003-stepper"]],
   ["./output/ws2812.mjs", ["ws2812"], ["ws2812"]],
+  ["./phase5-cp3-descriptors.mjs", ["PHASE5_CP3_DEVICES"], ["mlx90614","sgp41","bmi160","qmi8658","pcf8575","pcf8563","sd3078","mcp3421","ads1110","bma250e","sths34pf80","tsl2584","rm3100","si5351","sc7a20h","bmi160-spi","qmi8658-spi","rm3100-spi","mt6826s","mt6835","sc7a20h-spi","tpl0501"]],
 ];
 
 /** [moduleSpecifier, exportName, deviceTypes] — 单个内置描述文件按需编译，避免查一颗传感器一口气加载全部 44 份描述文件。 */
@@ -213,7 +214,7 @@ const UART_DESCRIBED_MODULES = [
 ];
 
 /** 保持 describeDevices / 全量遍历与原 ALL 声明次序完全一致。 */
-const DEVICE_ORDER = ["button","analog","digital-sensor","touch-key","pir","keypad","rotary-encoder","xpt2046","ft6236","gt911","dht","hcsr04","hx711","hx710a","hx710b","tcs3200","tcs34725","tsl2561","ap3216c","apds9900","apds9930","as5600","at24cxx","mt6701","mt6701-ssi","i2c-regs","i2c-monitor","spi-monitor","i2c-sensor","spi-sensor","sht3x","aht","am2320","ds18b20","lm75","lm75a","lm75b","tmp75","tmp275","tmp102","bmp180","bmp388","bmp280","bme280","bmp280-spi","bme280-spi","bme680","bme680-spi","bme688","bme688-spi","bmp580-spi","lps25h-spi","scd30","scd40","scd41","sgp30","ens160","ccs811","bh1750","tsl2591","vl53l0x","vl53l1x","vl6180x","ina219","ina226","ina231","ds1307","ds3231","max30100","max30102","max30105","lis3dh","sc7a20","mpu6050","mpu6500","mpu9250","icm20689","adxl362","l3g4200d-spi","hmc5883l","qmc5883l","pcf8574","mcp23017","pca9685","mcp4725","sht4x","sht2x","htu21d","hdc1080","ads1115","ads1015","ina3221","adxl345","adxl345-spi","sgp40","max31865","mcp9808","shtc3","max17043","max17044","ms5611","ms5803-01ba","ms5803-14ba","ms5837-30ba","ms5837-02ba","lsm6ds3","lsm6ds3-spi","lsm6dso","lsm6dso-spi","l3g4200d","mma8451","mma8452","veml7700","opt3001","opt3002","max31856","mcp9600","mpl3115a2","bmp580","lps25h","lps35hw","lps35hw-spi","xl9535","xl9555","htu31d","qmc5883p","ak09911","amg8833","bma400","itg3205","icm20602","icm20602-spi","adxl346","adxl346-spi","lsm303dlhc-accel","lsm303dlhc-mag","mt6816","ad7793","nsht30","icm20948","icm20948-spi","bmp388-spi","ens160-spi","lis3dh-spi","mpu6500-spi","ms5611-spi","ads1118","ads1256","vc0706","gnss","mhz19","winsen-gas","pms5003","pms7003","pms3003","pms5003st","ld2410","ld2450","ir-receiver","rf-receiver","uart-peer","mfrc522","pn532","paj7620","max6675","max31855","w25qxx","sd-card","led","servo","ws2812","74hc595","buffer","bus-gate","h-bridge","dc-motor","low-side-switch","stepper-driver","uln2003-stepper","switch-actuator","timing-relay","rf-transmitter","ir-transmitter","ad9833","ssd1306","ssd1306-spi","ssd1315","ssd1315-spi","ssd1309","ssd1309-spi","sh1106","sh1106-spi","st7789","ili9341","st7735","st7735s","gc9a01","ili9486","ili9488","max7219","tm1637","tm1650","ssd1680","hd44780","hd44780-i2c","ht1621b","st7796s","ili9225","ssd1327","ssd1327-spi","ssd1331","ssd1322","ch1115","ch1115-spi","uc8151","jd79667","st7920","uc1701","speaker","i2s-amp","i2s-mic","audio-amp","wm8960","dfplayer-mini","yx5300","jq-dy-player","trigger-player","syn6288","wifi-ap","wifi-client","ble-central","ble-peripheral","mcp2515","nrf24l01","w5500","enc28j60","at-modem","esp-at","serial-hmi","rs485","rs232","uart-bridge","uart-event","fingerprint","uart-sensor","modbus-meter","ndir-gas","mmwave-radar","dy-player","opto-coupler","analog-conditioner","can-transceiver","sx127x","tca9548a","hc165","mcp3008","pcf8591","hlw8012","bl0942","ht16k33"];
+const DEVICE_ORDER = ["button","analog","digital-sensor","touch-key","pir","keypad","rotary-encoder","xpt2046","ft6236","gt911","dht","hcsr04","hx711","hx710a","hx710b","tcs3200","tcs34725","tsl2561","ap3216c","apds9900","apds9930","as5600","at24cxx","mt6701","mt6701-ssi","i2c-regs","i2c-monitor","spi-monitor","i2c-sensor","spi-sensor","sht3x","aht","am2320","ds18b20","lm75","lm75a","lm75b","tmp75","tmp275","tmp102","bmp180","bmp388","bmp280","bme280","bmp280-spi","bme280-spi","bme680","bme680-spi","bme688","bme688-spi","bmp580-spi","lps25h-spi","scd30","scd40","scd41","sgp30","ens160","ccs811","bh1750","tsl2591","vl53l0x","vl53l1x","vl6180x","ina219","ina226","ina231","ds1307","ds3231","max30100","max30102","max30105","lis3dh","sc7a20","mpu6050","mpu6500","mpu9250","icm20689","adxl362","l3g4200d-spi","hmc5883l","qmc5883l","pcf8574","mcp23017","pca9685","mcp4725","sht4x","sht2x","htu21d","hdc1080","ads1115","ads1015","ina3221","adxl345","adxl345-spi","sgp40","max31865","mcp9808","shtc3","max17043","max17044","ms5611","ms5803-01ba","ms5803-14ba","ms5837-30ba","ms5837-02ba","lsm6ds3","lsm6ds3-spi","lsm6dso","lsm6dso-spi","l3g4200d","mma8451","mma8452","veml7700","opt3001","opt3002","max31856","mcp9600","mpl3115a2","bmp580","lps25h","lps35hw","lps35hw-spi","xl9535","xl9555","htu31d","qmc5883p","ak09911","amg8833","bma400","itg3205","icm20602","icm20602-spi","adxl346","adxl346-spi","lsm303dlhc-accel","lsm303dlhc-mag","mt6816","ad7793","nsht30","icm20948","icm20948-spi","bmp388-spi","ens160-spi","lis3dh-spi","mpu6500-spi","ms5611-spi","ads1118","ads1256","vc0706","gnss","mhz19","winsen-gas","pms5003","pms7003","pms3003","pms5003st","ld2410","ld2450","ir-receiver","rf-receiver","uart-peer","mfrc522","pn532","paj7620","max6675","max31855","w25qxx","sd-card","led","servo","ws2812","74hc595","buffer","bus-gate","h-bridge","dc-motor","low-side-switch","stepper-driver","uln2003-stepper","switch-actuator","timing-relay","rf-transmitter","ir-transmitter","ad9833","ssd1306","ssd1306-spi","ssd1315","ssd1315-spi","ssd1309","ssd1309-spi","sh1106","sh1106-spi","st7789","ili9341","st7735","st7735s","gc9a01","ili9486","ili9488","max7219","tm1637","tm1650","ssd1680","hd44780","hd44780-i2c","ht1621b","st7796s","ili9225","ssd1327","ssd1327-spi","ssd1331","ssd1322","ch1115","ch1115-spi","uc8151","jd79667","st7920","uc1701","speaker","i2s-amp","i2s-mic","audio-amp","wm8960","dfplayer-mini","yx5300","jq-dy-player","trigger-player","syn6288","wifi-ap","wifi-client","ble-central","ble-peripheral","mcp2515","nrf24l01","w5500","enc28j60","at-modem","esp-at","serial-hmi","rs485","rs232","uart-bridge","uart-event","fingerprint","uart-sensor","modbus-meter","ndir-gas","mmwave-radar","dy-player","opto-coupler","analog-conditioner","can-transceiver","sx127x","tca9548a","hc165","mcp3008","pcf8591","hlw8012","bl0942","ht16k33","mlx90614","sgp41","bmi160","qmi8658","pcf8575","pcf8563","sd3078","mcp3421","ads1110","bma250e","sths34pf80","tsl2584","rm3100","si5351","sc7a20h","bmi160-spi","qmi8658-spi","rm3100-spi","mt6826s","mt6835","sc7a20h-spi","tpl0501","ms5803-01ba-spi","ms5803-14ba-spi"];
 
 const ENTRY_BY_TYPE = new Map();
 for (const entry of DEVICE_MODULES) {

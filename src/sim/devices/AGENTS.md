@@ -1,5 +1,7 @@
 # devices/
 
+2026-12-05（Phase 5 Checkpoint 3 描述符与高频 IC 扩充）：新增 phase5-cp3-descriptors.mjs（mlx90614 SMBus+PEC、sgp41、bmi160/bmi160-spi、qmi8658/qmi8658-spi、pcf8575 16 位准双向口、pcf8563/sd3078 RTC、mcp3421/ads1110 stream ADC、bma250e、sths34pf80、tsl2584、rm3100/rm3100-spi、si5351、sc7a20h/sc7a20h-spi、mt6826s/mt6835 16 位 SPI 磁编码器、tpl0501 SPI 数字电位器），ms5xxx.mjs 新增 ms5803-01ba-spi 与 ms5803-14ba-spi，w25qxx.mjs 补入 W25Q80，audio/amp.mjs 补入 TPA3116D2/TPA3118 与 8002D。
+
 2026-12-05（Phase 3 总装）：index.mjs 汇总接入 260 种设备类型（+11）：新增 Phase 3A（phase3-physical.mjs：`opto-coupler` 光耦隔离、`analog-conditioner` 运放/比较器/电参调理与 world/rf-air 闭环空口 OOK/IR/nRF24/LoRa）、Phase 3B（net/phase3-net.mjs：`can-bus.mjs`、`can-transceiver`、`sx127x` LoRa）、Phase 3C（phase3-ic-pack.mjs：`tca9548a`、`hc165`、`mcp3008`、`pcf8591`、`hlw8012`、`bl0942`、`ht16k33` 与 uart/described-engine `u24le`/`i24le`/`invSum8` 增量扩展）。
 2026-12-05（Phase 2 总装）：index.mjs 汇总接入 249 种设备类型（+31）：新增 Phase 2A（rs485 autoDirection 与 sp485e/tp8485e/RS232 别名、uart/described-engine.mjs 声明式 UART 引擎与 modbus-meter/ndir-gas/mmwave-radar/dy-player/uart-sensor）、Phase 2B（described SPI 扩展、nsht30、icm20948/icm20948-spi 与 phase2-spi-companions）、Phase 2C（display/phase2-displays.mjs 12 块单/彩/墨水屏 + ST7789V2/ST7796S/GC9A01 flip-x、input/touch.mjs 电阻/电容触摸 xpt2046/ft6236/gt911）、Phase 2D（net/ethernet-lan.mjs、w5500、enc28j60）。
 2026-12-04（Phase 2B）：described 引擎升级 5 项能力（spi-sensor 内联、spi.addrBytes: 2、spi.statusByte、i2c.pec: true、readLenFrom 与 gatePin），新增 nsht30 与 icm20948/icm20948-spi；新增 phase2-spi-companions.mjs 汇总导出 spiSensor 与 5 颗手写 I2C→SPI 伴生模型（bmp388-spi、ens160-spi、lis3dh-spi、mpu6500-spi、ms5611-spi）供 index.mjs 统一注册。
@@ -19,7 +21,7 @@
 > L2 | 父级: ../AGENTS.md
 
 成员清单
-index.mjs: 按需懒加载注册表 DEVICE_TYPES（120 个模块、260 种设备，按 type 查件仅加载单个对应模块并校验 set 以外动作的 validate，全量遍历与 describeDevices 按固定次序补齐全部 260 种设备）与带语义版本的机器可读目录 describeDevices({descriptor?})；设备增删只改这张表。条目的 chips 是逐条对照规格书后由该模型覆盖的芯片型号（宿主按型号映射），不按名字相似声明。
+index.mjs: 按需懒加载注册表 DEVICE_TYPES（121 个模块、284 种设备，按 type 查件仅加载单个对应模块并校验 set 以外动作的 validate，全量遍历与 describeDevices 按固定次序补齐全部 284 种设备）与带语义版本的机器可读目录 describeDevices({descriptor?})；设备增删只改这张表。条目的 chips 是逐条对照规格书后由该模型覆盖的芯片型号（宿主按型号映射），不按名字相似声明。
 define.mjs: 参数规格（int/num/oneOf/flag/address/any/text/orModel）、动作参数（actionArgs/actionValues/listOf/noArgs，JSON_TYPE 与 set 共用）、按参数覆盖多组型号的 chips + chipsBy（chipsByParam）、set 参数与状态观测声明（input/inputs/observe/observeInputs）、发布输出声明（publishes/publishedData，publisher 生成去重的 publish()），以及共用原语（dcSpi、playLevels）。
 phase2-spi-companions.mjs: Phase 2B 手写伴生 SPI 汇总出口；导出 PHASE2_SPI_COMPANIONS（bmp388Spi、ens160Spi、lis3dhSpi、mpu6500Spi、ms5611Spi）与 spiSensor，供 index.mjs 统一接入。
 reply.mjs: 请求-应答型 UART 器件共用的应答时刻规则 replyPort（端口安静一个字符时间后应答；io.uart(...).hostSending() 给出 MCU 正在发的字节），at-modem、esp-at、serial-hmi、uart-bridge、ld2410、ld2450、mhz19、winsen、pmsx003、dfplayer、aa-player、syn6288、vc0706 都经它应答；手册没给应答时延的器件不再各自取 1 ms 常数（HOST_CONTRACT §12.1）。
