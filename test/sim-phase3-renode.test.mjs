@@ -101,8 +101,18 @@ test('renodeProfile: existing bridged STM32 F1/F4 and non-STM32 headless profile
   const r4 = renodeProfile(makeBoard('arduino:renesas_uno:unor4wifi', { 'build.mcu': 'cortex-m4' }));
   assert.equal(r4?.id, 'ra4m1-wifi');
   assert.equal(r4?.repl, 'platforms/boards/arduino_uno_r4_minima.repl');
-  assert.equal(renodeProfile(makeBoard('arduino:renesas_uno:minima', { 'build.mcu': 'cortex-m4' })), null);
-  assert.equal(renodeProfile(makeBoard('Seeeduino:renesas_uno:XIAO_RA4M1', { 'build.mcu': 'cortex-m4' })), null);
+  for (const fqbn of [
+    'arduino:renesas_uno:minima',
+    'arduino:renesas_uno:nanor4',
+    'Seeeduino:renesas_uno:XIAO_RA4M1',
+  ]) {
+    const ra = renodeProfile(makeBoard(fqbn, { 'build.mcu': 'cortex-m4' }));
+    assert.equal(ra?.id, 'ra4m1', fqbn);
+    assert.equal(ra?.repl, 'platforms/boards/arduino_uno_r4_minima.repl', fqbn);
+    assert.equal(ra?.series, undefined, fqbn);
+  }
+  assert.equal(renodeProfile(makeBoard('arduino:renesas_portenta:portenta_c33', { 'build.mcu': 'cortex-m33' })), null);
+  assert.equal(renodeProfile(makeBoard('arduino:renesas:unknown', { 'build.mcu': 'cortex-m4' })), null);
 
   const due = renodeProfile(makeBoard('arduino:sam:arduino_due_x', { 'build.mcu': 'cortex-m3' }));
   assert.equal(due?.id, 'sam3x8e');
