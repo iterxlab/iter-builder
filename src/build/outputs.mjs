@@ -98,15 +98,24 @@ export async function mergeBootloader(props) {
   const file = props.resolve('bootloader.noblink') || props.resolve('bootloader.file');
   const sketchHex = path.join(buildPath, `${project}.hex`);
   const boot = file && path.join(props.get('runtime.platform.path'), 'bootloaders', file);
-  if (!boot || !(await exists(sketchHex)) || !(await exists(boot))) return null;
-  const memory = loadHex(new Map(), await fs.readFile(sketchHex, 'utf8'));
+  if (!boot) return null;
+  const [hasSketch, hasBoot] = await Promise.all([exists(sketchHex), exists(boot)]);
+  if (!hasSketch || !hasBoot) return null;
+  const isBinBoot = boot.toLowerCase().endsWith('.bin');
+  const [sketchText, bootData] = await Promise.all([
+    fs.readFile(sketchHex, 'utf8'),
+    isBinBoot ? fs.readFile(boot) : fs.readFile(boot, 'utf8'),
+  ]);
+  const memory = loadHex(new Map(), sketchText);
   /* bootloader 可以是 Intel HEX，也可以是从地址 0 起的原始 .bin（SAMD 系） */
-  if (boot.toLowerCase().endsWith('.bin')) (await fs.readFile(boot)).forEach((b, i) => memory.set(i, b));
-  else loadHex(memory, await fs.readFile(boot, 'utf8'));
+  if (isBinBoot) bootData.forEach((b, i) => memory.set(i, b));
+  else loadHex(memory, bootData);
   const segs = segments(memory);
   const out = path.join(buildPath, `${project}.with_bootloader.hex`);
-  await writeFileAtomic(out, dumpHex(segs));
-  await writeFileAtomic(path.join(buildPath, `${project}.with_bootloader.bin`), hexToBin(segs));
+  await Promise.all([
+    writeFileAtomic(out, dumpHex(segs)),
+    writeFileAtomic(path.join(buildPath, `${project}.with_bootloader.bin`), hexToBin(segs)),
+  ]);
   return out;
 }
 
@@ -115,8 +124,9 @@ export async function mergeBootloader(props) {
  *  用同一套稀疏内存图实现，免去宿主安装与架构问题（其 macOS 版在 Apple 芯片上会挂起）
  * ------------------------------------------------------------------ */
 export async function mergeHexFiles(inputs, output) {
+  const texts = await Promise.all(inputs.map((f) => fs.readFile(f, 'utf8')));
   const memory = new Map();
-  for (const f of inputs) loadHex(memory, await fs.readFile(f, 'utf8'));
+  for (const text of texts) loadHex(memory, text);
   await writeFileAtomic(output, dumpHex(segments(memory)));
   return output;
 }
@@ -145,6 +155,7 @@ export async function listArtifacts(buildDir, project) {
   const names = (await fs.readdir(buildDir)).filter((n) => n.startsWith(`${project}.`) && !n.endsWith('.cpp')).sort();
   return Promise.all(names.map(async (n) => {
     const p = path.join(buildDir, n);
-    return { name: n, path: p, size: (await fs.stat(p)).size, sha256: await sha256File(p) };
+    const [st, digest] = await Promise.all([fs.stat(p), sha256File(p)]);
+    return { name: n, path: p, size: st.size, sha256: digest };
   }));
 }

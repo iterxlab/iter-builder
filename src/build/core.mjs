@@ -92,10 +92,10 @@ async function restore(entry, archivePath, variantObjects) {
   if (!(await exists(path.join(entry, 'core.a')))) return false;
   await fs.mkdir(path.dirname(archivePath), { recursive: true });
   await fs.copyFile(path.join(entry, 'core.a'), archivePath);
-  for (const [i, obj] of variantObjects.entries()) {
+  await Promise.all(variantObjects.map(async (obj, i) => {
     await fs.mkdir(path.dirname(obj), { recursive: true });
     await fs.copyFile(path.join(entry, `variant-${i}.o`), obj);
-  }
+  }));
   return true;
 }
 
@@ -108,7 +108,7 @@ async function store(entry, archivePath, variantObjects) {
   const tmp = `${entry}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
   await fs.mkdir(tmp, { recursive: true });
   await fs.copyFile(archivePath, path.join(tmp, 'core.a'));
-  for (const [i, obj] of variantObjects.entries()) await fs.copyFile(obj, path.join(tmp, `variant-${i}.o`));
+  await Promise.all(variantObjects.map((obj, i) => fs.copyFile(obj, path.join(tmp, `variant-${i}.o`))));
   if (await exists(path.join(entry, 'core.a'))) { await rmrf(tmp); return; }
   await rmrf(entry);
   try { await renameRetry(tmp, entry); } catch (e) {

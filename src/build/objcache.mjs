@@ -351,17 +351,16 @@ export function createObjectCache({ root, ...scope }) {
     const k = await key(cmd, unit.source);
     if (!k) return false;
     const cwd = cmd.cwd ?? process.cwd();
-    const entries = [];
-    for (const d of deps) {
-      const abs = path.resolve(cwd, d);
-      const st = await fileState(abs);
-      if (!storable(st)) return false;
-      const sum = await digest(abs);
-      if (!sum) return false;
-      entries.push([normDep(abs), sum]);
-    }
-    const bytes = await fs.readFile(unit.object);
-    const resolve = await resolution(cmd, deps.map((d) => path.resolve(cwd, d)), { depfile: true });
+    const absDeps = deps.map((d) => path.resolve(cwd, d));
+    const states = await Promise.all(absDeps.map(fileState));
+    if (!states.every(storable)) return false;
+    const [depDigests, bytes, resolve] = await Promise.all([
+      Promise.all(absDeps.map(digest)),
+      fs.readFile(unit.object),
+      resolution(cmd, absDeps, { depfile: true }),
+    ]);
+    if (depDigests.some((sum) => !sum)) return false;
+    const entries = absDeps.map((abs, i) => [normDep(abs), depDigests[i]]);
     const manifest = { deps: entries, context: scanContext(bytes, context(cmd)), resolve, object: sha256(bytes) };
     const dir = entriesDir(k);
     const target = path.join(dir, sha256(JSON.stringify([manifest.deps, manifest.context, manifest.resolve])).slice(0, 32));
@@ -371,8 +370,10 @@ export function createObjectCache({ root, ...scope }) {
      * 暂存写到一半找不到目录（ENOENT）：这个条目没入缓存，只损失共用，不影响本次编译 */
     try {
       await fs.mkdir(tmp, { recursive: true });
-      await fs.writeFile(path.join(tmp, 'object.o'), bytes);
-      await fs.writeFile(path.join(tmp, 'manifest.json'), JSON.stringify(manifest));
+      await Promise.all([
+        fs.writeFile(path.join(tmp, 'object.o'), bytes),
+        fs.writeFile(path.join(tmp, 'manifest.json'), JSON.stringify(manifest)),
+      ]);
       await publish(tmp, target);
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;

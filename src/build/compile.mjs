@@ -91,8 +91,9 @@ async function upToDate(object, fingerprint, cwd = process.cwd(), stat = (p) => 
     fs.readFile(object.replace(/\.o$/, '.d'), 'utf8').catch(() => null),
   ]);
   if (!st || fp !== fingerprint || dep === null) return false;
-  for (const d of parseDepfile(dep)) {
-    const ds = await stat(path.resolve(cwd, d));
+  const deps = parseDepfile(dep);
+  const depStats = await Promise.all(deps.map((d) => stat(path.resolve(cwd, d))));
+  for (const ds of depStats) {
     if (!ds || ds.mtimeMs > st.mtimeMs) return false;
   }
   return true;

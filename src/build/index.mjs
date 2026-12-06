@@ -455,5 +455,5 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
 
 async function exportArtifacts(artifacts, outDir) {
   await fs.mkdir(outDir, { recursive: true });
-  for (const a of artifacts) await fs.copyFile(a.path, path.join(outDir, a.name));
+  await Promise.all(artifacts.map((a) => fs.copyFile(a.path, path.join(outDir, a.name))));
 }
