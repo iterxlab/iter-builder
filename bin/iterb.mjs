@@ -15,10 +15,15 @@ if (major < 20 || (major === 20 && minor < 19)) {
   process.exit(3);
 }
 
+/* 本地/信息类命令不联网，跳过代理重执行免双进程开销 */
+const NO_NETWORK_CMDS = new Set(['--version', 'version', '--help', '-h', 'help', 'list', 'boards', 'ports', 'new', 'gc']);
+const firstArg = process.argv[2];
+const skipProxyReexec = !firstArg || NO_NETWORK_CMDS.has(firstArg) || process.argv.includes('--help') || process.argv.includes('-h');
+
 /* 内置 fetch 只在 Node 22.21+/24+ 且 NODE_USE_ENV_PROXY=1 时读取代理环境变量 */
 const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
 const proxyCapable = major >= 24 || (major === 22 && minor >= 21);
-if (proxy && proxyCapable && process.env.NODE_USE_ENV_PROXY === undefined && process.env.ITERB_NO_PROXY_REEXEC !== '1') {
+if (!skipProxyReexec && proxy && proxyCapable && process.env.NODE_USE_ENV_PROXY === undefined && process.env.ITERB_NO_PROXY_REEXEC !== '1') {
   /* 信号转发给子进程、自己不因信号退出：按 PID 发来的 SIGINT/SIGTERM（IDE、agent）也能让子进程体面收尾，不留孤儿 */
   const child = spawn(process.execPath, ['--disable-warning=UNDICI-EHPA', ...process.argv.slice(1)], {
     stdio: 'inherit', env: { ...process.env, NODE_USE_ENV_PROXY: '1' },

@@ -25,21 +25,22 @@ async function runtimeFiles(relative, files) {
     });
   }
   if (stat.isFile()) { files.push(relative); return; }
-  for (const name of await fs.readdir(entry)) {
-    if (EXCLUDED.has(name)) continue;
-    await runtimeFiles(`${relative}/${name}`, files);
-  }
+  const names = await fs.readdir(entry);
+  await Promise.all(names.filter((name) => !EXCLUDED.has(name)).map((name) => runtimeFiles(`${relative}/${name}`, files)));
 }
 
 /** 包版本是发布标识；apiVersion 是兼容合同；digest 标识本次实际运行树。 */
 export async function runtimeInfo() {
   try {
     const files = [];
-    for (const relative of ['package.json', 'bin', 'src']) await runtimeFiles(relative, files);
+    await Promise.all(['package.json', 'bin', 'src'].map((relative) => runtimeFiles(relative, files)));
+    const sorted = files.sort();
+    const buffers = await Promise.all(sorted.map((relative) => fs.readFile(path.join(ROOT, relative))));
     const hash = createHash('sha256');
     let metadata;
-    for (const relative of files.sort()) {
-      const bytes = await fs.readFile(path.join(ROOT, relative));
+    for (let i = 0; i < sorted.length; i++) {
+      const relative = sorted[i];
+      const bytes = buffers[i];
       hash.update(relative).update('\0').update(bytes).update('\0');
       if (relative === 'package.json') metadata = JSON.parse(bytes.toString('utf8'));
     }
