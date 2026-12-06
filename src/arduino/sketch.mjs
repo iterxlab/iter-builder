@@ -147,17 +147,20 @@ async function writeIfChanged(file, data) {
 const COMPILE = /\.(c|cpp|cc|cxx|S|s)$/;
 
 async function sketchFiles(sketch) {
-  return [
-    ...(await walkFiles(sketch.dir, { recursive: false })),
-    ...(await walkFiles(path.join(sketch.dir, 'src'))),
-  ].filter((f) => SOURCE.test(f));
+  const [rootFiles, srcFiles] = await Promise.all([
+    walkFiles(sketch.dir, { recursive: false }),
+    walkFiles(path.join(sketch.dir, 'src')),
+  ]);
+  return [...rootFiles, ...srcFiles].filter((f) => SOURCE.test(f));
 }
 
 /** 预构建前清掉 build/sketch 里不再属于 sketch 的旧源文件（.o/.d 保留给增量判定）。 */
 export async function pruneSketchDir(sketch, outDir) {
+  const [files, existing] = await Promise.all([sketchFiles(sketch), walkFiles(outDir)]);
   const keep = new Set([path.join(outDir, `${sketch.mainFile}.cpp`),
-    ...(await sketchFiles(sketch)).map((f) => path.join(outDir, path.relative(sketch.dir, f)))]);
-  for (const f of await walkFiles(outDir)) if (SOURCE.test(f) && !keep.has(f)) await fs.rm(f, { force: true });
+    ...files.map((f) => path.join(outDir, path.relative(sketch.dir, f)))]);
+  const stale = existing.filter((f) => SOURCE.test(f) && !keep.has(f));
+  if (stale.length) await Promise.all(stale.map((f) => fs.rm(f, { force: true })));
 }
 
 /**
@@ -168,11 +171,19 @@ export async function pruneSketchDir(sketch, outDir) {
 export async function stageSketch(sketch, outDir) {
   await fs.mkdir(outDir, { recursive: true });
   const mergedFile = path.join(outDir, `${sketch.mainFile}.cpp`);
-  await writeIfChanged(mergedFile, await mergeSketch(sketch));
-  for (const f of await sketchFiles(sketch)) {
+  const [merged, files] = await Promise.all([mergeSketch(sketch), sketchFiles(sketch)]);
+  const dirs = new Set();
+  const copies = files.map((f) => {
     const dest = path.join(outDir, path.relative(sketch.dir, f));
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await writeIfChanged(dest, await fs.readFile(f));
+    dirs.add(path.dirname(dest));
+    return { src: f, dest };
+  });
+  await Promise.all([
+    writeIfChanged(mergedFile, merged),
+    ...[...dirs].map((d) => fs.mkdir(d, { recursive: true })),
+  ]);
+  if (copies.length) {
+    await Promise.all(copies.map(async ({ src, dest }) => writeIfChanged(dest, await fs.readFile(src))));
   }
   const all = (await walkFiles(outDir)).filter((f) => COMPILE.test(f) && f !== mergedFile);
   return { mergedFile, sources: [mergedFile, ...all] };

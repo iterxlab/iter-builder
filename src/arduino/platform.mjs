@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./properties 的解析器，node:fs。
- * [OUTPUT]: 对外提供 COMMON_BOARDS、expandBoard（短名 → FQBN）、parseFqbn、formatFqbn、loadPlatformFiles、listBoards、listPlatformBoards、matchBoardsByUsb。
+ * [OUTPUT]: 对外提供 COMMON_BOARDS、expandBoard（短名 → FQBN）、parseFqbn、formatFqbn、loadPlatformFiles、loadPlatformUsbProps、listBoards、listPlatformBoards、matchBoardsByUsb。
  * [POS]: arduino 的平台文件层；读 platform.txt(+local)/boards.txt(+local)，列板卡、校验菜单、按 USB VID/PID 识别板卡。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -190,6 +190,45 @@ export function listBoards(platformId, boards) {
     });
   }
   return out;
+}
+
+/** 仅扫描 boards.txt + boards.local.txt 中与 USB VID/PID 相关的行（免读 platform.txt 与 99%+ 无关属性，供端口发现使用）。 */
+function scanUsbProps(text, map) {
+  const len = text.length;
+  let pos = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (pos < len) {
+    let nl = text.indexOf('\n', pos);
+    if (nl === -1) nl = len;
+    const end = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    let ls = pos;
+    while (ls < end && text.charCodeAt(ls) <= 32) ls++;
+    pos = nl + 1;
+    if (ls >= end || text.charCodeAt(ls) === 35) continue;
+    const eq = text.indexOf('=', ls);
+    if (eq <= ls || eq >= end) continue;
+    const dot = text.indexOf('.', ls);
+    if (dot <= ls || dot >= eq) continue;
+    if (!text.startsWith('.vid.', dot) && !text.startsWith('.pid.', dot) && !text.startsWith('.upload_port.', dot)) continue;
+    let ke = eq;
+    while (ke > ls && text.charCodeAt(ke - 1) <= 32) ke--;
+    let vs = eq + 1;
+    while (vs < end && text.charCodeAt(vs) <= 32) vs++;
+    let ve = end;
+    while (ve > vs && text.charCodeAt(ve - 1) <= 32) ve--;
+    map.set(text.slice(ls, ke), text.slice(vs, ve));
+  }
+}
+
+export async function loadPlatformUsbProps(dir) {
+  const [bTxt, blTxt] = await Promise.all([
+    readTextOptional(path.join(dir, 'boards.txt')),
+    readTextOptional(path.join(dir, 'boards.local.txt')),
+  ]);
+  if (bTxt === null) return null;
+  const map = new Map();
+  scanUsbProps(bTxt, map);
+  if (blTxt !== null) scanUsbProps(blTxt, map);
+  return map;
 }
 
 /** USB 身份 → 候选板卡：同时识别 vid.N/pid.N 与 upload_port.N.vid/pid 两种写法。 */

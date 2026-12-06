@@ -4,7 +4,7 @@
  * [POS]: device 的端口发现层；serial-discovery 列串口，再用已装平台 boards.txt 的 VID/PID 识别板卡。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { loadPlatformFiles, matchBoardsByUsb } from '../arduino/platform.mjs';
+import { loadPlatformUsbProps, matchBoardsByUsb } from '../arduino/platform.mjs';
 import { listInstalledPlatforms } from '../store/install.mjs';
 import { ensureBuiltinTool, PluggableClient } from './pluggable.mjs';
 
@@ -35,8 +35,8 @@ async function usbIndex(ctx) {
     unique.push(p);
   }
   const loaded = await Promise.all(unique.map(async (p) => {
-    const files = await loadPlatformFiles(p.dir).catch(() => null);
-    return files ? { id: p.id, boards: files.boards } : null;
+    const boards = await loadPlatformUsbProps(p.dir).catch(() => null);
+    return boards ? { id: p.id, boards } : null;
   }));
   return loaded.filter(Boolean);
 }
