@@ -4,7 +4,7 @@
  * [POS]: sim/devices 的 Phase 2B 伴生 SPI 汇总出口；协调器只需在 src/sim/devices/index.mjs 展开 spiSensor 与 ...PHASE2_SPI_COMPANIONS 即可完成全部注册（nsht30、icm20948、icm20948-spi 已通过 DESCRIPTORS → MORE_DESCRIBED 自动注册）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { spiSensor } from './described/index.mjs';
+import { spiSensor } from './described/engine.mjs';
 import { ms5611Spi } from './described/ms5xxx.mjs';
 import { bmp388Spi } from './input/bmp388.mjs';
 import { ens160Spi } from './input/ens160.mjs';
