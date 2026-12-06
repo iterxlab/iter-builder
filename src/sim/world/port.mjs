@@ -26,6 +26,50 @@ export const TIME_EPSILON_US = 0.0005;
 export const PHASE = Object.freeze({ observe: 0, input: 1, settled: 2 });
 const PHASE_ORDER = new Set(Object.values(PHASE));
 
+/* 最小二叉堆：按 (due, phase, seq) 升序，保证同 (due, phase) 严格 FIFO；取消与触发均以 timer.done 懒跳过，O(1) 取消、O(log N) 入/出堆。 */
+function timerBefore(a, b) {
+  return a.due < b.due || (a.due === b.due && (a.phase < b.phase || (a.phase === b.phase && a.seq < b.seq)));
+}
+
+function heapPush(heap, item) {
+  let i = heap.length;
+  heap.push(item);
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (!timerBefore(item, heap[parent])) break;
+    heap[i] = heap[parent];
+    i = parent;
+  }
+  heap[i] = item;
+}
+
+function heapPop(heap) {
+  const len = heap.length;
+  if (len === 0) return undefined;
+  const top = heap[0];
+  const last = heap.pop();
+  const n = len - 1;
+  if (n > 0) {
+    let i = 0;
+    for (;;) {
+      const left = (i << 1) + 1;
+      if (left >= n) break;
+      const right = left + 1;
+      const smallest = right < n && timerBefore(heap[right], heap[left]) ? right : left;
+      if (!timerBefore(heap[smallest], last)) break;
+      heap[i] = heap[smallest];
+      i = smallest;
+    }
+    heap[i] = last;
+  }
+  return top;
+}
+
+function heapPeek(heap) {
+  while (heap.length && heap[0].done) heapPop(heap);
+  return heap.length ? heap[0] : undefined;
+}
+
 export class McuPort {
   /**
    * @param {{engine: string, caps: string[], resolve: (name: string) => string|null, hw: object, buses?: {i2c?: number, spi?: number, uart?: number}, via?: string}} o
@@ -39,6 +83,8 @@ export class McuPort {
     this.pins = new Map();
     this.anyPin = [];
     this.timers = [];
+    this.inputTimers = [];
+    this.timerSeq = 0;
     this.timeline = [];
     this.timelineTruncated = false;
     this.analogs = new Map();
@@ -226,44 +272,37 @@ export class McuPort {
   }
 
   /* 绝对时刻定时：已过去的时刻在下一次 fireDue 立即补上，确定性波形因此不会累积漂移。
-   * 队列按 (时刻, 阶段) 排序，同键先排先跑；到点回调里新排的同刻同阶段定时器（如 after(0)）仍在更晚阶段之前跑完 */
+   * 队列按 (时刻, 阶段, 序号) 排序，同键先排先跑；到点回调里新排的同刻同阶段定时器（如 after(0)）仍在更晚阶段之前跑完 */
   at(dueUs, fn, phase = PHASE.input) {
     if (!PHASE_ORDER.has(phase)) throw new Error(`invalid timer phase: ${phase}`);
-    const timer = { due: dueUs, phase, fn };
-    const timers = this.timers;
-    const len = timers.length;
-    if (!len || timers[len - 1].due < dueUs || (timers[len - 1].due === dueUs && timers[len - 1].phase <= phase)) {
-      timers.push(timer);
-    } else {
-      let lo = 0; let hi = len;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        const t = timers[mid];
-        if (t.due < dueUs || (t.due === dueUs && t.phase <= phase)) lo = mid + 1;
-        else hi = mid;
-      }
-      timers.splice(lo, 0, timer);
-    }
+    const timer = { due: dueUs, phase, seq: ++this.timerSeq, fn, done: false };
+    heapPush(this.timers, timer);
+    if (phase === PHASE.input) heapPush(this.inputTimers, timer);
     /* 固件运行途中排进来的定时器：立刻收紧引擎这一步的终点，否则会迟到一整个时间片（带阶段：observeAcross 的引擎只让输入阶段收紧） */
     this.hw.retarget?.(timer.due, timer.phase);
-    return () => { const i = timers.indexOf(timer); if (i >= 0) timers.splice(i, 1); };
+    return () => { timer.done = true; timer.fn = null; };
   }
 
-  nextDueUs() { return this.stopped ? Infinity : this.timers[0]?.due ?? Infinity; }
+  nextDueUs() { return this.stopped ? Infinity : heapPeek(this.timers)?.due ?? Infinity; }
 
   /* 下一个输入阶段的定时器（刺激、设备定时器、发布、总线节拍——可能改变固件看到的东西）；观测阶段（observe、settled）不算 */
-  nextInputDueUs() { return this.stopped ? Infinity : this.timers.find((t) => t.phase === PHASE.input)?.due ?? Infinity; }
+  nextInputDueUs() { return this.stopped ? Infinity : heapPeek(this.inputTimers)?.due ?? Infinity; }
 
   /* 补读观测（hw.observeAcross 的引擎在每批指令之后调用，us 是 CPU 此刻的时刻）：队首早于 us 的观测阶段定时器按各自的时刻依次触发，
    * 触发期间 nowUs() 是那个定时器自己的时刻。这些引擎上世界状态只在网格点与输入时刻变化（esp-emu：主机只在批网格点处理固件输出），
    * 所以补读到的正是那一刻的世界。碰到输入阶段的定时器就停：它本该截住 CPU，越过它是引擎的错，由引擎报告。
    * 停止之后与 fireDue 同一规则：只补完停止那一刻的 observe。 */
   observeBefore(us) {
-    while (this.timers.length && this.timers[0].phase !== PHASE.input && this.timers[0].due < us - TIME_EPSILON_US) {
-      if (this.stopped && (this.timers[0].phase !== PHASE.observe || this.timers[0].due > this.stopped.stoppedAtUs + TIME_EPSILON_US)) break;
-      const timer = this.timers.shift();
-      this.observingAt = timer.due;
-      try { timer.fn(); } finally { this.observingAt = undefined; }
+    for (;;) {
+      const top = heapPeek(this.timers);
+      if (!top || top.phase === PHASE.input || top.due >= us - TIME_EPSILON_US) break;
+      if (this.stopped && (top.phase !== PHASE.observe || top.due > this.stopped.stoppedAtUs + TIME_EPSILON_US)) break;
+      heapPop(this.timers);
+      top.done = true;
+      const fn = top.fn;
+      top.fn = null;
+      this.observingAt = top.due;
+      try { fn(); } finally { this.observingAt = undefined; }
     }
   }
 
@@ -272,10 +311,16 @@ export class McuPort {
   }
 
   fireDue() {
-    while (this.timers.length && this.timers[0].due <= this.nowUs() + TIME_EPSILON_US) {
+    for (;;) {
+      const top = heapPeek(this.timers);
+      if (!top || top.due > this.nowUs() + TIME_EPSILON_US) break;
       // 失败后同刻观测仍完成；本时刻下一步输入以及更晚的刺激都不执行。
-      if (this.stopped && (this.timers[0].phase !== PHASE.observe || this.timers[0].due > this.stopped.stoppedAtUs + TIME_EPSILON_US)) break;
-      this.timers.shift().fn();
+      if (this.stopped && (top.phase !== PHASE.observe || top.due > this.stopped.stoppedAtUs + TIME_EPSILON_US)) break;
+      heapPop(this.timers);
+      top.done = true;
+      const fn = top.fn;
+      top.fn = null;
+      fn();
     }
   }
 

@@ -361,8 +361,9 @@ function createSlots(jobs) {
  *  因此结果与纯串行逐项相同。目录增长后，已知过期的推测立即按新快照重排，主循环不必轮到它时再串行等一次。
  * ------------------------------------------------------------------ */
 async function stillMissing(header, includes) {
-  for (const d of includes) if (await fs.access(path.join(d, header)).then(() => true, () => false)) return false;
-  return true;
+  if (!includes.length) return true;
+  const hits = await Promise.all(includes.map((d) => fs.access(path.join(d, header)).then(() => true, () => false)));
+  return !hits.some(Boolean);
 }
 
 const samePrefix = (snap, includes) => snap.length <= includes.length && snap.every((d, i) => d === includes[i]);
@@ -592,13 +593,15 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
       const real = await traceChain(file, cur, chain.map((c) => c.lib), taken);
       if (real) {
         use = real;
+        const realSrcs = await Promise.all(real.map(({ lib }) => sourcesOf(lib)));
         const at = [{ includes: cur, rest: real }];
-        for (const [k, { lib }] of real.entries()) at.push({ includes: [...at.at(-1).includes, ...(await sourcesOf(lib)).includes], rest: real.slice(k + 1) });
+        for (let k = 0; k < real.length; k++) at.push({ includes: [...at.at(-1).includes, ...realSrcs[k].includes], rest: real.slice(k + 1) });
         derived.set(file, at);
       }
     }
+    const useSrcs = await Promise.all(use.map(({ lib }) => sourcesOf(lib)));
     const steps = [cur]; // 当前这一步（cur 就是 includes 时）由 resolve 用推测或现跑解决，不重复起跑
-    for (const { lib } of use) steps.push([...steps.at(-1), ...(await sourcesOf(lib)).includes]);
+    for (let k = 0; k < use.length; k++) steps.push([...steps.at(-1), ...useSrcs[k].includes]);
     return steps;
   };
   /* 编译器给出的缺失链；拿不到 -H（自定义配方）或预处理报了别的错时为 null，照旧用静态链 */
@@ -606,7 +609,8 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
     let libs = candidates;
     for (const tried = new Set(libs); ;) {
       const owners = []; const dirs = [...cur];
-      for (const lib of libs) for (const d of (await sourcesOf(lib)).includes) { dirs.push(d); owners.push([d, lib]); }
+      const libSrcs = await Promise.all(libs.map((lib) => sourcesOf(lib)));
+      for (let i = 0; i < libs.length; i++) for (const d of libSrcs[i].includes) { dirs.push(d); owners.push([d, libs[i]]); }
       const r = await probe.trace(file, dirs);
       if (!r) return null;
       const out = [];

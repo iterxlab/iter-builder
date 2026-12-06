@@ -95,18 +95,25 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
   /* switchOn：器件自己的电源开关（{device, power} 刺激），powered：此刻实际有没有电 = 开关开着且供电来源有电（world.supplied） */
   const live = { powered: true, switchOn: true, armed: false, inst: null };
   const gate = (fn) => (...args) => (live.powered ? fn(...args) : undefined);
+  const gate0 = (fn) => () => (live.powered ? fn() : undefined);
+  const gate1 = (fn) => (a) => (live.powered ? fn(a) : undefined);
+  const gate2 = (fn) => (a, b) => (live.powered ? fn(a, b) : undefined);
+  const gate3 = (fn) => (a, b, c) => (live.powered ? fn(a, b, c) : undefined);
   const isPowered = () => live.powered;
-  const linked = () => !busGates.length || (live.powered && busGates.every((item) => item.connected()));
+  const hasBusGates = busGates.length > 0;
+  const linked = hasBusGates
+    ? () => live.powered && busGates.every((item) => item.connected())
+    : () => true;
   const transportPower = [];
   const io = {
     id: spec.id, params: spec.params, pins, timing,
     nowUs: () => port.nowUs(),
-    after: (us, fn) => port.after(us, gate(fn)),
-    at: (us, fn) => port.at(us, gate(fn)),
-    onPin: (key, fn) => port.onPin(pins[key], gate(fn)),
+    after: (us, fn) => port.after(us, gate0(fn)),
+    at: (us, fn) => port.at(us, gate0(fn)),
+    onPin: (key, fn) => port.onPin(pins[key], gate2(fn)),
     level: (key) => port.level(pins[key]),
     mcu: (key) => port.mcu(pins[key]),
-    onMcu: (key, fn) => port.onMcu(pins[key], gate(fn)),
+    onMcu: (key, fn) => port.onMcu(pins[key], gate1(fn)),
     has: (key) => pins[key] !== undefined,
     preciseEdges: port.has('edges'),
     answer: (kind, key, fn) => port.answerRead(kind, pins[key], gate(fn)),
@@ -128,38 +135,39 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
     i2c: (address, device) => {
       const bus = i2cFor(port, pins.sda, pins.scl);
       i2cWatch(bus);
-      const endpoint = { ...device, id: spec.id, alive: () => live.powered && linked(), begin: (write) => { port.touch(spec.id); device.begin?.(write); } };
+      const alive = hasBusGates ? () => live.powered && linked() : isPowered;
+      const endpoint = { ...device, id: spec.id, alive, begin: (write) => { port.touch(spec.id); device.begin?.(write); } };
       for (const item of busGates) item.listen((up) => { if (!up) bus.disconnect(endpoint); });
-      if (busGates.length) transportPower.push(() => { if (!live.powered) bus.disconnect(endpoint); });
+      if (hasBusGates) transportPower.push(() => { if (!live.powered) bus.disconnect(endpoint); });
       return bus.attach(address, endpoint);
     },
     i2cBus: () => i2cFor(port, pins.sda, pins.scl),
-    spi: (peer) => attachSpi(port, pins, { ...peer, byte: (b, mode) => { port.touch(spec.id); return peer.byte(b, mode); } }, gate, (level) => io.drive('miso', level), busGates, linked, transportPower),
-    uart: (baud, onByte) => attachUart(port, pins, baud, gate(onByte)),
+    spi: (peer) => attachSpi(port, pins, { ...peer, byte: (b, mode) => { port.touch(spec.id); return peer.byte(b, mode); } }, gate0, gate2, gate3, (level) => io.drive('miso', level), busGates, linked, transportPower),
+    uart: (baud, onByte) => attachUart(port, pins, baud, gate1(onByte)),
     /* Wi-Fi 空口（./wifi-air）：wifi-ap 是热点，站点是固件自己（端口的 wifiLink）或电路里的 Wi-Fi 模组（wifiStation） */
-    wifi: (config, onFrame) => wifiAir(port).ap(config, gate(onFrame)),
-    wifiStation: (onFrame) => wifiAir(port).station(gate(onFrame)),
+    wifi: (config, onFrame) => wifiAir(port).ap(config, gate1(onFrame)),
+    wifiStation: (onFrame) => wifiAir(port).station(gate1(onFrame)),
     /* 无线/红外闭环空口（./rf-air）：OOK / IR / nRF24 / LoRa，按本设备供电门控 */
     rfAir: {
       ook: {
         tx: (freqMhz) => air.ook.attachTx({ id: spec.id, freqMhz, isPowered }),
-        rx: (freqMhz, onCarrier) => air.ook.attachRx({ id: spec.id, freqMhz, isPowered, onCarrier: gate(onCarrier) }),
+        rx: (freqMhz, onCarrier) => air.ook.attachRx({ id: spec.id, freqMhz, isPowered, onCarrier: gate1(onCarrier) }),
       },
       ir: {
         tx: () => air.ir.attachTx({ id: spec.id, isPowered }),
         rx: ({ onMark, onFrame } = {}) => air.ir.attachRx({
           id: spec.id,
           isPowered,
-          onMark: onMark ? gate(onMark) : undefined,
-          onFrame: onFrame ? gate(onFrame) : undefined,
+          onMark: onMark ? gate2(onMark) : undefined,
+          onFrame: onFrame ? gate1(onFrame) : undefined,
         }),
       },
       nrf24: {
-        attach: (onPacket) => air.nrf24.attach({ id: spec.id, isPowered, onPacket: gate(onPacket) }),
+        attach: (onPacket) => air.nrf24.attach({ id: spec.id, isPowered, onPacket: gate1(onPacket) }),
       },
       lora: {
         attach: (onPacket) => {
-          const link = air.lora.attach(gate(onPacket), { id: spec.id, isPowered });
+          const link = air.lora.attach(gate1(onPacket), { id: spec.id, isPowered });
           return {
             send: (packet, opts) => (live.powered ? link.send(packet, opts) : 0),
             detach: () => link.detach(),
@@ -171,7 +179,7 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
       },
     },
     /* 固件自己开的软 AP 上的虚拟手机（wifi-client，../esp/softap-peer）：帧只在设备有电时收；软 AP 的事实（关联、启动停止）不门控，设备自己按供电处理 */
-    softApPeer: ({ config, onFrame, onChange }) => port.softAp.attach({ config, onFrame: gate(onFrame), onChange }),
+    softApPeer: ({ config, onFrame, onChange }) => port.softAp.attach({ config, onFrame: gate1(onFrame), onChange }),
     i2sHub: () => port.i2sHub?.(pins.bclk, pins.ws) ?? null,
     ble: () => port.ble,
     emit: (kind, data) => sink(spec.id, kind, data),
@@ -187,19 +195,23 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
  *   MISO 只在接了时驱动：没接 miso 的器件照样收到字节（写入、内部状态照常），但交回的字节不上总线，MCU 读到的是空闲电平；
  *   位翻转 SPI 下，声明了时钟相位与 next() 的器件在自己的 miso 脚上逐位驱动（wires.mjs）。 */
 const lineByte = (level) => (level === 1 ? 0xff : level === 0 ? 0x00 : null);
-function attachSpi(port, pins, peer, gate, driveMiso, busGates, linked, transportPower) {
+function attachSpi(port, pins, peer, gate0, gate2, gate3, driveMiso, busGates, linked, transportPower) {
   const bus = spiFor(port, pins.sck, pins.mosi);
-  const selected = () => linked() && (pins.cs === undefined || port.level(pins.cs) === 0);
+  const csPin = pins.cs;
+  const selected = busGates.length
+    ? () => linked() && (csPin === undefined || port.level(csPin) === 0)
+    : (csPin === undefined ? () => true : () => port.level(csPin) === 0);
   const wiredMiso = pins.miso !== undefined;
   const byte = wiredMiso ? peer.byte : (b, mode) => { peer.byte(b, mode); return undefined; };
-  const heard = (value, line) => (pins.mosi === undefined ? null : line === undefined || line === pins.mosi ? value : lineByte(port.level(pins.mosi)));
+  const mosiPin = pins.mosi;
+  const heard = (value, line) => (mosiPin === undefined ? null : line === undefined || line === mosiPin ? value : lineByte(port.level(mosiPin)));
   const entry = {
-    selected, heard, byte: gate(byte), ...(peer.seen ? { seen: gate(peer.seen) } : {}),
+    selected, heard, byte: gate2(byte), ...(peer.seen ? { seen: gate3(peer.seen) } : {}),
     bits: {
       clock: peer.clock ?? null,
-      mosi: () => (pins.mosi === undefined ? undefined : port.level(pins.mosi)),
+      mosi: () => (mosiPin === undefined ? undefined : port.level(mosiPin)),
       miso: () => (wiredMiso ? port.level(pins.miso) : undefined),
-      next: wiredMiso && peer.next ? gate(peer.next) : null,
+      next: wiredMiso && peer.next ? gate0(peer.next) : null,
       drive: (level) => driveMiso(level),
     },
   };
@@ -215,13 +227,13 @@ function attachSpi(port, pins, peer, gate, driveMiso, busGates, linked, transpor
     };
     for (const item of busGates) item.listen(syncSelect);
     transportPower.push(syncSelect);
-    if (pins.cs !== undefined) port.onPin(pins.cs, gate(syncSelect));
+    if (csPin !== undefined) port.onPin(csPin, gate0(syncSelect));
     syncSelect();
     return;
   }
   /* 片选有效：器件先进入事务，位流再对齐字节并移出第一位；片选释放：先放开 MISO，再通知器件 */
-  if (pins.cs !== undefined) {
-    port.onPin(pins.cs, gate((level, us) => {
+  if (csPin !== undefined) {
+    port.onPin(csPin, gate2((level, us) => {
       if (level === 0) { peer.select?.(true, us); bus.select(entry, true); } else { bus.select(entry, false); peer.select?.(false, us); }
     }));
   }
