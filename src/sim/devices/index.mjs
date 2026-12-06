@@ -23,7 +23,7 @@ const DEVICE_MODULES = [
   ["./input/touch.mjs", ["TOUCH_DEVICES"], ["xpt2046","ft6236","gt911"]],
   ["./net/enc28j60.mjs", ["enc28j60"], ["enc28j60"]],
   ["./net/w5500.mjs", ["w5500"], ["w5500"]],
-  ["./uart/described/index.mjs", ["PHASE2_UART_DEVICES"], ["uart-sensor","modbus-meter","ndir-gas","mmwave-radar","dy-player"]],
+  ["./uart/described-engine.mjs", ["uartSensor"], ["uart-sensor"]],
   ["./output/opto-coupler.mjs", ["optoCoupler"], ["opto-coupler"]],
   ["./input/analog-conditioner.mjs", ["analogConditioner"], ["analog-conditioner"]],
   ["./net/can-transceiver.mjs", ["canTransceiver"], ["can-transceiver"]],
@@ -34,7 +34,6 @@ const DEVICE_MODULES = [
   ["./input/pcf8591.mjs", ["pcf8591"], ["pcf8591"]],
   ["./input/hlw8012.mjs", ["hlw8012"], ["hlw8012"]],
   ["./display/ht16k33.mjs", ["ht16k33"], ["ht16k33"]],
-  ["./phase3-ic-pack.mjs", ["bl0942"], ["bl0942"]],
   ["./described/ads1118.mjs", ["ads1118"], ["ads1118"]],
   ["./described/ads1256.mjs", ["ads1256"], ["ads1256"]],
   ["./described/adxl362.mjs", ["adxl362"], ["adxl362"]],
@@ -204,6 +203,15 @@ const DESCRIBED_MODULES = [
   ["./described/icm20948.mjs", "default", ["icm20948", "icm20948-spi"]],
 ];
 
+/** [moduleSpecifier, exportName, deviceTypes] — 单个内置 UART 描述文件按需编译。 */
+const UART_DESCRIBED_MODULES = [
+  ["./uart/described/modbus-meter.mjs", "default", ["modbus-meter"]],
+  ["./uart/described/ndir-gas.mjs", "default", ["ndir-gas"]],
+  ["./uart/described/mmwave-radar.mjs", "default", ["mmwave-radar"]],
+  ["./uart/described/dy-player.mjs", "default", ["dy-player"]],
+  ["./uart/described/bl0942.mjs", "default", ["bl0942"]],
+];
+
 /** 保持 describeDevices / 全量遍历与原 ALL 声明次序完全一致。 */
 const DEVICE_ORDER = ["button","analog","digital-sensor","touch-key","pir","keypad","rotary-encoder","xpt2046","ft6236","gt911","dht","hcsr04","hx711","hx710a","hx710b","tcs3200","tcs34725","tsl2561","ap3216c","apds9900","apds9930","as5600","at24cxx","mt6701","mt6701-ssi","i2c-regs","i2c-monitor","spi-monitor","i2c-sensor","spi-sensor","sht3x","aht","am2320","ds18b20","lm75","lm75a","lm75b","tmp75","tmp275","tmp102","bmp180","bmp388","bmp280","bme280","bmp280-spi","bme280-spi","bme680","bme680-spi","bme688","bme688-spi","bmp580-spi","lps25h-spi","scd30","scd40","scd41","sgp30","ens160","ccs811","bh1750","tsl2591","vl53l0x","vl53l1x","vl6180x","ina219","ina226","ina231","ds1307","ds3231","max30100","max30102","max30105","lis3dh","sc7a20","mpu6050","mpu6500","mpu9250","icm20689","adxl362","l3g4200d-spi","hmc5883l","qmc5883l","pcf8574","mcp23017","pca9685","mcp4725","sht4x","sht2x","htu21d","hdc1080","ads1115","ads1015","ina3221","adxl345","adxl345-spi","sgp40","max31865","mcp9808","shtc3","max17043","max17044","ms5611","ms5803-01ba","ms5803-14ba","ms5837-30ba","ms5837-02ba","lsm6ds3","lsm6ds3-spi","lsm6dso","lsm6dso-spi","l3g4200d","mma8451","mma8452","veml7700","opt3001","opt3002","max31856","mcp9600","mpl3115a2","bmp580","lps25h","lps35hw","lps35hw-spi","xl9535","xl9555","htu31d","qmc5883p","ak09911","amg8833","bma400","itg3205","icm20602","icm20602-spi","adxl346","adxl346-spi","lsm303dlhc-accel","lsm303dlhc-mag","mt6816","ad7793","nsht30","icm20948","icm20948-spi","bmp388-spi","ens160-spi","lis3dh-spi","mpu6500-spi","ms5611-spi","ads1118","ads1256","vc0706","gnss","mhz19","winsen-gas","pms5003","pms7003","pms3003","pms5003st","ld2410","ld2450","ir-receiver","rf-receiver","uart-peer","mfrc522","pn532","paj7620","max6675","max31855","w25qxx","sd-card","led","servo","ws2812","74hc595","buffer","bus-gate","h-bridge","dc-motor","low-side-switch","stepper-driver","uln2003-stepper","switch-actuator","timing-relay","rf-transmitter","ir-transmitter","ad9833","ssd1306","ssd1306-spi","ssd1315","ssd1315-spi","ssd1309","ssd1309-spi","sh1106","sh1106-spi","st7789","ili9341","st7735","st7735s","gc9a01","ili9486","ili9488","max7219","tm1637","tm1650","ssd1680","hd44780","hd44780-i2c","ht1621b","st7796s","ili9225","ssd1327","ssd1327-spi","ssd1331","ssd1322","ch1115","ch1115-spi","uc8151","jd79667","st7920","uc1701","speaker","i2s-amp","i2s-mic","audio-amp","wm8960","dfplayer-mini","yx5300","jq-dy-player","trigger-player","syn6288","wifi-ap","wifi-client","ble-central","ble-peripheral","mcp2515","nrf24l01","w5500","enc28j60","at-modem","esp-at","serial-hmi","rs485","rs232","uart-bridge","uart-event","fingerprint","uart-sensor","modbus-meter","ndir-gas","mmwave-radar","dy-player","opto-coupler","analog-conditioner","can-transceiver","sx127x","tca9548a","hc165","mcp3008","pcf8591","hlw8012","bl0942","ht16k33"];
 
@@ -214,9 +222,13 @@ for (const entry of DEVICE_MODULES) {
 for (const entry of DESCRIBED_MODULES) {
   for (const type of entry[2]) ENTRY_BY_TYPE.set(type, { kind: 'described', entry });
 }
+for (const entry of UART_DESCRIBED_MODULES) {
+  for (const type of entry[2]) ENTRY_BY_TYPE.set(type, { kind: 'uart-described', entry });
+}
 
 const loadedModules = new Set();
 let describedEngine = null;
+let uartDescribedEngine = null;
 let allLoaded = false;
 
 /* 动作参数合同：set 由 setParams 校验，其余每个动作必须在 validate 里声明参数校验（不读参数的写 noArgs），
@@ -268,11 +280,24 @@ class LazyDeviceMap extends Map {
     }
   }
 
+  #loadUartDescribed(entry) {
+    const [spec, exportName] = entry;
+    const key = `uart:${spec}#${exportName}`;
+    if (loadedModules.has(key)) return;
+    loadedModules.add(key);
+    uartDescribedEngine ??= req('./uart/described-engine.mjs');
+    const desc = req(spec)[exportName];
+    const d = uartDescribedEngine.describedUartDevice(desc);
+    validateDevice(d);
+    if (!super.has(d.type)) super.set(d.type, d);
+  }
+
   #ensureType(type) {
     if (super.has(type) || allLoaded) return;
     const hit = ENTRY_BY_TYPE.get(type);
     if (!hit) return;
     if (hit.kind === 'described') this.#loadDescribed(hit.entry);
+    else if (hit.kind === 'uart-described') this.#loadUartDescribed(hit.entry);
     else this.#loadModule(hit.entry);
   }
 
@@ -280,6 +305,7 @@ class LazyDeviceMap extends Map {
     if (allLoaded) return;
     for (const entry of DEVICE_MODULES) this.#loadModule(entry);
     for (const entry of DESCRIBED_MODULES) this.#loadDescribed(entry);
+    for (const entry of UART_DESCRIBED_MODULES) this.#loadUartDescribed(entry);
     // Reorder builtin entries to match DEVICE_ORDER while preserving any custom test entries appended via .set()
     const extras = [];
     for (const [k, v] of super.entries()) if (!ENTRY_BY_TYPE.has(k)) extras.push([k, v]);

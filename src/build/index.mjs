@@ -102,20 +102,26 @@ async function identityOf({ sketch, sources, board, properties, extraSources, on
     if (lib.root.store || immutable.some((d) => within(d, lib.dir) !== null)) return `${id} ${lib.dir}`;
     return `${id} ${lib.dir} ${sha256((await treeEntries(lib.dir, statLine)).join('\n'))}`;
   };
+  const [extraLines, onDemandLines, candidates, dataContent] = await Promise.all([
+    sourceLines(extraSources),
+    onDemandSources?.length ? sourceLines(onDemandSources) : null,
+    Promise.all(libs.map(libraryLine)),
+    spec ? treeEntries(spec.dir, contentLine) : null,
+  ]);
   const parts = {
     sketch: sha256(JSON.stringify({ name: sketch.name, mainFile: sketch.mainFile, sources })),
     recipe: sha256(JSON.stringify({
       fqbn: board.fqbn, platform: `${board.platform.id}@${board.platform.version}`, dirs: immutable,
       tools: board.tools.map((t) => [`${t.packager}:${t.name}@${t.version}`, t.dir]), properties,
-      extraSources: await sourceLines(extraSources),
+      extraSources: extraLines,
       /* 只在有时才进身份：没有按需单元的构建（设备构建、其余仿真变体）身份与以前相同 */
-      ...(onDemandSources?.length ? { onDemandSources: await sourceLines(onDemandSources) } : {}),
+      ...(onDemandLines ? { onDemandSources: onDemandLines } : {}),
     })),
-    libraries: sha256(JSON.stringify({ candidates: await Promise.all(libs.map(libraryLine)), pins: pins?.map((p) => `${p.name}@${p.version}`) ?? null })),
+    libraries: sha256(JSON.stringify({ candidates, pins: pins?.map((p) => `${p.name}@${p.version}`) ?? null })),
   };
   const data = spec ? sha256(JSON.stringify({
     filesystem: spec.filesystem, partition: spec.partition, dir: within(sketch.dir, spec.dir) ?? spec.dir,
-    content: await treeEntries(spec.dir, contentLine),
+    content: dataContent,
   })) : null;
   return { schema: BUILD_IDENTITY_SCHEMA, firmware: sha256([parts.sketch, parts.recipe, parts.libraries].join('\n')), parts, data };
 }
@@ -126,8 +132,10 @@ async function resolveInputs(ctx, req) {
   const lock = req.lock ? null : await readLock(sketch.dir);
   const properties = req.properties ?? [];
   const buildDir = path.resolve(req.buildDir ?? defaultBuildDir(ctx.env, sketch.dir, req.fqbn, properties));
-  const sources = await sketchSourcesDigest(sketch.dir, [buildDir]);
-  const board = await resolveBoard(ctx, req.fqbn, { sketch, buildPath: buildDir, version: req.platformVersion ?? lockedVersion(lock, req.fqbn) });
+  const [sources, board] = await Promise.all([
+    sketchSourcesDigest(sketch.dir, [buildDir]),
+    resolveBoard(ctx, req.fqbn, { sketch, buildPath: buildDir, version: req.platformVersion ?? lockedVersion(lock, req.fqbn) }),
+  ]);
   applyProperties(board.props, properties);
   board.overrides = properties;
   const recipes = board.props.keys().filter((k) => k.startsWith('recipe.'));
@@ -262,8 +270,12 @@ async function onDemandArchive(props, buildDir, objects, opts) {
   if (!objects.length) return null;
   const file = path.join(buildDir, 'extras', 'on-demand.a');
   const stamp = `${file}.json`;
-  const members = await Promise.all(objects.map(async (o) => { const st = await fs.stat(o); return `${o}:${st.size}:${st.mtimeMs}`; }));
-  if (await exists(file) && JSON.stringify(await readJson(stamp, null)) === JSON.stringify(members)) return file;
+  const [members, fileExists, oldStamp] = await Promise.all([
+    Promise.all(objects.map(async (o) => { const st = await fs.stat(o); return `${o}:${st.size}:${st.mtimeMs}`; })),
+    exists(file),
+    readJson(stamp, null),
+  ]);
+  if (fileExists && JSON.stringify(oldStamp) === JSON.stringify(members)) return file;
   await archive(props, file, objects, opts, 'archive on-demand units');
   await writeJsonAtomic(stamp, members);
   return file;

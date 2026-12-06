@@ -52,18 +52,18 @@ const depsOf = async (object) => {
 async function depsNotNewer(object, deps, cwd) {
   const st = await fs.stat(object).catch(() => null);
   if (!st) return false;
-  for (const d of deps) {
-    const ds = await fs.stat(path.resolve(cwd ?? process.cwd(), d)).catch(() => null);
-    if (!ds || ds.mtimeMs > st.mtimeMs) return false;
-  }
-  return true;
+  const base = cwd ?? process.cwd();
+  const stats = await Promise.all(deps.map((d) => fs.stat(path.resolve(base, d)).catch(() => null)));
+  return stats.every((ds) => ds && ds.mtimeMs <= st.mtimeMs);
 }
 
 /* 编译前：旧命令指纹与旧 .d 删掉（P 编出的目标不能被旧指纹当成 F 的最新产物；之后读到的 .d 必然出自这次编译） */
 async function clearUnit(object) {
-  await fs.rm(`${object}.cmd`, { force: true });
-  await fs.rm(object.replace(/\.o$/, '.d'), { force: true });
-  await fs.mkdir(path.dirname(object), { recursive: true });
+  await Promise.all([
+    fs.rm(`${object}.cmd`, { force: true }),
+    fs.rm(object.replace(/\.o$/, '.d'), { force: true }),
+    fs.mkdir(path.dirname(object), { recursive: true }),
+  ]);
 }
 
 /** 平台在给定阶段之间有钩子：串行顺序里它们在提前编译的单元正式编译之前运行，可能改变输入，提前编译不成立。 */
@@ -76,8 +76,11 @@ async function adoptable(props, keyer, rec, u, cmd) {
   if (!rec || !samePrefix(rec.cmd.includeDirs, cmd.includeDirs)) return null;
   const again = unitCommand(props, { ...u, includes: rec.cmd.includeDirs });
   if (again.line !== rec.cmd.line || (again.cwd ?? null) !== (rec.cmd.cwd ?? null)) return null;
-  if (JSON.stringify(await responseFileDigests([cmd.line], cmd.cwd)) !== JSON.stringify(rec.digests)) return null;
-  if (!(await depsNotNewer(u.object, rec.deps, rec.cmd.cwd))) return null;
+  const [digests, fresh] = await Promise.all([
+    responseFileDigests([cmd.line], cmd.cwd),
+    depsNotNewer(u.object, rec.deps, rec.cmd.cwd),
+  ]);
+  if (!fresh || JSON.stringify(digests) !== JSON.stringify(rec.digests)) return null;
   const files = rec.deps.map((d) => path.resolve(rec.cmd.cwd ?? process.cwd(), d));
   return (await keyer.appendInvariant(rec.cmd, files, cmd.includeDirs.slice(rec.cmd.includeDirs.length))) ? rec.deps : null;
 }
