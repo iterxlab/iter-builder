@@ -69,6 +69,7 @@ async function updateLibraryIndex(ctx) {
   const mirrored = await libraryIndexSnapshot(ctx);
   if (mirrored) {
     await writeJsonAtomic(indexFile(ctx.env), { fetchedAt: new Date().toISOString(), byName: mirrored });
+    ctx._libraryIndex = mirrored;
     return Object.keys(mirrored).length;
   }
   ctx.log.step('download Arduino library index');
@@ -83,14 +84,16 @@ async function updateLibraryIndex(ctx) {
     });
   }
   await writeJsonAtomic(indexFile(ctx.env), { fetchedAt: new Date().toISOString(), byName });
+  ctx._libraryIndex = byName;
   return Object.keys(byName).length;
 }
 
 async function libraryIndex(ctx) {
+  if (ctx._libraryIndex) return ctx._libraryIndex;
   const cached = await readJson(indexFile(ctx.env), null);
-  if (cached) return cached.byName;
+  if (cached) { ctx._libraryIndex = cached.byName; return cached.byName; }
   await updateLibraryIndex(ctx);
-  return (await readJson(indexFile(ctx.env))).byName;
+  return ctx._libraryIndex;
 }
 
 const latest = (versions) => versions.reduce((a, b) => (compareVersions(b.version, a.version) > 0 ? b : a));
@@ -124,10 +127,15 @@ export async function searchLibraries(ctx, q) {
   const out = [];
   for (const [name, versions] of Object.entries(await libraryIndex(ctx))) {
     const l = latest(versions);
-    if (`${name} ${l.sentence ?? ''}`.toLowerCase().includes(needle)) out.push({ name, version: l.version, sentence: l.sentence });
+    const nameLower = name.toLowerCase();
+    const sent = l.sentence ?? '';
+    if (nameLower.includes(needle) || sent.toLowerCase().includes(needle)) {
+      const r = nameLower === needle ? 0 : nameLower.startsWith(needle) ? 1 : nameLower.includes(needle) ? 2 : 3;
+      out.push({ name, version: l.version, sentence: l.sentence, _r: r });
+    }
   }
-  const rank = (l) => { const n = l.name.toLowerCase(); return n === needle ? 0 : n.startsWith(needle) ? 1 : n.includes(needle) ? 2 : 3; };
-  return out.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)).slice(0, 50);
+  out.sort((a, b) => a._r - b._r || a.name.localeCompare(b.name));
+  return out.slice(0, 50).map(({ name, version, sentence }) => ({ name, version, sentence }));
 }
 
 /* "Name@version" → {name, version}；版本取最后一个 @ 之后（库名本身不含 @），没有 @ 时 version 为 undefined */
@@ -179,22 +187,29 @@ export async function installLibrary(ctx, spec, seen = new Set(), { dependencies
   throwIfAborted(ctx.signal, 'install library');
   const { name, version } = parseSpec(spec);
   const index = await libraryIndex(ctx);
-  const versions = index[name] ?? index[Object.keys(index).find((n) => sameName(n, name))];
+  let realName = name;
+  let versions = index[name];
+  if (!versions) {
+    realName = Object.keys(index).find((n) => sameName(n, name));
+    versions = realName ? index[realName] : undefined;
+  }
   if (!versions) throw fail('LIBRARY_UNKNOWN', `library "${name}" not in the Arduino library index`, { exit: EXIT.USAGE, fix: `iterb lib search ${name}` });
   const entry = pickVersion(versions, version);
   if (!entry) throw fail('LIBRARY_VERSION_UNKNOWN', `${name}@${version} not found`, { exit: EXIT.USAGE, details: { versions: versions.map((v) => v.version) } });
-  const realName = Object.keys(index).find((n) => index[n] === versions);
   const nameDir = path.join(dirs(ctx.env).libraries, folderName(realName));
   await migrateName(nameDir, ctx.signal);
   const dir = path.join(nameDir, versionFolder(entry.version));
   seen.add(realName);
   await publishVersion(ctx, entry, dir);
-  if (dependencies) {
+  if (dependencies && entry.dependencies.length) {
+    let installed = null;
     for (const dep of entry.dependencies) {
       if (seen.has(dep.name)) continue;
-      const have = (await storeLibraries(ctx)).some((l) => sameName(l.folder, dep.name) && (!dep.version || satisfies(libraryIndexVersion(l.version), dep.version)));
+      installed ??= await storeLibraries(ctx);
+      const have = installed.some((l) => sameName(l.folder, dep.name) && (!dep.version || satisfies(libraryIndexVersion(l.version), dep.version)));
       if (have) { seen.add(dep.name); continue; }
       await installLibrary(ctx, dep.version ? `${dep.name}@${dep.version}` : dep.name, seen);
+      installed = null;
     }
   }
   return { name: realName, version: entry.version, dir };

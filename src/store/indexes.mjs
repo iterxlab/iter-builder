@@ -17,22 +17,70 @@ import { indexCandidates } from '../core/mirror.mjs';
 const FETCH_TIMEOUT_MS = 60_000;
 
 /* ------------------------------------------------------------------ *
- *  版本比较：major.minor.patch[-pre]；预发布版低于正式版
+ *  版本比较：major.minor.patch[-pre]；预发布版低于正式版（零分配字符扫描）
  * ------------------------------------------------------------------ */
 export function compareVersions(a, b) {
-  const parse = (v) => {
-    const [core, pre = ''] = String(v).split(/-(.*)/s);
-    return { nums: core.split('.').map((x) => parseInt(x, 10) || 0), pre };
-  };
-  const x = parse(a); const y = parse(b);
-  for (let i = 0; i < Math.max(x.nums.length, y.nums.length); i++) {
-    const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
-    if (d) return d;
+  if (a === b) return 0;
+  const sa = String(a);
+  const sb = String(b);
+  if (sa === sb) return 0;
+  const da = sa.indexOf('-');
+  const db = sb.indexOf('-');
+  const ca = da < 0 ? sa.length : da;
+  const cb = db < 0 ? sb.length : db;
+  let ia = 0;
+  let ib = 0;
+  while (ia < ca || ib < cb) {
+    let na = 0;
+    if (ia < ca) {
+      let end = sa.indexOf('.', ia);
+      if (end < 0 || end > ca) end = ca;
+      let p = ia;
+      while (p < end && sa.charCodeAt(p) <= 32) p++;
+      let sign = 1;
+      if (p < end && (sa.charCodeAt(p) === 45 || sa.charCodeAt(p) === 43)) {
+        if (sa.charCodeAt(p) === 45) sign = -1;
+        p++;
+      }
+      while (p < end) {
+        const c = sa.charCodeAt(p) - 48;
+        if (c < 0 || c > 9) break;
+        na = na * 10 + c;
+        p++;
+      }
+      na *= sign;
+      ia = end + 1;
+    }
+    let nb = 0;
+    if (ib < cb) {
+      let end = sb.indexOf('.', ib);
+      if (end < 0 || end > cb) end = cb;
+      let p = ib;
+      while (p < end && sb.charCodeAt(p) <= 32) p++;
+      let sign = 1;
+      if (p < end && (sb.charCodeAt(p) === 45 || sb.charCodeAt(p) === 43)) {
+        if (sb.charCodeAt(p) === 45) sign = -1;
+        p++;
+      }
+      while (p < end) {
+        const c = sb.charCodeAt(p) - 48;
+        if (c < 0 || c > 9) break;
+        nb = nb * 10 + c;
+        p++;
+      }
+      nb *= sign;
+      ib = end + 1;
+    }
+    if (na !== nb) return na - nb;
   }
-  if (x.pre === y.pre) return 0;
-  if (!x.pre) return 1;
-  if (!y.pre) return -1;
-  return x.pre < y.pre ? -1 : 1;
+  const hasPreA = da >= 0 && da + 1 < sa.length;
+  const hasPreB = db >= 0 && db + 1 < sb.length;
+  if (!hasPreA && !hasPreB) return 0;
+  if (!hasPreA) return 1;
+  if (!hasPreB) return -1;
+  const preA = sa.slice(da + 1);
+  const preB = sb.slice(db + 1);
+  return preA === preB ? 0 : preA < preB ? -1 : 1;
 }
 
 function indexFile(env, url) {
