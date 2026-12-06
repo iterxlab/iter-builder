@@ -92,11 +92,24 @@ export function createResolver(libs, arch) {
     if (!byHeader.has(h)) byHeader.set(h, []);
     byHeader.get(h).push(lib);
   }
+  const cache = new Map();
   return {
     resolve(header) {
+      if (cache.has(header)) return cache.get(header);
       const cands = byHeader.get(header) ?? byHeader.get(path.basename(header));
-      if (!cands?.length) return null;
-      return [...cands].sort((a, b) => score(b, header, arch) - score(a, header, arch))[0];
+      let best = null;
+      if (cands?.length === 1) {
+        best = cands[0];
+      } else if (cands?.length > 1) {
+        best = cands[0];
+        let bestScore = score(best, header, arch);
+        for (let i = 1; i < cands.length; i++) {
+          const s = score(cands[i], header, arch);
+          if (s > bestScore) { bestScore = s; best = cands[i]; }
+        }
+      }
+      cache.set(header, best);
+      return best;
     },
   };
 }

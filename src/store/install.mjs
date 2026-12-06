@@ -175,14 +175,13 @@ export async function pendingPlatformArchive(ctx, { vendor, arch, version }) {
 }
 
 export async function pendingToolArchives(ctx, deps) {
-  const out = [];
-  for (const dep of deps) {
-    if (await locate(ctx, [dep.packager, 'tools', dep.name], dep.version)) continue;
+  const results = await Promise.all(deps.map(async (dep) => {
+    if (await locate(ctx, [dep.packager, 'tools', dep.name], dep.version)) return null;
     const tool = await findInCatalog(ctx, (c) => findTool(c, dep.packager, dep.name, dep.version), { optional: true });
     const sys = tool && pickSystem(tool.systems ?? []);
-    if (sys) out.push({ name: `${dep.packager}:${dep.name}@${dep.version}`, fileName: sys.archiveFileName, size: Number(sys.size) || 0 });
-  }
-  return out;
+    return sys ? { name: `${dep.packager}:${dep.name}@${dep.version}`, fileName: sys.archiveFileName, size: Number(sys.size) || 0 } : null;
+  }));
+  return results.filter(Boolean);
 }
 
 /** 平台声明的全部工具依赖及其本地位置（未安装 dir 为 null）。 */
@@ -203,14 +202,15 @@ function preferred(cands, prefer) {
 }
 
 export async function locateAnyTool(ctx, name, prefer = []) {
-  const installed = [];
-  for (const root of packageRoots(ctx)) {
-    for (const packager of await fs.readdir(root).catch(() => [])) {
-      for (const version of await versionsIn(path.join(root, packager, 'tools', name))) {
-        installed.push({ packager, name, version, dir: path.join(root, packager, 'tools', name, version) });
-      }
-    }
-  }
+  const perRoot = await Promise.all(packageRoots(ctx).map(async (root) => {
+    const packagers = await fs.readdir(root).catch(() => []);
+    const perPackager = await Promise.all(packagers.map(async (packager) => {
+      const versions = await versionsIn(path.join(root, packager, 'tools', name));
+      return versions.map((version) => ({ packager, name, version, dir: path.join(root, packager, 'tools', name, version) }));
+    }));
+    return perPackager.flat();
+  }));
+  const installed = perRoot.flat();
   if (installed.length) {
     const tool = preferred(installed, prefer);
     return { ...tool, dir: await installedPath(tool.dir) };
@@ -251,9 +251,11 @@ export async function listInstalledPlatforms(ctx) {
 
 /** 已装平台（全部根）声明的工具依赖：packager:name → 被依赖的版本集合。 */
 export async function dependedTools(ctx) {
+  const platforms = await listInstalledPlatforms(ctx);
+  const metas = await Promise.all(platforms.map((p) => readMeta(p.dir)));
   const deps = new Map();
-  for (const p of await listInstalledPlatforms(ctx)) {
-    for (const d of (await readMeta(p.dir))?.entry?.toolsDependencies ?? []) {
+  for (const meta of metas) {
+    for (const d of meta?.entry?.toolsDependencies ?? []) {
       const k = `${d.packager}:${d.name}`;
       if (!deps.has(k)) deps.set(k, new Set());
       deps.get(k).add(d.version);
@@ -265,6 +267,6 @@ export async function dependedTools(ctx) {
 export async function removePlatform(ctx, { vendor, arch, version }) {
   const own = packageRoots(ctx)[0];
   const list = version ? [version] : await versionsIn(path.join(own, vendor, 'hardware', arch));
-  for (const v of list) await rmrf(platformDir(own, vendor, arch, v));
+  await Promise.all(list.map((v) => rmrf(platformDir(own, vendor, arch, v))));
   return list;
 }
