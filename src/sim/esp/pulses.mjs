@@ -17,19 +17,21 @@ export class PwmTrains {
     const full = 2 ** res;
     if (!freq || !res || duty <= 0) { this.port.driver(pin, 0, null); return; }
     if (duty >= full) { this.port.driver(pin, 1, null); return; }
-    const train = { freq, duty, res, periodUs: 1e6 / freq, highUs: (1e6 / freq) * (duty / full), at: this.port.nowUs(), cancel: null };
-    this.trains.set(pin, train);
-    this.period(pin, train);
-  }
-
-  period(pin, train) {
+    const periodUs = 1e6 / freq;
+    const highUs = periodUs * (duty / full);
     const { port } = this;
-    port.driverAt(pin, 1, null, train.at);
-    train.cancel = port.at(train.at + train.highUs, () => {
-      port.driverAt(pin, 0, null, train.at + train.highUs);
-      train.at += train.periodUs;
-      train.cancel = port.at(train.at, () => this.period(pin, train));
-    });
+    const train = { freq, duty, res, periodUs, highUs, at: port.nowUs(), cancel: null, onFall: null, onRise: null };
+    train.onFall = () => {
+      port.driverAt(pin, 0, null, train.at + highUs);
+      train.at += periodUs;
+      train.cancel = port.at(train.at, train.onRise);
+    };
+    train.onRise = () => {
+      port.driverAt(pin, 1, null, train.at);
+      train.cancel = port.at(train.at + highUs, train.onFall);
+    };
+    this.trains.set(pin, train);
+    train.onRise();
   }
 
   stop(pin) { this.trains.get(pin)?.cancel?.(); this.trains.delete(pin); }
@@ -39,25 +41,36 @@ export class PwmTrains {
 
 /* IDF rmt_bytes_encoder：每个数据位换成 bit0 或 bit1 这个符号；线上只传位型和原始字节 */
 export function bytesToSymbols(bit0, bit1, msbFirst, bytes) {
-  const out = Buffer.alloc(bytes.length * 8 * RMT_SYMBOL_BYTES);
+  const len = bytes.length;
+  const out = Buffer.allocUnsafe(len * 8 * RMT_SYMBOL_BYTES);
   let at = 0;
-  for (const byte of bytes) {
-    for (let i = 0; i < 8; i++, at += RMT_SYMBOL_BYTES) {
-      const bit = (byte >> (msbFirst ? 7 - i : i)) & 1;
-      out.writeUInt32LE(bit ? bit1 : bit0, at);
+  if (msbFirst) {
+    for (let j = 0; j < len; j++) {
+      const byte = bytes[j];
+      for (let shift = 7; shift >= 0; shift--, at += RMT_SYMBOL_BYTES) {
+        out.writeUInt32LE(((byte >> shift) & 1) ? bit1 : bit0, at);
+      }
+    }
+  } else {
+    for (let j = 0; j < len; j++) {
+      const byte = bytes[j];
+      for (let shift = 0; shift < 8; shift++, at += RMT_SYMBOL_BYTES) {
+        out.writeUInt32LE(((byte >> shift) & 1) ? bit1 : bit0, at);
+      }
     }
   }
   return out;
 }
 
 /* RMT 符号：duration0:15 level0:1 duration1:15 level1:1（小端 32 位），时长以 tick 计。 */
-function* rmtSteps(symbols) {
-  for (let i = 0; i + RMT_SYMBOL_BYTES <= symbols.length; i += RMT_SYMBOL_BYTES) {
+function sumRmtTicks(symbols) {
+  let ticks = 0;
+  const limit = symbols.length - (symbols.length & 3);
+  for (let i = 0; i < limit; i += RMT_SYMBOL_BYTES) {
     const v = symbols.readUInt32LE(i);
-    const first = v & 0x7fff; const second = (v >>> 16) & 0x7fff;
-    if (first) yield [(v >>> 15) & 1, first];
-    if (second) yield [v >>> 31, second];
+    ticks += (v & 0x7fff) + ((v >>> 16) & 0x7fff);
   }
+  return ticks;
 }
 
 /* Each pin has just one pending edge timer. Queued frames start after the previous
@@ -66,13 +79,28 @@ export class RmtTrains {
   constructor(port) { this.port = port; this.trains = new Map(); }
 
   play(pin, tickHz, symbols, startUs = this.port.nowUs()) {
-    const train = this.trains.get(pin) ?? { frames: [], endUs: startUs, cancel: null };
+    let train = this.trains.get(pin);
+    const fresh = !train;
+    if (fresh) {
+      train = { frames: [], frameHead: 0, endUs: startUs, cancel: null, curLevel: 0, curAt: 0, onStep: null, onEnd: null };
+      train.onStep = () => {
+        this.port.driverAt(pin, train.curLevel, null, train.curAt);
+        this.schedule(pin, train);
+      };
+      train.onEnd = () => {
+        const f = train.frames[train.frameHead];
+        this.port.driverAt(pin, 0, null, f.endUs);
+        train.frames[train.frameHead++] = undefined;
+        if (train.frameHead === train.frames.length) { train.frames.length = 0; train.frameHead = 0; }
+        this.schedule(pin, train);
+      };
+    }
     const start = Math.max(startUs, train.endUs); const tickUs = 1e6 / tickHz;
-    let ticks = 0;
-    for (const [, duration] of rmtSteps(symbols)) ticks += duration;
+    const ticks = sumRmtTicks(symbols);
     train.endUs = start + ticks * tickUs;
-    train.frames.push({ steps: rmtSteps(symbols), start, tickUs, ticks: 0, endUs: train.endUs });
-    if (!this.trains.has(pin)) {
+    const limit = symbols.length - (symbols.length & 3);
+    train.frames.push({ symbols, limit, offset: 0, half: 0, word: 0, start, tickUs, ticks: 0, endUs: train.endUs });
+    if (fresh) {
       this.trains.set(pin, train);
       this.schedule(pin, train);
     }
@@ -80,24 +108,34 @@ export class RmtTrains {
   }
 
   schedule(pin, train) {
-    const frame = train.frames[0];
+    const frame = train.frames[train.frameHead];
     if (!frame) { this.trains.delete(pin); return; }
-    const { value, done } = frame.steps.next();
-    if (done) {
-      train.cancel = this.port.at(frame.endUs, () => {
-        this.port.driverAt(pin, 0, null, frame.endUs);
-        train.frames.shift();
-        this.schedule(pin, train);
-      });
-      return;
+    let level = 0;
+    let duration = 0;
+    while (duration === 0) {
+      if (frame.half === 0) {
+        if (frame.offset >= frame.limit) {
+          train.cancel = this.port.at(frame.endUs, train.onEnd);
+          return;
+        }
+        const v = frame.symbols.readUInt32LE(frame.offset);
+        frame.word = v;
+        frame.offset += RMT_SYMBOL_BYTES;
+        frame.half = 1;
+        duration = v & 0x7fff;
+        if (duration) level = (v >>> 15) & 1;
+      } else {
+        const v = frame.word;
+        frame.half = 0;
+        duration = (v >>> 16) & 0x7fff;
+        if (duration) level = v >>> 31;
+      }
     }
-    const [level, duration] = value;
     const at = frame.start + frame.ticks * frame.tickUs;
     frame.ticks += duration;
-    train.cancel = this.port.at(at, () => {
-      this.port.driverAt(pin, level, null, at);
-      this.schedule(pin, train);
-    });
+    train.curLevel = level;
+    train.curAt = at;
+    train.cancel = this.port.at(at, train.onStep);
   }
 
   /* release(pin)：停下后是否释放这只脚的驱动（固件复位释放、但 gpio_hold_en 锁住的脚不放；关电与入睡由端口 / 睡眠逻辑统一处理，不在这里放） */

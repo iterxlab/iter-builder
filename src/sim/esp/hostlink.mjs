@@ -11,10 +11,35 @@ import { textFrameOps } from '../world/text-frames.mjs';
 import { PwmTrains, RmtTrains, bytesToSymbols } from './pulses.mjs';
 
 const MARK = '\x1e';
+const MARK_BYTE = 0x1e;
+const LF_BYTE = 0x0a;
 /* R 帧 p[5] 的位（与 esp32_shim.cpp 的 RMT_END / RMT_END_ACK 相同） */
 const RMT_END = 1; const RMT_END_ACK = 2;
-const gpioName = (n) => `GPIO${n}`;
+const GPIO_NAMES = Array.from({ length: 64 }, (_, i) => `GPIO${i}`);
+const gpioName = (n) => (n >= 0 && n < 64 ? GPIO_NAMES[n] : `GPIO${n}`);
 const signed = (b) => (b === 0xff ? -1 : b);
+
+/* 十六进制编码查表：单次 Buffer 分配直接拼出 \x1e<hex>\n，免去中间 Buffer 与模板字符串 */
+const HEX_HI = new Uint8Array(256);
+const HEX_LO = new Uint8Array(256);
+const HEX_CHARS = '0123456789abcdef';
+for (let i = 0; i < 256; i++) {
+  HEX_HI[i] = HEX_CHARS.charCodeAt(i >> 4);
+  HEX_LO[i] = HEX_CHARS.charCodeAt(i & 0x0f);
+}
+
+function encodeReplyLine(bytes) {
+  const n = bytes.length;
+  const out = Buffer.allocUnsafe(n * 2 + 2);
+  out[0] = MARK_BYTE;
+  for (let i = 0; i < n; i++) {
+    const b = bytes[i] & 0xff;
+    out[1 + (i << 1)] = HEX_HI[b];
+    out[2 + (i << 1)] = HEX_LO[b];
+  }
+  out[n * 2 + 1] = LF_BYTE;
+  return out;
+}
 
 /* Arduino-ESP32 pinMode 取值：bit1 输出、bit2 上拉、bit3 下拉（公开常量 INPUT/OUTPUT/PULLUP/PULLDOWN） */
 const pinModeFacts = (mode) => ({ output: Boolean(mode & 2), pull: mode & 4 ? 1 : mode & 8 ? 0 : null });
@@ -32,16 +57,23 @@ const PAUSE = Buffer.from('+', 'ascii');
  * 控制台字节排在还没写完的回复之后，不会插进回复行中间。
  */
 export function hostInput(write, window = Infinity) {
-  const queue = []; let waiting = false;
+  const queue = []; let head = 0; let waiting = false;
   const pump = () => {
-    while (!waiting && queue.length) {
-      const { bytes, pause } = queue.shift();
+    while (!waiting && head < queue.length) {
+      const { bytes, pause } = queue[head];
+      queue[head++] = undefined;
+      if (head === queue.length) { queue.length = 0; head = 0; }
       write(bytes);
       waiting = pause;
     }
   };
   return {
     line(bytes) {
+      if (bytes.length <= window) {
+        queue.push({ bytes, pause: false });
+        pump();
+        return;
+      }
       for (let at = 0; at < bytes.length;) {
         const last = bytes.length - at <= window;
         const take = last ? bytes.length - at : window - PAUSE.length;
@@ -52,7 +84,7 @@ export function hostInput(write, window = Infinity) {
     },
     raw(bytes) { queue.push({ bytes, pause: false }); pump(); },
     credit() { waiting = false; pump(); },
-    reset() { queue.length = 0; waiting = false; },
+    reset() { queue.length = 0; head = 0; waiting = false; },
   };
 }
 
@@ -68,7 +100,7 @@ export function createHostlink({ port, write, onConsole, window }) {
   const rmtAcks = new Set();
   const dropRmtAcks = () => { for (const cancel of rmtAcks) cancel(); rmtAcks.clear(); };
   const input = hostInput(write, window);
-  const reply = (bytes) => input.line(Buffer.from(`${MARK}${Buffer.from(bytes).toString('hex')}\n`, 'ascii'));
+  const reply = (bytes) => input.line(encodeReplyLine(bytes));
   const applyPin = (pin) => {
     if (held.has(pin)) return;
     const mode = modes.get(pin) ?? { output: false, pull: null };
@@ -158,14 +190,42 @@ export function createHostlink({ port, write, onConsole, window }) {
       spiPins = { mosi: signed(p[0]), miso: signed(p[1]), sck: signed(p[2]), mode: p[3] };
     },
     /* 只写流（s、F）的 MISO 不交回固件；t 是同步收发，结果原样回给固件 */
-    s: (p) => { const bus = spiBus(); if (bus) for (const b of p) bus.transfer(b, spiWrite()); },
+    s: (p) => {
+      const bus = spiBus();
+      if (!bus) return;
+      const opts = spiWrite();
+      for (let i = 0; i < p.length; i++) bus.transfer(p[i], opts);
+    },
     F: (p) => {
       const width = p[0];
       if (p.length < 4 || !width || width > 4 || p.length !== width + 3) throw new Error('invalid SPI repeat frame');
       const count = p.readUInt16LE(1); const bus = spiBus();
-      if (bus) for (let n = 0; n < count; n++) for (const byte of p.subarray(3)) bus.transfer(byte, spiWrite());
+      if (!bus || !count) return;
+      const opts = spiWrite();
+      if (width === 1) {
+        const b0 = p[3];
+        for (let n = 0; n < count; n++) bus.transfer(b0, opts);
+      } else if (width === 2) {
+        const b0 = p[3]; const b1 = p[4];
+        for (let n = 0; n < count; n++) { bus.transfer(b0, opts); bus.transfer(b1, opts); }
+      } else {
+        for (let n = 0; n < count; n++) {
+          for (let j = 0; j < width; j++) bus.transfer(p[3 + j], opts);
+        }
+      }
     },
-    t: (p) => { const bus = spiBus(); reply(bus ? [...p].map((b) => bus.transfer(b, { mode: spiPins.mode, duplex: true, mosi: spiMosi() })) : new Array(p.length).fill(0xff)); },
+    t: (p) => {
+      const bus = spiBus();
+      const len = p.length;
+      const out = Buffer.allocUnsafe(len);
+      if (bus) {
+        const opts = { mode: spiPins.mode, duplex: true, mosi: spiMosi() };
+        for (let i = 0; i < len; i++) out[i] = bus.transfer(p[i], opts);
+      } else {
+        out.fill(0xff);
+      }
+      reply(out);
+    },
     N: (p) => port.i2sHub(gpioName(p[1]), gpioName(p[2])).configure({ tx: Boolean(p[0]), rate: p.readUInt32LE(3), bits: p[7], channels: p[8], slotBits: p[9] }),
     /* I2S 通道 enable / disable：DMA 开始 / 停止按配置出时钟；BCLK = 采样率 × 槽宽 × 2（标准模式一帧两个槽），WS = 采样率，占空比 50% */
     M: (p) => {
@@ -211,15 +271,18 @@ export function createHostlink({ port, write, onConsole, window }) {
   return {
     /* 输入是串口流：帧从流里摘走，其余原样是用户串口；行可能跨批次到达 */
     feed(text) {
-      let rest = partial + text; partial = ''; let at;
-      while ((at = rest.indexOf(MARK)) >= 0) {
-        if (at) onConsole(rest.slice(0, at));
-        const end = rest.indexOf('\n', at);
+      const rest = partial ? partial + text : text;
+      partial = '';
+      let pos = 0;
+      let at;
+      while ((at = rest.indexOf(MARK, pos)) >= 0) {
+        if (at > pos) onConsole(rest.slice(pos, at));
+        const end = rest.indexOf('\n', at + 1);
         if (end < 0) { partial = rest.slice(at); return; }
         frame(rest.slice(at + 1, end));
-        rest = rest.slice(end + 1);
+        pos = end + 1;
       }
-      if (rest) onConsole(rest);
+      if (pos < rest.length) onConsole(pos === 0 ? rest : rest.slice(pos));
     },
     /* 宿主给固件的控制台字节：与回复同一条流，排在没写完的回复之后 */
     console: (bytes) => input.raw(Buffer.from(bytes)),
