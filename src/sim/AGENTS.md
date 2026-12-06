@@ -5,7 +5,7 @@
 simulate/prepareSimulation 的内部构建透传 lockedLibraries，设备与仿真构建共享版本库和依赖发现缓存；内部构建带 variant 'sim'（进度事件与并行的设备构建区分）。
 
 成员清单
-index.mjs: 仿真入口 simulate() 与 prepareSimulation()（构建一次得到仿真产物，simulate({artifact}) 只运行，运行前核对源码与产物指纹，不符报 SIM_ARTIFACT_STALE；给了 deviceBuild 时按构建身份逐项核对，相同且产物未改写就采用设备构建、不编译，否则照常构建并记 differs）、simulationBuildPlan()（不构建：仿真构建是否就是设备构建 sameAsDevice）；先构建（ESP32 自动切仿真变体：DIO Flash 仅 QEMU（esp-emu 直接跑 QIO，仿真与设备构建共用 core 缓存）、P4 v3 芯片版本、经典 ESP32（QEMU）的 CPUFreq 取平台 sdkconfig 的 IDF 启动频率——QEMU 换频时 CCOUNT 跳变丢 FreeRTOS 节拍，第三方缺陷的临时缓解，FIXME 在 SIM_OPTIONS；接电路时再链接固件替身并做链接审计），再按 build.mcu / build.chip / 板卡档案选引擎，不支持的芯片诚实返回 SIM_UNSUPPORTED；
+index.mjs: 仿真入口 simulate() 与 prepareSimulation()（构建一次得到仿真产物，simulate({artifact}) 只运行，运行前核对源码与产物指纹，不符报 SIM_ARTIFACT_STALE；给了 deviceBuild 时按构建身份逐项核对，相同且产物未改写就采用设备构建、不编译，否则照常构建并记 differs）、simulationBuildPlan()（不构建：仿真构建是否就是设备构建 sameAsDevice）；devices/index、world/circuit 与 world/world 均按需懒加载（无电路仿真、prepareSimulation 与 simulationBuildPlan 零 260 设备模型解析开销）；先构建（ESP32 自动切仿真变体：DIO Flash 仅 QEMU（esp-emu 直接跑 QIO，仿真与设备构建共用 core 缓存）、P4 v3 芯片版本、经典 ESP32（QEMU）的 CPUFreq 取平台 sdkconfig 的 IDF 启动频率——QEMU 换频时 CCOUNT 跳变丢 FreeRTOS 节拍，第三方缺陷的临时缓解，FIXME 在 SIM_OPTIONS；接电路时再链接固件替身并做链接审计），再按 build.mcu / build.chip / 板卡档案选引擎，不支持的芯片诚实返回 SIM_UNSUPPORTED；
   lifecycle（simCapabilities）另有 deepSleep（esp-emu 接电路：快进、按芯片的唤醒源、RTC 内存保留的临时缓解说明；QEMU 墙钟不快进）、lightSleep（esp-emu 接电路：C3 定时唤醒原生、其余芯片 / 唤醒源 / 还在跑的波形如实停在入睡时刻，lightSleepCaps）、firmwareRestart（esp-emu 报重启与 panic，QEMU 只报 panic）；
   结果 sleep（sleepResult：esp-emu 接电路时每次深睡的起止虚拟时刻、唤醒源、是否快进）与 boot.restarts / boot.panics（esp/boot.mjs），见 HOST_CONTRACT §18。
   会话层：--until 命中即停、--expect 断言（SIM_EXPECTATION_FAILED，ok:null 的“查不了”不算失败）、--gdb 远程调试（按编译器前缀挑同架构 gdb 并按需安装）、--circuit 外设世界、外部 signal / Ctrl+C 体面收尾。

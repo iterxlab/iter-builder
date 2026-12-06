@@ -35,6 +35,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { withSignal } from '../core/abort.mjs';
@@ -67,12 +68,15 @@ import { deepSleepCaps, lightSleepCaps } from './esp/sleep.mjs';
 import { DEFAULT_SEED, SEEDED_ENTRIES } from './esp/random.mjs';
 import { espSimVariant } from './esp/variant.mjs';
 import { rp2040SimVariant } from './rp2040/variant.mjs';
-import { DEVICE_TYPES } from './devices/index.mjs';
 import { unprobed, unverifiable } from './world/checks.mjs';
-import { loadCircuit, normalizeStimulus } from './world/circuit.mjs';
 import { mediaRootsOf } from './world/media.mjs';
-import { createWorld } from './world/world.mjs';
 import { serialTimeline } from './world/serial-timeline.mjs';
+
+const req = createRequire(import.meta.url);
+let devicesModPromise;
+let circuitModPromise;
+const loadDevicesMod = () => (devicesModPromise ??= import('./devices/index.mjs'));
+const loadCircuitMod = () => (circuitModPromise ??= import('./world/circuit.mjs'));
 
 /* 仿真专用变体：只覆盖用户没指定、且板卡确有的菜单（engines 限定只对哪些引擎生效）——
  *  FlashMode=dio（仅 QEMU：它只模拟 DIO 读 Flash；esp-emu 直接跑 QIO 镜像，应用输出与 DIO 逐行一致，只有二级引导不同，
@@ -370,11 +374,14 @@ export function liveControl(control, circuit) {
   const pending = []; let world = null; let closed = circuit ? null : 'this simulation has no circuit';
   const early = control.early?.splice(0) ?? [];
   if (early.length && closed) throw fail('SIM_INPUT_UNSUPPORTED', `live stimulus rejected: ${closed}`, { exit: EXIT.USAGE, fix: 'pass a circuit; live stimuli act on its devices' });
-  for (const raw of early) { normalizeStimulus(raw, circuit.devices, circuit.media); pending.push(raw); }
+  if (early.length) {
+    const { normalizeStimulus } = req('./world/circuit.mjs');
+    for (const raw of early) { normalizeStimulus(raw, circuit.devices, circuit.media); pending.push(raw); }
+  }
   control.send = (raw) => {
     if (closed) throw fail('SIM_INPUT_UNSUPPORTED', `live stimulus rejected: ${closed}`, { exit: EXIT.USAGE, fix: 'pass a circuit; live stimuli act on its devices' });
     if (world) return world.send(raw);
-    normalizeStimulus(raw, circuit.devices, circuit.media);
+    req('./world/circuit.mjs').normalizeStimulus(raw, circuit.devices, circuit.media);
     pending.push(raw);
   };
   return {
@@ -389,6 +396,7 @@ function worldBinder(ctx, circuit, req, audit, policy, live, onStop) {
   if (!circuit) live.close('no device of this circuit can run on this engine');
   holder.attach = !circuit ? undefined : (port) => {
     const timing = CLOCKS[port.engine].controlled ? 'controlled' : 'wall';
+    const { createWorld } = req('./world/world.mjs');
     holder.world = createWorld({ circuit, port, timing, onEvent: req.onDeviceEvent, onStop, unsupported: policy, dropped: audit.unsupported, reach: audit.reach, text: audit.text });
     audit.enforce(policy);
     noteUnsupported(ctx, holder.world.unsupported());
@@ -560,7 +568,7 @@ async function simulateHeld(ctx, req, hold) {
   const seed = seedOf(req.seed);
   mediaRootsOf(req.mediaRoots);
   const durationMs = req.gdb ? Infinity : parseDuration(req.duration, 2000);
-  const circuit = req.circuit ? await loadCircuit(req.circuit, { mediaRoots: req.mediaRoots }) : null;
+  const circuit = req.circuit ? await (await loadCircuitMod()).loadCircuit(req.circuit, { mediaRoots: req.mediaRoots }) : null;
   const live = liveControl(req.control, circuit);
   const fqbn = req.artifact ? req.artifact.fqbn : await simFqbn(ctx, req.fqbn, req.platformVersion);
   const buildFor = (wired) => buildSim(ctx, req, fqbn, Boolean(wired));
@@ -732,7 +740,7 @@ export async function simCapabilities(ctx, { fqbn, platformVersion, signal }) {
   }
   const gap = circuitGap(engine, renode);
   const capabilities = gap ? [] : ENGINE_CAPS[engine]({ mcu, renode });
-  const deviceTypes = gap ? [] : [...DEVICE_TYPES.values()].filter((d) => d.needs.every((cap) => capabilities.includes(cap))).map((d) => d.type);
+  const deviceTypes = gap ? [] : [...(await loadDevicesMod()).DEVICE_TYPES.values()].filter((d) => d.needs.every((cap) => capabilities.includes(cap))).map((d) => d.type);
   const circuit = gap ? { supported: false, code: gap.code, reason: gap.reason } : { supported: true };
   const lifecycle = lifecycleOf({ engine, mcu, circuit });
   return {
@@ -749,7 +757,7 @@ export async function simulateCmake(ctx, req) {
   seedOf(req.seed);
   mediaRootsOf(req.mediaRoots);
   const durationMs = req.gdb ? Infinity : parseDuration(req.duration, 2000);
-  const circuit = req.circuit ? await loadCircuit(req.circuit, { mediaRoots: req.mediaRoots }) : null;
+  const circuit = req.circuit ? await (await loadCircuitMod()).loadCircuit(req.circuit, { mediaRoots: req.mediaRoots }) : null;
   const live = liveControl(req.control, circuit);
   /* STM32 全部走 Renode 桥，McuPort 总在；这里只剩 --gdb 与 --circuit 互斥 */
   const plan = planCircuit({ engine: 'renode', circuit, gdb: req.gdb, renode: { series: true }, policy });
