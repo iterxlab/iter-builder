@@ -520,10 +520,38 @@ function crc8(bytes, { poly, init, xorOut }) {
 }
 
 const toBytes = (value, n, order) => {
-  const be = Array.from({ length: n }, (_, i) => (value >>> (8 * (n - 1 - i))) & 0xff);
-  return order === 'le' ? be.reverse() : be;
+  const out = new Array(n);
+  if (order === 'le') {
+    for (let i = 0; i < n; i++) out[i] = (value >>> (8 * i)) & 0xff;
+  } else {
+    for (let i = 0; i < n; i++) out[i] = (value >>> (8 * (n - 1 - i))) & 0xff;
+  }
+  return out;
 };
-const fromBytes = (bytes, order) => (order === 'le' ? [...bytes].reverse() : bytes).reduce((v, b) => v * 256 + b, 0);
+const fromBytes = (bytes, order) => {
+  let v = 0;
+  if (order === 'le') {
+    for (let i = bytes.length - 1; i >= 0; i--) v = v * 256 + bytes[i];
+  } else {
+    for (let i = 0; i < bytes.length; i++) v = v * 256 + bytes[i];
+  }
+  return v;
+};
+
+const REF_PARTS = new Map();
+const EMPTY_CTX = Object.freeze({});
+function parseRef(name) {
+  let parts = REF_PARTS.get(name);
+  if (!parts) {
+    const dot1 = name.indexOf('.');
+    const dot2 = dot1 >= 0 ? name.indexOf('.', dot1 + 1) : -1;
+    parts = dot2 >= 0
+      ? [name.slice(0, dot1), name.slice(dot1 + 1, dot2), name.slice(dot2 + 1)]
+      : [name.slice(0, dot1), name.slice(dot1 + 1), undefined];
+    REF_PARTS.set(name, parts);
+  }
+  return parts;
+}
 
 const SMBUS_CRC = { width: 8, poly: 0x07, init: 0x00, xorOut: 0x00 };
 const EMPTY = { name: null, bytes: [], event: null, ctx: {} };
@@ -546,26 +574,50 @@ function createChip(chip, io, { bus, address, values, params }) {
   /* reset 脚：active = 引脚处于有效电平；held = 有效满 minActiveUs、芯片处于复位；pulse = 等满时长的定时器 */
   let active = false; let held = false; let activeAt = 0; let pulse = null;
   let pinDriver = null;
+  let pinsDirty = false;
+  let effectDepth = 0;
+  const flushPins = () => {
+    if (!pinsDirty || !pinDriver) return;
+    pinsDirty = false;
+    pinDriver.sync();
+  };
 
-  const resolver = (ctx) => (name) => {
+  let curCtx = EMPTY_CTX;
+  const resolveRef = (name) => {
     let value;
-    if (name === 'cmd') value = ctx.cmd;
-    else if (name === 'v') value = ctx.v;
-    else if (name === 'arg') value = ctx.arg;
+    if (name === 'cmd') value = curCtx.cmd;
+    else if (name === 'v') value = curCtx.v;
+    else if (name === 'arg') value = curCtx.arg;
     else if (name === 'now') value = io.nowUs();
     else if (name === 'last') value = last;
     else {
-      const [ns, a, b] = name.split('.');
-      if (ns === 'run') { const run = runners.get(a); value = b === undefined ? Boolean(run) : (run?.labels[b] ?? null); }
-      else if (ns === 'pin') value = pinDriver.read(a);
-      else if (ns === 'reset') value = held;
-      else if (ns === 'gate') value = gateOpen();
-      else value = { q: ctx.q ?? q, p, r, l, c, w: ctx.w ?? {}, f: ctx.f ?? {} }[ns][a];
+      const parts = parseRef(name);
+      const ns = parts[0]; const a = parts[1]; const b = parts[2];
+      switch (ns) {
+        case 'q': value = (curCtx.q ?? q)[a]; break;
+        case 'p': value = p[a]; break;
+        case 'r': value = r[a]; break;
+        case 'l': value = l[a]; break;
+        case 'c': value = c[a]; break;
+        case 'w': value = curCtx.w?.[a]; break;
+        case 'f': value = curCtx.f?.[a]; break;
+        case 'run': { const run = runners.get(a); value = b === undefined ? Boolean(run) : (run?.labels[b] ?? null); break; }
+        case 'pin': flushPins(); value = pinDriver.read(a); break;
+        case 'reset': value = held; break;
+        case 'gate': value = gateOpen(); break;
+        default: value = undefined;
+      }
     }
     if (value === undefined) throw new Error(`${chip.type}: reference "${name}" has no value here (a descriptor uses it outside a measurement or command)`);
     return value;
   };
-  const val = (expr, ctx = {}) => evaluate(expr, resolver(ctx));
+  const val = (expr, ctx = EMPTY_CTX) => {
+    if (expr === null || typeof expr === 'number' || typeof expr === 'boolean') return expr;
+    const prev = curCtx;
+    curCtx = ctx;
+    try { return evaluate(expr, resolveRef); }
+    finally { curCtx = prev; }
+  };
   const evalReadLen = (rl, firstByte = null) => {
     if (rl.kind === 'header') return Math.max(0, (((firstByte & rl.mask) >>> rl.shift) + rl.offset));
     if (rl.kind === 'register') {
@@ -651,7 +703,7 @@ function createChip(chip, io, { bus, address, values, params }) {
     resetValues();
   };
   const EFFECTS = {
-    reg: (e, ctx) => { r[e.reg] = val(e.set, ctx); pinDriver?.sync(); },
+    reg: (e, ctx) => { r[e.reg] = val(e.set, ctx); pinsDirty = true; },
     label: (e) => { Object.assign(l, e.label); },
     start: (e) => start(e),
     program: (e) => start(chip.programs[e.program]),
@@ -668,7 +720,18 @@ function createChip(chip, io, { bus, address, values, params }) {
     unmodeled: (e) => { c.unmodeled++; io.emit('unmodeled', { reason: e.reason }); },
     if: (e, ctx) => runEffects(val(e.cond, ctx) ? e.then : e.else, ctx),
   };
-  function runEffects(list, ctx = {}) { for (const e of list) EFFECTS[e.kind](e, ctx); if (chip.published.length) io.mark(); }
+  function runEffects(list, ctx = EMPTY_CTX) {
+    effectDepth++;
+    try {
+      for (let i = 0; i < list.length; i++) EFFECTS[list[i].kind](list[i], ctx);
+    } finally {
+      effectDepth--;
+    }
+    if (effectDepth === 0) {
+      flushPins();
+      if (chip.published.length) io.mark();
+    }
+  }
 
   /* 固件用到模型里没有的命令码 / 寄存器地址：计 unmodeled 并发事件，事件带原因与码 */
   const unmodeledAccess = (reason, detail) => { c.unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
@@ -812,8 +875,9 @@ function createChip(chip, io, { bus, address, values, params }) {
     const old = r[m.register];
     r[m.register] = ((old & ~(m.writable & lanes)) | (value & m.writable & lanes)) >>> 0;
     c.writes++;
+    pinsDirty = true;
     runEffects(m.onWrite, { v: ((old & ~lanes) | (value & lanes)) >>> 0 });
-    pinDriver?.sync();
+    flushPins();
   };
   /* 数据字节：写进指针所指的寄存器 / 从它读出，两种总线共用（I2C 先收指针字节，SPI 的指针来自头字节） */
   const writeData = (byte) => {
