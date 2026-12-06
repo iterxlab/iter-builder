@@ -233,17 +233,20 @@ export async function locateAnyTools(ctx, names, prefer = [], { concurrency = TO
 }
 
 export async function listInstalledPlatforms(ctx) {
-  const out = [];
-  for (const root of packageRoots(ctx)) {
-    for (const vendor of await fs.readdir(root).catch(() => [])) {
-      for (const arch of await fs.readdir(path.join(root, vendor, 'hardware')).catch(() => [])) {
-        for (const version of await versionsIn(path.join(root, vendor, 'hardware', arch))) {
-          out.push({ id: `${vendor}:${arch}`, version, dir: platformDir(root, vendor, arch, version), reused: root !== packageRoots(ctx)[0] });
-        }
-      }
-    }
-  }
-  return out;
+  const roots = packageRoots(ctx);
+  const perRoot = await Promise.all(roots.map(async (root, rootIdx) => {
+    const vendors = await fs.readdir(root).catch(() => []);
+    const perVendor = await Promise.all(vendors.map(async (vendor) => {
+      const archs = await fs.readdir(path.join(root, vendor, 'hardware')).catch(() => []);
+      const perArch = await Promise.all(archs.map(async (arch) => {
+        const versions = await versionsIn(path.join(root, vendor, 'hardware', arch));
+        return versions.map((version) => ({ id: `${vendor}:${arch}`, version, dir: platformDir(root, vendor, arch, version), reused: rootIdx !== 0 }));
+      }));
+      return perArch.flat();
+    }));
+    return perVendor.flat();
+  }));
+  return perRoot.flat();
 }
 
 /** 已装平台（全部根）声明的工具依赖：packager:name → 被依赖的版本集合。 */

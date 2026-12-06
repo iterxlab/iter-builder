@@ -77,11 +77,16 @@ export function commonBoards(q = '') {
 /** 已安装平台（每个只取最高版本）的全部板卡，按文本过滤。 */
 export const boards = hosted(async (ctx, q = '') => {
   const [{ listInstalledPlatforms }, { listBoards, loadPlatformFiles }] = await Promise.all([loadInstall(), loadPlatform()]);
-  const seen = new Set(); const out = []; const needle = q.toLowerCase();
+  const seen = new Set();
+  const unique = [];
   for (const p of await listInstalledPlatforms(ctx)) {
     if (seen.has(p.id)) continue;
     seen.add(p.id);
-    const files = await loadPlatformFiles(p.dir).catch(() => null);
+    unique.push(p);
+  }
+  const loaded = await Promise.all(unique.map(async (p) => ({ p, files: await loadPlatformFiles(p.dir).catch(() => null) })));
+  const out = []; const needle = q.toLowerCase();
+  for (const { p, files } of loaded) {
     if (!files) continue;
     for (const b of listBoards(p.id, files.boards)) {
       if (!needle || `${b.fqbn} ${b.name}`.toLowerCase().includes(needle)) out.push({ ...b, platformVersion: p.version });

@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { boardIds, menuOptions, parseProperties } from './properties.mjs';
+import { boardIds, parseProperties } from './properties.mjs';
 
 /* ------------------------------------------------------------------ *
  *  常用板卡短名（uno、esp32-s3、pico…）：数据在 boards.json，引擎只做查表
@@ -57,23 +57,45 @@ async function readProps(file) {
   try { return parseProperties(await fs.readFile(file, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return new Map(); throw e; }
 }
 
-/** 平台目录 → {platform, boards} 两张属性表（*.local.txt 覆盖在后）。 */
+/** 平台目录 → {platform, boards} 两张属性表（*.local.txt 覆盖在后；无 local 覆盖时直接复用原 Map 免复制数万条目）。 */
 export async function loadPlatformFiles(dir) {
   const [p, pl, b, bl] = await Promise.all(['platform.txt', 'platform.local.txt', 'boards.txt', 'boards.local.txt']
     .map((f) => readProps(path.join(dir, f))));
   if (!b.size) throw fail('PLATFORM_BROKEN', `no boards.txt in ${dir}`, { exit: EXIT.ENV, fix: 'iterb install <platform> --force' });
-  return { platform: new Map([...p, ...pl]), boards: new Map([...b, ...bl]) };
+  if (pl.size) for (const [k, v] of pl) p.set(k, v);
+  if (bl.size) for (const [k, v] of bl) b.set(k, v);
+  return { platform: p, boards: b };
 }
 
-/** 平台内全部板卡（隐藏板 hide=true 除外），附菜单。 */
+/** 平台内全部板卡（隐藏板 hide=true 除外），附菜单；单遍扫描 boards.txt（O(N+M)，免每板重扫数万行）。 */
 export function listBoards(platformId, boards) {
+  const menusByBoard = new Map();
+  for (const k of boards.keys()) {
+    const firstDot = k.indexOf('.');
+    if (firstDot <= 0) continue;
+    if (!k.startsWith('.menu.', firstDot)) continue;
+    const rest = k.slice(firstDot + 6);
+    const secondDot = rest.indexOf('.');
+    if (secondDot <= 0 || rest.indexOf('.', secondDot + 1) !== -1) continue;
+    const id = k.slice(0, firstDot);
+    const menu = rest.slice(0, secondDot);
+    const opt = rest.slice(secondDot + 1);
+    let boardMenus = menusByBoard.get(id);
+    if (!boardMenus) { boardMenus = new Map(); menusByBoard.set(id, boardMenus); }
+    let opts = boardMenus.get(menu);
+    if (!opts) { opts = []; boardMenus.set(menu, opts); }
+    opts.push(opt);
+  }
   return boardIds(boards)
     .filter((id) => boards.get(`${id}.hide`) !== 'true')
-    .map((id) => ({
-      fqbn: `${platformId}:${id}`,
-      name: boards.get(`${id}.name`),
-      menus: Object.fromEntries([...menuOptions(boards, id)].map(([m, o]) => [m, o.map((x) => x.id)])),
-    }));
+    .map((id) => {
+      const boardMenus = menusByBoard.get(id);
+      return {
+        fqbn: `${platformId}:${id}`,
+        name: boards.get(`${id}.name`),
+        menus: boardMenus ? Object.fromEntries(boardMenus) : {},
+      };
+    });
 }
 
 /** USB 身份 → 候选板卡：同时识别 vid.N/pid.N 与 upload_port.N.vid/pid 两种写法。 */

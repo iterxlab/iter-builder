@@ -75,15 +75,17 @@ const within = (root, p) => {
 };
 
 async function treeEntries(dir, line) {
-  const out = [];
   const walk = async (d) => {
-    for (const e of (await fs.readdir(d, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    const entries = (await fs.readdir(d, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const parts = await Promise.all(entries.map((e) => {
       const p = path.join(d, e.name);
-      if (e.isDirectory()) await walk(p); else if (e.isFile()) out.push(await line(p, path.relative(dir, p).split(path.sep).join('/')));
-    }
+      if (e.isDirectory()) return walk(p);
+      if (e.isFile()) return line(p, path.relative(dir, p).split(path.sep).join('/')).then((v) => [v]);
+      return [];
+    }));
+    return parts.flat();
   };
-  await walk(dir);
-  return out;
+  return walk(dir);
 }
 
 const statLine = async (p, rel) => { const st = await fs.stat(p); return `${rel}:${st.size}:${st.mtimeMs}`; };
