@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 Espressif 官方 esp-emulator 的 WASM 发布包（Apache-2.0，固定版本与 sha256，运行时下载），
- *          store/download、store/extract，core/config 的目录，../esp/port 的 createEspPort，../esp/cpu-trace 的 createCpuTrace 与 ../esp/link-audit 的 elfFunctions（cpu: true 时），../world/port 的 runPort，../simtime 的 NO_SIMTIME。
+ *          store/download、store/extract，core/config 的目录，../esp/port 的 createEspPort，../esp/cpu-trace 的 createCpuTrace 与 ../esp/link-audit 的 elfFunctionsFromFile（cpu: true 时），../world/port 的 runPort，../simtime 的 NO_SIMTIME。
  * [OUTPUT]: 对外提供 ESPEMU_CHIPS、ensureEspEmu(ctx) → {js, wasm}、espEmuModule(ctx) → 引擎实际使用的那份 esp_emu 模块（已初始化，模拟器日志接到运行日志）、parseFaultReport(text, atUs) → {at, reason, pc, backtrace: [{pc, function, file, line}], report}（esp-emu fault_report() 的结构化事实，结果的 fault）、
  *           runEspEmu（无头：串口 + GPIO 时间线）、runEspEmuPort（接电路：McuPort + 固件替身）→ {serial, pins, simulatedMs, fault?, cpu?}（fault：模拟器停机时才有；cpu: true 时带 CPU 采样，见 esp/cpu-trace）、
  *           createEmuPort({makeEmulator, emit, chip, aliases, seed?, trace?}) → {port, flush, free, fault}（fault()：模拟器停机的故障，没有为 null；flush：运行结束时交出最后一个网格点之后攒下的固件输出；接电路的端口；makeEmulator(image?) 用给定整片 Flash 冷启动一个模拟器，缺省为构建产物的初始镜像；整机断电时端口取 flash_state() 留作这次运行的当前 Flash，再上电交给 makeEmulator；固件自己重启记作 port.boot 的一次新启动；seed 是运行种子，交给端口的 port.random，见 esp/random；free 之后时钟停在最后的仿真时刻，运行结束时的最终发布与结束时断言用这一刻）。
@@ -29,7 +29,7 @@ import { exists, sha256, withLock, writeFileAtomic, writeJsonAtomic } from '../.
 import { download } from '../../store/download.mjs';
 import { extractArchive } from '../../store/extract.mjs';
 import { createCpuTrace } from '../esp/cpu-trace.mjs';
-import { elfFunctions } from '../esp/link-audit.mjs';
+import { elfFunctionsFromFile } from '../esp/link-audit.mjs';
 import { createPadAnalog } from '../esp/pad-analog.mjs';
 import { createEspPort } from '../esp/port.mjs';
 import { DeepSleep, ESPEMU_NATIVE_LIGHT_WAKE, ESPEMU_NATIVE_WAKE, LIGHT_SLEEP_GAP } from '../esp/sleep.mjs';
@@ -207,7 +207,7 @@ function splitWifiFrames(raw, onFrame) {
 
 /* cpu: true 时按 ELF 函数表建 CPU 采样（esp/cpu-trace）；不开时不创建，运行路径上只有一个空值判断 */
 async function cpuTraceFor(cpu, elfFile, every) {
-  return cpu ? createCpuTrace({ functions: elfFile ? elfFunctions(await fs.readFile(elfFile)) : [], every }) : null;
+  return cpu ? createCpuTrace({ functions: elfFile ? await elfFunctionsFromFile(elfFile) : [], every }) : null;
 }
 
 /* 一次 run_until 走过的周期（cycles() 的增量）。越过请求是模拟器没守住边界（SIM_UNSUPPORTED，details.gap 'deadline-overshoot'）；

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 node:fs 读 ELF，core/errors 的 fail、EXIT；电路规范化结果（devices[].id/type/def.needs）。ELF 布局依据 System V ABI gABI（Elf32_Ehdr、Elf32_Shdr、Elf32_Sym）。
- * [OUTPUT]: 对外提供 elfSymbols(buffer) → Set<string>（已定义符号）、elfFunctions(buffer) → [{addr, size, name}]（已定义函数符号，按地址排序，供 cpu-trace 把 PC 归到函数）、judgeSymbols({mcu, symbols, circuit}) → {blocker, stall, unsupported, warnings}、
+ * [OUTPUT]: 对外提供 elfSymbols(buffer) → Set<string>（已定义符号）、elfFunctions(buffer) / elfFunctionsFromFile(elfFile) → [{addr, size, name}]（已定义函数符号，按地址排序，供 cpu-trace 把 PC 归到函数）、judgeSymbols({mcu, symbols, circuit}) → {blocker, stall, unsupported, warnings}、
  *           driverBypasses() → [{driver, library, chips, victim, why, fix}]（RULES 里绕开替身的条目，library 是能归到的 Arduino 库名或 null）、
  *           takeoverReach(mcu, type) → {level, via}|null、textReach(symbols, family = 'esp32' | 'rp2040') → {observable, libraries, blind, reason?}、
  *           radioReach(symbols) → [{use, symbols}]、linkedRadios({mcu, elfFile}) → {uses: [{use, symbols}], wifiObserved}|null（ESP32 族固件链进了哪些射频 / 网络用途：wifi、wifi-softap、esp-now、ble、bt-classic、bt-hci、sntp、tls），
@@ -110,34 +110,66 @@ async function readExact(fh, size, position) {
   return got === size ? buf : buf.subarray(0, got);
 }
 
+async function readElfSymtabDescs(fh) {
+  const hdr = await readExact(fh, ELF_HDR_BYTES, 0);
+  const isElf32LE = hdr.length >= ELF_HDR_BYTES && hdr.readUInt32BE(0) === 0x7f454c46 && hdr[4] === 1 && hdr[5] === 1;
+  if (!isElf32LE) throw fail('SIM_IMAGE_MISSING', 'firmware is not a 32-bit little-endian ELF, cannot audit it', { exit: EXIT.ENV });
+  const shoff = hdr.readUInt32LE(32);
+  const shentsize = hdr.readUInt16LE(46);
+  const shnum = hdr.readUInt16LE(48);
+  if (shnum === 0 || shentsize < 28) return [];
+  const shbuf = await readExact(fh, shnum * shentsize, shoff);
+  const tables = [];
+  for (let i = 0; i < shnum; i++) {
+    const at = i * shentsize;
+    if (at + 28 > shbuf.length) break;
+    if (shbuf.readUInt32LE(at + 4) === SHT_SYMTAB) {
+      const link = shbuf.readUInt32LE(at + 24);
+      const linkAt = link * shentsize;
+      if (linkAt + 24 <= shbuf.length) {
+        tables.push({
+          symOff: shbuf.readUInt32LE(at + 16),
+          symSize: shbuf.readUInt32LE(at + 20),
+          strOff: shbuf.readUInt32LE(linkAt + 16),
+          strSize: shbuf.readUInt32LE(linkAt + 20),
+        });
+      }
+    }
+  }
+  return tables;
+}
+
+/** 按节只读 ELF32 文件里的 .symtab/.strtab（跳过 .text/.debug_*），返回按地址排序的已定义函数符号表。 */
+export async function elfFunctionsFromFile(elfFile) {
+  const fh = await fs.open(elfFile, 'r');
+  try {
+    const tables = await readElfSymtabDescs(fh);
+    const out = [];
+    for (const t of tables) {
+      if (t.symSize === 0 || t.strSize === 0) continue;
+      const [symtab, strtab] = await Promise.all([readExact(fh, t.symSize, t.symOff), readExact(fh, t.strSize, t.strOff)]);
+      const str = strtab.toString('latin1');
+      const limit = symtab.length - (symtab.length % SYM_BYTES);
+      for (let at = 0; at < limit; at += SYM_BYTES) {
+        if ((symtab[at + 14] | symtab[at + 15]) === 0 || (symtab[at + 12] & 0xf) !== STT_FUNC) continue;
+        const size = (symtab[at + 8] | (symtab[at + 9] << 8) | (symtab[at + 10] << 16) | (symtab[at + 11] << 24)) >>> 0;
+        if (size === 0) continue;
+        const nameOff = (symtab[at] | (symtab[at + 1] << 8) | (symtab[at + 2] << 16) | (symtab[at + 3] << 24)) >>> 0;
+        const end = str.indexOf('\0', nameOff);
+        const addr = (symtab[at + 4] | (symtab[at + 5] << 8) | (symtab[at + 6] << 16) | (symtab[at + 7] << 24)) >>> 0;
+        out.push({ addr, size, name: end >= 0 ? str.slice(nameOff, end) : str.slice(nameOff) });
+      }
+    }
+    return out.sort((a, b) => a.addr - b.addr);
+  } finally {
+    await fh.close();
+  }
+}
+
 async function readMatchingElfSymbols(elfFile, filterRe) {
   const fh = await fs.open(elfFile, 'r');
   try {
-    const hdr = await readExact(fh, ELF_HDR_BYTES, 0);
-    const isElf32LE = hdr.length >= ELF_HDR_BYTES && hdr.readUInt32BE(0) === 0x7f454c46 && hdr[4] === 1 && hdr[5] === 1;
-    if (!isElf32LE) throw fail('SIM_IMAGE_MISSING', 'firmware is not a 32-bit little-endian ELF, cannot audit it', { exit: EXIT.ENV });
-    const shoff = hdr.readUInt32LE(32);
-    const shentsize = hdr.readUInt16LE(46);
-    const shnum = hdr.readUInt16LE(48);
-    if (shnum === 0 || shentsize < 28) return new Set();
-    const shbuf = await readExact(fh, shnum * shentsize, shoff);
-    const tables = [];
-    for (let i = 0; i < shnum; i++) {
-      const at = i * shentsize;
-      if (at + 28 > shbuf.length) break;
-      if (shbuf.readUInt32LE(at + 4) === SHT_SYMTAB) {
-        const link = shbuf.readUInt32LE(at + 24);
-        const linkAt = link * shentsize;
-        if (linkAt + 24 <= shbuf.length) {
-          tables.push({
-            symOff: shbuf.readUInt32LE(at + 16),
-            symSize: shbuf.readUInt32LE(at + 20),
-            strOff: shbuf.readUInt32LE(linkAt + 16),
-            strSize: shbuf.readUInt32LE(linkAt + 20),
-          });
-        }
-      }
-    }
+    const tables = await readElfSymtabDescs(fh);
     const out = new Set();
     for (const t of tables) {
       if (t.symSize === 0 || t.strSize === 0) continue;

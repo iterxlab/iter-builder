@@ -26,28 +26,53 @@ export function functionAt(functions, pc) {
 
 /* every：两次采样之间的指令数（引擎的批大小），只用于结果里说明采样密度 */
 export function createCpuTrace({ functions, every, depth = 512 }) {
-  const ring = []; let next = 0; let total = 0;
+  let numHarts = 0;
+  let ring = null;
+  let count = 0;
+  let next = 0;
+  let total = 0;
   return {
     sample(emu) {
-      const pcs = [];
-      for (let h = 0; h < emu.num_harts(); h++) pcs.push(emu.hart_pc(h) >>> 0);
-      if (ring.length < depth) ring.push(pcs); else ring[next] = pcs;
-      next = (next + 1) % depth; total++;
+      const harts = emu.num_harts();
+      if (ring === null) {
+        numHarts = harts;
+        ring = new Uint32Array(depth * numHarts);
+      }
+      const base = next * numHarts;
+      for (let h = 0; h < numHarts; h++) ring[base + h] = emu.hart_pc(h) >>> 0;
+      if (count < depth) count++;
+      next++;
+      if (next === depth) next = 0;
+      total++;
     },
     report() {
-      const window = ring.length < depth ? ring : [...ring.slice(next), ...ring.slice(0, next)];
-      const last = window.at(-1) ?? [];
-      const harts = last.map((pc, hart) => ({ hart, pc: hex(pc), function: functionAt(functions, pc) }));
-      const hot = []; const recent = [];
-      for (let hart = 0; hart < last.length; hart++) {
-        const pcs = window.map((s) => s[hart]).filter((pc) => pc !== undefined);
-        const counts = new Map();
-        for (const pc of pcs) { const name = functionAt(functions, pc) ?? hex(pc); counts.set(name, (counts.get(name) ?? 0) + 1); }
-        const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, HOT);
-        for (const [name, n] of top) hot.push({ hart, function: name, share: +(n / pcs.length).toFixed(3) });
-        recent.push({ hart, pcs: pcs.slice(-RECENT).map(hex) });
+      if (count === 0) return { level: 'sampled', every, samples: 0, total, harts: [], hot: [], recent: [] };
+      const start = count < depth ? 0 : next;
+      const lastSlot = (next === 0 ? depth : next) - 1;
+      const lastBase = lastSlot * numHarts;
+      const harts = new Array(numHarts);
+      for (let h = 0; h < numHarts; h++) {
+        const pc = ring[lastBase + h];
+        harts[h] = { hart: h, pc: hex(pc), function: functionAt(functions, pc) };
       }
-      return { level: 'sampled', every, samples: window.length, total, harts, hot, recent };
+      const hot = [];
+      const recent = [];
+      const recentStart = Math.max(0, count - RECENT);
+      for (let hart = 0; hart < numHarts; hart++) {
+        const counts = new Map();
+        const recentPcs = [];
+        for (let i = 0; i < count; i++) {
+          const slot = (start + i) % depth;
+          const pc = ring[slot * numHarts + hart];
+          const name = functionAt(functions, pc) ?? hex(pc);
+          counts.set(name, (counts.get(name) ?? 0) + 1);
+          if (i >= recentStart) recentPcs.push(hex(pc));
+        }
+        const top = [...counts].sort((a, b) => b[1] - a[1]).slice(0, HOT);
+        for (const [name, n] of top) hot.push({ hart, function: name, share: +(n / count).toFixed(3) });
+        recent.push({ hart, pcs: recentPcs });
+      }
+      return { level: 'sampled', every, samples: count, total, harts, hot, recent };
     },
   };
 }

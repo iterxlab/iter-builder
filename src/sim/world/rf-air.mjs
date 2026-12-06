@@ -30,13 +30,20 @@ export function rfAir(port) {
 
   /* 同刻排队投递：同一仿真时刻、按发出顺序执行，避免在发送方调用栈内重入接收方或发回回调 */
   const queue = [];
+  let qHead = 0;
   let armed = false;
   const post = (fn) => {
     queue.push(fn);
     if (armed) return;
     armed = true;
     port.after(0, () => {
-      while (queue.length) queue.shift()();
+      while (qHead < queue.length) {
+        const cb = queue[qHead];
+        queue[qHead++] = undefined;
+        cb();
+      }
+      queue.length = 0;
+      qHead = 0;
       armed = false;
     });
   };
@@ -44,9 +51,12 @@ export function rfAir(port) {
   /* ---------------- 1. OOK 315/433 MHz ---------------- */
   const ookTx = new Set();
   const ookRx = new Set();
+  let ookRxList = [];
 
   const syncOokReceivers = (freqMhz, us) => {
-    for (const rx of [...ookRx]) {
+    const snap = ookRxList;
+    for (let i = 0; i < snap.length; i++) {
+      const rx = snap[i];
       if (!sameOokBand(rx.freqMhz, freqMhz)) continue;
       if (!rx.isPowered()) {
         rx.lastLevel = 0;
@@ -94,10 +104,11 @@ export function rfAir(port) {
     attachRx({ id = null, freqMhz = 433, isPowered = () => true, onCarrier } = {}) {
       const node = { id, freqMhz, isPowered, onCarrier, lastLevel: 0 };
       ookRx.add(node);
+      ookRxList = [...ookRx];
       return {
         setFreq(nextFreq) { node.freqMhz = nextFreq; },
         reset() { node.lastLevel = 0; },
-        detach() { ookRx.delete(node); },
+        detach() { ookRx.delete(node); ookRxList = [...ookRx]; },
       };
     },
     txCount: () => ookTx.size,
@@ -107,9 +118,12 @@ export function rfAir(port) {
   /* ---------------- 2. IR（红外载波包络 + NEC 帧） ---------------- */
   const irTx = new Set();
   const irRx = new Set();
+  let irRxList = [];
 
   const syncIrReceivers = (us) => {
-    for (const rx of [...irRx]) {
+    const snap = irRxList;
+    for (let i = 0; i < snap.length; i++) {
+      const rx = snap[i];
       if (!rx.isPowered()) {
         rx.lastMark = false;
         continue;
@@ -169,9 +183,10 @@ export function rfAir(port) {
     attachRx({ id = null, isPowered = () => true, onMark, onFrame } = {}) {
       const node = { id, isPowered, onMark, onFrame, lastMark: false };
       irRx.add(node);
+      irRxList = [...irRx];
       return {
         reset() { node.lastMark = false; },
-        detach() { irRx.delete(node); },
+        detach() { irRx.delete(node); irRxList = [...irRx]; },
       };
     },
     txCount: () => irTx.size,
