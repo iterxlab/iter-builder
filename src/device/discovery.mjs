@@ -28,14 +28,17 @@ async function rawPorts(ctx) {
 }
 
 async function usbIndex(ctx) {
-  const seen = new Set(); const platforms = [];
+  const seen = new Set(); const unique = [];
   for (const p of await listInstalledPlatforms(ctx)) {
     if (seen.has(p.id)) continue;
     seen.add(p.id);
-    const files = await loadPlatformFiles(p.dir).catch(() => null);
-    if (files) platforms.push({ id: p.id, boards: files.boards });
+    unique.push(p);
   }
-  return platforms;
+  const loaded = await Promise.all(unique.map(async (p) => {
+    const files = await loadPlatformFiles(p.dir).catch(() => null);
+    return files ? { id: p.id, boards: files.boards } : null;
+  }));
+  return loaded.filter(Boolean);
 }
 
 export async function listPorts(ctx) {

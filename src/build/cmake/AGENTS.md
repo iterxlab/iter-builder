@@ -3,7 +3,7 @@
 > L2 | 父级: ../AGENTS.md
 
 成员清单
-index.mjs: CMake 工程入口；识别工程、读 CubeMX 的 .ioc 取芯片、受管的 GCC/CMake/Ninja、产物清单。
+index.mjs: CMake 工程入口；识别工程、读 CubeMX 的 .ioc 取芯片、受管的 GCC/CMake/Ninja、并行工具链文件探测与并行 objcopy/size/sha256 产物清单。
 assets.json: CMake、Ninja 官方发布的固定版本、每个宿主的文件名与 sha256。
 
 架构决策

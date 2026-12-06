@@ -109,11 +109,12 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
    * SDK 头文件里这类名字不少，每个条目核对时对每个目录都要问一遍 */
   const localStats = new Map();
   const exists = (p) => remembered(p, localStats, fixedStats, () => isFile(p));
-  /* 名字在 dir 里有没有文件：不含 .. 的走清单 */
+  /* 名字在 dir 里有没有文件：不含 .. 的走清单，含 .. 的并行 stat（保序） */
   const present = async (dir, names) => {
     const files = await listing(dir);
+    const checks = await Promise.all(names.map(({ name, key }) => (key === null ? exists(`${dir}/${name}`) : files.has(key))));
     const out = [];
-    for (const { name, key } of names) if (key === null ? await exists(`${dir}/${name}`) : files.has(key)) out.push(name);
+    for (let i = 0; i < names.length; i++) if (checks[i]) out.push(names[i].name);
     return out;
   };
   /* 每个名字只规范化一次：清单里的相对路径（Windows 折叠大小写），含 .. 的为 null（要 stat） */
@@ -125,20 +126,24 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
   /** 事实摘要：dirs 按搜索顺序（重复的只算第一次，同 GCC），files 是打开过的文件（其中可变目录里的包含者所在目录另算）。 */
   async function digest(names, dirs, files) {
     const relative = prepare(names.filter((n) => !absoluteName(n)));
-    const parts = [];
+    const uniqueDirs = [];
     const seen = new Set();
     for (const d of dirs.map((x) => path.resolve(x))) {
       if (seen.has(fold(d))) continue;
       seen.add(fold(d));
-      const hit = await present(d, relative);
-      if (hit.length) parts.push(['dir', normDir(d), hit]);
+      uniqueDirs.push(d);
     }
     const includers = [...new Set(files.map((f) => path.dirname(path.resolve(f))))].filter(mutable).map((d) => [normDir(d), d]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
-    for (const [n, d] of includers) {
-      const hit = await present(d, relative);
-      if (hit.length) parts.push(['includer', n, hit]);
-    }
-    for (const n of names.filter(absoluteName)) parts.push(['absolute', n, await isFile(n)]);
+    const absNames = names.filter(absoluteName);
+    const [dirHits, includerHits, absHits] = await Promise.all([
+      Promise.all(uniqueDirs.map((d) => present(d, relative))),
+      Promise.all(includers.map(([, d]) => present(d, relative))),
+      Promise.all(absNames.map((n) => isFile(n))),
+    ]);
+    const parts = [];
+    for (let i = 0; i < uniqueDirs.length; i++) if (dirHits[i].length) parts.push(['dir', normDir(uniqueDirs[i]), dirHits[i]]);
+    for (let i = 0; i < includers.length; i++) if (includerHits[i].length) parts.push(['includer', includers[i][0], includerHits[i]]);
+    for (let i = 0; i < absNames.length; i++) parts.push(['absolute', absNames[i], absHits[i]]);
     return sha256(JSON.stringify(parts));
   }
 

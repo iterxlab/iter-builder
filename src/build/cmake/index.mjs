@@ -67,7 +67,10 @@ async function ensureArmToolchain(ctx) {
 
 async function findToolchainFile(root, requested) {
   if (requested) return path.resolve(root, requested);
-  for (const candidate of TOOLCHAIN_CANDIDATES) if (await exists(path.join(root, candidate))) return path.join(root, candidate);
+  const paths = TOOLCHAIN_CANDIDATES.map((c) => path.join(root, c));
+  const found = await Promise.all(paths.map((p) => exists(p)));
+  const hit = found.indexOf(true);
+  if (hit >= 0) return paths[hit];
   throw fail('CMAKE_TOOLCHAIN_MISSING', 'no arm-none-eabi toolchain file found in this CMake project', {
     exit: EXIT.USAGE, details: { looked: TOOLCHAIN_CANDIDATES }, fix: 'pass --toolchain-file <path>',
   });
@@ -106,14 +109,17 @@ async function findElf(buildDir) {
 /* 产物：工程产出的 ELF 为准，.bin/.hex 由同一工具链转出，放在 ELF 旁边 */
 async function collectArtifacts(buildDir, bin, opts) {
   const elf = await findElf(buildDir); const stem = elf.slice(0, -4);
-  await step('objcopy', path.join(bin, `${ARM_PREFIX}objcopy`), ['-O', 'binary', elf, `${stem}.bin`], opts);
-  await step('objcopy', path.join(bin, `${ARM_PREFIX}objcopy`), ['-O', 'ihex', elf, `${stem}.hex`], opts);
-  const size = await step('size', path.join(bin, `${ARM_PREFIX}size`), [elf], opts);
+  const [, , size] = await Promise.all([
+    step('objcopy', path.join(bin, `${ARM_PREFIX}objcopy`), ['-O', 'binary', elf, `${stem}.bin`], opts),
+    step('objcopy', path.join(bin, `${ARM_PREFIX}objcopy`), ['-O', 'ihex', elf, `${stem}.hex`], opts),
+    step('size', path.join(bin, `${ARM_PREFIX}size`), [elf], opts),
+  ]);
   const [text, data, bss] = size.stdout.trim().split('\n').at(-1).trim().split(/\s+/).map(Number);
   const names = [`${path.basename(stem)}.elf`, `${path.basename(stem)}.bin`, `${path.basename(stem)}.hex`];
   const artifacts = await Promise.all(names.map(async (name) => {
     const p = path.join(buildDir, name);
-    return { name, path: p, size: (await stat(p)).size, sha256: await sha256File(p) };
+    const [st, digest] = await Promise.all([stat(p), sha256File(p)]);
+    return { name, path: p, size: st.size, sha256: digest };
   }));
   return { artifacts, size: { program: text + data, data: data + bss } };
 }
