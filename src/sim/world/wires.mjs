@@ -30,20 +30,22 @@ export function i2cFor(port, sda, scl) {
  * 满 8 位交给外设的 byte(mosi, null)；seen 的 MISO 是外设自己 miso 脚在采样边沿的电平（没接或悬空为 null）。 */
 function attachBitstream(port, bus, sck) {
   const state = new Map();
-  const fresh = () => ({ bits: 0, mosi: 0, miso: 0, misoKnown: true, out: null, outBit: 0, driving: false, cpol: null, cpha: null, lead: false });
+  const fresh = () => ({ bits: 0, mosi: 0, miso: 0, misoKnown: true, outValid: false, outValue: 0, outHiz: 0, outBit: 0, driving: false, cpol: null, cpha: null, lead: false });
   const resolveCpha = (clock, cpol) => (clock.cpha === 'cpol' ? cpol : clock.cpha === 'inv-cpol' ? 1 - cpol : clock.cpha);
   const drive = (peer, s, level) => { s.driving = level !== null; peer.bits.drive(level); };
   /* 移出 s.outBit 位；位 0 是一个新字节，先向外设要它 */
   const emit = (peer, s) => {
     if (s.outBit === 0) {
       const next = peer.bits.next();
-      s.out = next === undefined ? null : typeof next === 'number' ? { value: next, hiz: 0 } : { value: next.value, hiz: next.hiz ?? 0 };
+      if (next === undefined) { s.outValid = false; }
+      else if (typeof next === 'number') { s.outValid = true; s.outValue = next; s.outHiz = 0; }
+      else { s.outValid = true; s.outValue = next.value; s.outHiz = next.hiz ?? 0; }
     }
     const mask = 0x80 >> s.outBit;
-    const level = s.out === null || (s.out.hiz & mask) ? null : (s.out.value & mask ? 1 : 0);
+    const level = !s.outValid || (s.outHiz & mask) ? null : (s.outValue & mask ? 1 : 0);
     if (level !== null || s.driving) drive(peer, s, level);
   };
-  const advance = (peer, s) => { if (!peer.bits.next) return; s.outBit = (s.outBit + 1) % 8; emit(peer, s); };
+  const advance = (peer, s) => { if (!peer.bits.next) return; s.outBit = (s.outBit + 1) & 7; emit(peer, s); };
   const sample = (peer, s) => {
     s.mosi = (s.mosi << 1) | (peer.bits.mosi() === 1 ? 1 : 0);
     const line = peer.bits.miso();
@@ -51,7 +53,7 @@ function attachBitstream(port, bus, sck) {
     if (++s.bits < 8) return;
     const mosi = peer.bits.mosi() === undefined ? null : s.mosi & 0xff;
     const miso = s.misoKnown ? s.miso & 0xff : null;
-    Object.assign(s, { bits: 0, mosi: 0, miso: 0, misoKnown: true });
+    s.bits = 0; s.mosi = 0; s.miso = 0; s.misoKnown = true;
     peer.byte(mosi, null);
     peer.seen?.(mosi, miso, null);
   };
@@ -130,8 +132,13 @@ function softUart(port, tx, rx) {
 }
 
 function sendFrame(port, rx, byte, bitUs) {
-  const bits = [0, ...Array.from({ length: 8 }, (_, i) => (byte >> i) & 1), 1];
-  bits.forEach((bit, i) => port.after(i * bitUs, () => port.drive(rx, bit)));
+  const base = port.nowUs();
+  port.at(base, () => port.drive(rx, 0));
+  for (let i = 0; i < 8; i++) {
+    const bit = (byte >> i) & 1;
+    port.at(base + (i + 1) * bitUs, () => port.drive(rx, bit));
+  }
+  port.at(base + 9 * bitUs, () => port.drive(rx, 1));
 }
 
 /* 位中点采样（起始位 + 1.5 … 8.5 位），停止位中点（9.5 位）采样完 sampled()，停止位结束（10 位）delivered(byte)；全部按起始位的绝对时刻排 */

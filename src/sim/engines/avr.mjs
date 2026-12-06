@@ -74,7 +74,15 @@ function attachGpio(avr, cpu, letter, profile, port, inputs) {
   let lastValue = 0; let lastDdr = 0;
   io.addListener((value) => {
     const ddr = cpu.data[cfg.DDR]; const changed = (value ^ lastValue) | (ddr ^ lastDdr);
+    if (!changed) return;
     lastValue = value; lastDdr = ddr;
+    if ((changed & (changed - 1)) === 0) {
+      const bit = 31 - Math.clz32(changed);
+      const high = (value >> bit) & 1;
+      if ((ddr >> bit) & 1) port.driver(names[bit], high, null);
+      else port.driver(names[bit], null, high ? 1 : null);
+      return;
+    }
     const facts = [];
     for (let bit = 0; changed >> bit; bit++) {
       if (!((changed >> bit) & 1)) continue;
@@ -104,12 +112,16 @@ const reverse8 = (b) => { let r = 0; for (let i = 0; i < 8; i++) r |= ((b >> i) 
    avr8js 0.21.1 的 AVRSPI.spiMode 把两位对调了（CPHA × 2 + CPOL），模式 1 与 2 互换，这里直接按寄存器位计算 */
 export const spiModeOf = (cpu, config) => { const spcr = cpu.data[config.SPCR]; return ((spcr >> 3) & 1) * 2 + ((spcr >> 2) & 1); };
 
+const SPI_DUPLEX_OPTS = [0, 1, 2, 3].map((mode) => Object.freeze({ mode, duplex: true }));
+
 function attachSpi(avr, cpu, v, fCpu, bus) {
   const config = { ...avr.spiConfig, ...v.spi };
   const spi = new avr.AVRSPI(cpu, config, fCpu);
   spi.onByte = (value) => {
-    const wire = spi.dataOrder === 'lsbFirst' ? reverse8 : (b) => b;
-    const miso = wire(bus.transfer(wire(value), { mode: spiModeOf(cpu, config), duplex: true }));
+    const lsb = spi.dataOrder === 'lsbFirst';
+    const tx = lsb ? reverse8(value) : value;
+    const rx = bus.transfer(tx, SPI_DUPLEX_OPTS[spiModeOf(cpu, config)]);
+    const miso = lsb ? reverse8(rx) : rx;
     cpu.addClockEvent(() => spi.completeTransfer(miso), spi.transferCycles);
   };
 }

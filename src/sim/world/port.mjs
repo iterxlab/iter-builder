@@ -116,19 +116,44 @@ export class McuPort {
   driver(pin, out, pull) { this.driverAt(pin, out, pull, this.nowUs()); }
 
   /* 同上，但边沿时刻由引擎给出：波形是确定的、只是到达主机的批次有延迟时用理想时刻 */
-  driverAt(pin, out, pull, us) { this.drivers([[pin, out, pull]], us); }
+  driverAt(pin, out, pull, us) {
+    const r = this.record(pin);
+    const changed = r.out !== out || r.pull !== pull;
+    r.out = out; r.pull = pull;
+    this.settle(pin, r, us);
+    if (changed && r.watchers.length) {
+      for (let i = 0; i < r.watchers.length; i++) r.watchers[i](us);
+    }
+  }
 
   /* 同一时刻的一组驱动事实 [pin, out, pull]（一次端口寄存器写入改了几只脚）：按顺序逐只落定电平，全部落定后才通知 onMcu，
      关注者（无源器件）只看到写完后的状态，不会按逐位上报的中间态去驱动别的脚 */
   drivers(list, us = this.nowUs()) {
-    const moved = [];
-    for (const [pin, out, pull] of list) {
+    const len = list.length;
+    if (len === 0) return;
+    if (len === 1) {
+      const f = list[0];
+      this.driverAt(f[0], f[1], f[2], us);
+      return;
+    }
+    let moved = null;
+    for (let i = 0; i < len; i++) {
+      const f = list[i];
+      const pin = f[0]; const out = f[1]; const pull = f[2];
       const r = this.record(pin);
-      if (r.out !== out || r.pull !== pull) moved.push(r);
+      if (r.watchers.length && (r.out !== out || r.pull !== pull)) {
+        if (!moved) moved = [r];
+        else moved.push(r);
+      }
       r.out = out; r.pull = pull;
       this.settle(pin, r, us);
     }
-    for (const r of moved) for (const watcher of r.watchers) watcher(us);
+    if (moved) {
+      for (let i = 0; i < moved.length; i++) {
+        const watchers = moved[i].watchers;
+        for (let j = 0; j < watchers.length; j++) watchers[j](us);
+      }
+    }
   }
 
   /* 外设时钟：硬件外设（ESP 替身里的 I2S BCLK/WS）在这只脚上输出由配置决定的方波，引擎不逐沿回放（几百 kHz 的边沿逐个排定时器太贵，
@@ -152,9 +177,14 @@ export class McuPort {
   }
 
   resolveDrives(pin, owners) {
-    const levels = new Set(owners.values());
-    if (levels.size > 1) throw fail('SIM_PIN_CONTENTION', `${pin} has conflicting peripheral drive levels`, { exit: EXIT.USAGE });
-    return levels.size ? [...levels][0] : null;
+    if (owners.size === 0) return null;
+    let first;
+    let seen = false;
+    for (const v of owners.values()) {
+      if (!seen) { first = v; seen = true; }
+      else if (v !== first) throw fail('SIM_PIN_CONTENTION', `${pin} has conflicting peripheral drive levels`, { exit: EXIT.USAGE });
+    }
+    return first;
   }
 
   /* 设备侧：外部上拉/下拉（如模块自带的上拉电阻），优先级低于任何强驱动 */
@@ -172,8 +202,10 @@ export class McuPort {
     if (level === r.level) return;
     r.level = level;
     if (r.out !== null) this.logEdge(pin, level, us);
-    for (const listener of r.listeners) listener(level, us);
-    for (const listener of this.anyPin) listener(pin, level, us);
+    const listeners = r.listeners;
+    for (let i = 0; i < listeners.length; i++) listeners[i](level, us);
+    const anyPin = this.anyPin;
+    for (let i = 0; i < anyPin.length; i++) anyPin[i](pin, level, us);
   }
 
   logEdge(pin, level, us) {
