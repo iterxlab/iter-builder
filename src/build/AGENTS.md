@@ -22,7 +22,7 @@ core.mjs: core 编译 + core.a 归档（批量 ar，archive 另供 index 归档�
 progress.mjs: 构建进度出口 buildProgress(log, {variant, sketch, fqbn})：phase 立即发；units 跟踪每阶段的 compiled/restored/shared/upToDate、正在等并行构建的 waiting/waitingFor 与正在编译的短名（current）；discovery() 跟踪发现阶段逐文件的 done/total/cached/shared/probed/compiled/current（发 discovery 事件）；同一构建合计每 500 ms 至多一个、窗口内被压下的变化在窗口末补发、finish 必发最终计数；事件只带 variant/sketch 名/fqbn，不带路径；时钟与定时器可注入。NO_UNITS 是不报告的缺省。
 lock.mjs: iterb.lock.json 可复现锚点：构建前取锁定平台版本，构建后核对平台/工具闭包/库版本，漂移报 LOCK_MISMATCH，--lock 重写。
 cmake/: CMake 工程路线（CubeMX 等，不走 Arduino 配方）；受管 CMake、Ninja、arm-none-eabi-gcc，子地图见 cmake/AGENTS.md。
-data.mjs: data/ 目录 → LittleFS / SPIFFS 镜像（build/upload/simulate 的 data 选项）：分区来自本次编译的 partitions.bin 或 boards.txt 的 build.spiffs_*，页/块/名长读平台 sdkconfig 与头文件，镜像工具是平台声明的 mklittlefs / mkspiffs（按需安装），源目录快照拒绝链接/联接、特殊文件、越界与超长名字，校验后的暂存副本交给工具；dataWriteArgv 把上传配方的地址/文件对换成分区偏移 + 镜像。
+data.mjs: data/ 目录 → LittleFS / SPIFFS 镜像（build/upload/simulate 的 data 选项）：分区来自本次编译的 partitions.bin 或 boards.txt 的 build.spiffs_*，页/块/名长读平台 sdkconfig 与头文件，镜像工具是平台声明的 mklittlefs / mkspiffs（按需安装），源目录并行快照（保序）拒绝链接/联接、特殊文件、越界与超长名字，校验后的并行暂存副本交给工具；dataWriteArgv 把上传配方的地址/文件对换成分区偏移 + 镜像。
 outputs.mjs: 容量统计与上限门禁、内置 mergehex（Nordic 多 HEX 并行读盘叠加，免宿主安装）、bootloader 合并（并行读写 .hex/.bin、稀疏内存图覆盖语义、规范化 Intel HEX）、compile_commands.json、产物清单（并行 stat + sha256）。
 
 [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md

@@ -203,8 +203,11 @@ async function gdbHint(ctx, board, elf, port) {
   const deps = board.tools.filter((t) => /gdb/.test(t.name));
   const dep = deps.find((t) => t.name.startsWith(arch)) ?? (deps.length === 1 ? deps[0] : null);
   const dirs = dep ? [(dep.dir ? dep : await ensureTool(ctx, dep)).dir] : board.tools.map((t) => t.dir).filter(Boolean);
-  const found = [];
-  for (const d of dirs) for (const n of await fs.readdir(path.join(d, 'bin')).catch(() => [])) if (/-gdb(\.exe)?$/.test(n)) found.push(path.join(d, 'bin', n));
+  const perDir = await Promise.all(dirs.map(async (d) => {
+    const names = await fs.readdir(path.join(d, 'bin')).catch(() => []);
+    return names.filter((n) => /-gdb(\.exe)?$/.test(n)).map((n) => path.join(d, 'bin', n));
+  }));
+  const found = perDir.flat();
   const exe = found.find((f) => path.basename(f).startsWith(prefix)) ?? found.find((f) => path.basename(f).startsWith(arch)) ?? null;
   return { port, elf, gdb: exe, command: `${exe ? `"${exe}"` : `${prefix}gdb`} "${elf}" -ex "target remote localhost:${port}"` };
 }
@@ -493,9 +496,10 @@ async function adoptDeviceBuild(ctx, req, fqbn, wired) {
   /* 仿真不要数据分区时只采用固件产物，镜像不进产物清单 */
   const image = device.data?.image;
   const files = device.artifacts.filter((a) => want.data !== null || a.path !== image);
-  for (const a of files) {
-    if (!a.sha256 || !(await exists(a.path)) || (await sha256File(a.path)) !== a.sha256) return { differs: ['artifacts'] };
-  }
+  const checked = await Promise.all(files.map(async (a) => (
+    Boolean(a.sha256) && (await exists(a.path)) && (await sha256File(a.path)) === a.sha256
+  )));
+  if (checked.some((ok) => !ok)) return { differs: ['artifacts'] };
   const sketch = await loadSketch(req.sketch);
   const progress = buildProgress(ctx.log, { variant: 'sim', sketch: sketch.name, fqbn });
   ctx.log.step(`simulation build of ${sketch.name}: reusing the device build (identical build identity ${want.firmware.slice(0, 12)})`);
@@ -555,9 +559,11 @@ export async function reuseArtifact(artifact, req, wired) {
   if (wired !== artifact.wired) throw stale(wired ? 'it was built without the device shim, but this run has a circuit' : 'it was built with the device shim, but this run has no circuit');
   const sources = await sketchSourcesDigest(artifact.sketch, [artifact.buildDir]);
   if (sources !== artifact.sources) throw stale('the sketch sources changed since it was built');
-  for (const f of artifact.artifacts) {
-    if (!(await exists(f.path)) || (await sha256File(f.path)) !== f.sha256) throw stale(`${f.name} changed or is missing since it was built`, { file: f.path });
-  }
+  const bad = await Promise.all(artifact.artifacts.map(async (f) => (
+    (await exists(f.path)) && (await sha256File(f.path)) === f.sha256 ? null : f
+  )));
+  const firstBad = bad.find(Boolean);
+  if (firstBad) throw stale(`${firstBad.name} changed or is missing since it was built`, { file: firstBad.path });
   return { sketch: artifact.sketch, fqbn: artifact.fqbn, buildDir: artifact.buildDir, platform: artifact.platform, artifacts: artifact.artifacts, ...(artifact.data ? { data: artifact.data } : {}) };
 }
 

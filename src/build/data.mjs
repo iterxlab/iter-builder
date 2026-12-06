@@ -123,26 +123,36 @@ export async function snapshotDataDir(dir, limits = {}) {
   const files = []; const dirs = [];
   async function visit(abs, rel) {
     const names = (await fs.readdir(abs)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    for (const name of names) {
+    const stats = await Promise.all(names.map((name) => fs.lstat(path.join(abs, name))));
+    const entries = await Promise.all(names.map(async (name, i) => {
       const childAbs = path.join(abs, name); const childRel = rel ? `${rel}/${name}` : name;
-      const s = await fs.lstat(childAbs);
+      const s = stats[i];
       if (s.isSymbolicLink()) throw invalid('link', childRel, `data/${childRel} is a symbolic link or junction`);
       if (s.isDirectory()) {
-        if (IGNORED.dir.has(name)) continue;
+        if (IGNORED.dir.has(name)) return null;
         checkPath(childRel, name, limits);
-        dirs.push({ rel: childRel, abs: childAbs, mtime: s.mtime, atime: s.atime });
-        await visit(childAbs, childRel);
-      } else if (s.isFile()) {
-        if (IGNORED.file.has(name)) continue;
+        const sub = await visit(childAbs, childRel);
+        return { dir: { rel: childRel, abs: childAbs, mtime: s.mtime, atime: s.atime }, sub };
+      }
+      if (s.isFile()) {
+        if (IGNORED.file.has(name)) return null;
         checkPath(childRel, name, limits);
         if (!inside(real, await fs.realpath(childAbs))) throw invalid('outside', childRel, `data/${childRel} resolves outside ${root}`);
-        files.push({ rel: childRel, abs: childAbs, size: s.size, mtime: s.mtime, atime: s.atime });
-      } else {
-        throw invalid('special-file', childRel, `data/${childRel} is not a regular file`);
+        return { file: { rel: childRel, abs: childAbs, size: s.size, mtime: s.mtime, atime: s.atime } };
       }
+      throw invalid('special-file', childRel, `data/${childRel} is not a regular file`);
+    }));
+    const localFiles = []; const localDirs = [];
+    for (const e of entries) {
+      if (!e) continue;
+      if (e.dir) { localDirs.push(e.dir, ...e.sub.dirs); localFiles.push(...e.sub.files); }
+      else if (e.file) localFiles.push(e.file);
     }
+    return { files: localFiles, dirs: localDirs };
   }
-  await visit(root, '');
+  const res = await visit(root, '');
+  files.push(...res.files);
+  dirs.push(...res.dirs);
   return { root, files, dirs, bytes: files.reduce((n, f) => n + f.size, 0) };
 }
 
@@ -257,12 +267,12 @@ export async function prepareData(ctx, board, spec) {
 async function stage(snap, dir) {
   await rmrf(dir);
   await fs.mkdir(dir, { recursive: true });
-  for (const d of snap.dirs) await fs.mkdir(path.join(dir, d.rel), { recursive: true });
-  for (const f of snap.files) {
+  await Promise.all(snap.dirs.map((d) => fs.mkdir(path.join(dir, d.rel), { recursive: true })));
+  await Promise.all(snap.files.map(async (f) => {
     const to = path.join(dir, f.rel);
     await fs.copyFile(f.abs, to);
     await fs.utimes(to, f.atime, f.mtime);
-  }
+  }));
   for (const d of [...snap.dirs].reverse()) await fs.utimes(path.join(dir, d.rel), d.atime, d.mtime);
 }
 
@@ -274,8 +284,10 @@ const FULL = /file system is full|no more free space|error\(-28\)|-10001/i;
  */
 export async function makeDataImage(ctx, board, prepared, { buildDir, project, signal }) {
   const { spec, exe, limits } = prepared;
-  const layout = await resolveLayout(ctx, board, prepared, buildDir, project);
-  const snap = await snapshotDataDir(spec.dir, limits);
+  const [layout, snap] = await Promise.all([
+    resolveLayout(ctx, board, prepared, buildDir, project),
+    snapshotDataDir(spec.dir, limits),
+  ]);
   if (snap.bytes > layout.size) {
     throw fail('DATA_IMAGE_TOO_LARGE', `data/ holds ${snap.bytes} bytes but the ${spec.filesystem} partition has ${layout.size}`, {
       details: { bytes: snap.bytes, partitionSize: layout.size, filesystem: spec.filesystem }, fix: 'remove files from data/ or choose a partition scheme with a larger filesystem',
