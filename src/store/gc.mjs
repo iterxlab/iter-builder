@@ -23,25 +23,56 @@ import { EXIT, fail } from '../core/errors.mjs';
 import { processAlive, rmrf, touch, withLock } from '../core/fsx.mjs';
 import { dependedTools } from './install.mjs';
 
+const SCAN_CONCURRENCY = 24;
+
+async function mapLimit(items, limit, fn) {
+  if (!items.length) return [];
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+async function sizeOfDir(dir) {
+  const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+  if (!entries.length) return 0;
+  const sizes = await Promise.all(entries.map((e) => {
+    const child = path.join(dir, e.name);
+    return e.isDirectory() ? sizeOfDir(child) : fs.lstat(child).then((st) => st.size, () => 0);
+  }));
+  let total = 0;
+  for (const s of sizes) total += s;
+  return total;
+}
+
 async function sizeOf(p) {
   const st = await fs.lstat(p).catch(() => null);
   if (!st) return 0;
   if (!st.isDirectory()) return st.size;
-  const names = await fs.readdir(p).catch(() => []);
-  let total = 0;
-  for (const n of names) total += await sizeOf(path.join(p, n));
-  return total;
+  return sizeOfDir(p);
 }
 
 /* 解包中断留下的 <dir>.extract-<pid> 暂存：只收已不存在的进程留下的，正在解包的进程的暂存不动 */
 async function staleStaging(root, depth = 4) {
   if (depth < 0) return [];
+  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
   const out = [];
-  for (const e of await fs.readdir(root, { withFileTypes: true }).catch(() => [])) {
+  const subdirs = [];
+  for (const e of entries) {
     const p = path.join(root, e.name);
     const staging = /\.extract-(\d+)$/.exec(e.name);
     if (staging) { if (!processAlive(Number(staging[1]))) out.push(p); }
-    else if (e.isDirectory()) out.push(...(await staleStaging(p, depth - 1)));
+    else if (e.isDirectory()) subdirs.push(p);
+  }
+  if (subdirs.length && depth > 0) {
+    const nested = await mapLimit(subdirs, SCAN_CONCURRENCY, (p) => staleStaging(p, depth - 1));
+    for (const list of nested) out.push(...list);
   }
   return out;
 }
@@ -69,9 +100,16 @@ export async function collectGarbage(ctx, { all = false, scope } = {}) {
     return clearBuildCaches(ctx);
   }
   const d = dirs(ctx.env);
-  const targets = [...(await staleStaging(d.packages)), ...(await staleStaging(d.libraries, 2)), ...(await supersededTools(ctx, d.packages))];
+  const [pkgStaging, libStaging, tools, evictions, markers] = await Promise.all([
+    staleStaging(d.packages),
+    staleStaging(d.libraries, 2),
+    supersededTools(ctx, d.packages),
+    staleEvictions(d.cache),
+    staleUseMarkers(d.cache),
+  ]);
+  const targets = [...pkgStaging, ...libStaging, ...tools];
   if (all) targets.push(path.join(d.cache, 'core'), path.join(d.cache, 'search-index'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
-  targets.push(...(await staleEvictions(d.cache)), ...(await staleUseMarkers(d.cache)));
+  targets.push(...evictions, ...markers);
   let freedBytes = 0;
   for (const t of targets) { freedBytes += await sizeOf(t); await rmrf(t); }
   const removed = [...targets, ...(await releaseStaleBuildLocks(d.cache))];
@@ -132,17 +170,19 @@ const USE_MARKER = /^\.use-(.+)-(\d+)-[0-9a-f]+$/;
 export const USE_GRACE_MS = 10 * 60 * 1000;
 
 async function keyDirs(root) {
-  const out = [];
-  for (const shard of await fs.readdir(root).catch(() => [])) {
-    if (shard.startsWith('.')) continue;
-    for (const key of await fs.readdir(path.join(root, shard)).catch(() => [])) {
-      if (key.startsWith('.')) continue;
-      const dir = path.join(root, shard, key);
+  const shards = (await fs.readdir(root).catch(() => [])).filter((s) => !s.startsWith('.'));
+  const perShard = await mapLimit(shards, SCAN_CONCURRENCY, async (shard) => {
+    const shardDir = path.join(root, shard);
+    const keys = (await fs.readdir(shardDir).catch(() => [])).filter((k) => !k.startsWith('.'));
+    const list = await Promise.all(keys.map(async (key) => {
+      const dir = path.join(shardDir, key);
       const st = await fs.stat(dir).catch(() => null);
-      if (st?.isDirectory()) out.push({ dir, used: st.mtimeMs, size: await sizeOf(dir) });
-    }
-  }
-  return out;
+      if (!st?.isDirectory()) return null;
+      return { dir, used: st.mtimeMs, size: await sizeOfDir(dir) };
+    }));
+    return list.filter(Boolean);
+  });
+  return perShard.flat();
 }
 
 /* 改名到 .evict-* 之后再核对：改名前被 touch 过（正在用）就改回 */
@@ -160,14 +200,15 @@ async function evictKey({ dir, used }) {
 
 /* 缺省位置的构建目录：cache/builds 下每个 <键> 目录一个单位 */
 async function buildDirs(cache) {
-  const root = path.join(cache, BUILDS); const out = [];
-  for (const key of await fs.readdir(root).catch(() => [])) {
-    if (key.startsWith('.') || LOCK_NAME.test(key)) continue;
+  const root = path.join(cache, BUILDS);
+  const keys = (await fs.readdir(root).catch(() => [])).filter((k) => !k.startsWith('.') && !LOCK_NAME.test(k));
+  const list = await mapLimit(keys, SCAN_CONCURRENCY, async (key) => {
     const dir = path.join(root, key);
     const st = await fs.stat(dir).catch(() => null);
-    if (st?.isDirectory()) out.push({ dir, used: st.mtimeMs, size: await sizeOf(dir), build: true });
-  }
-  return out;
+    if (!st?.isDirectory()) return null;
+    return { dir, used: st.mtimeMs, size: await sizeOfDir(dir), build: true };
+  });
+  return list.filter(Boolean);
 }
 
 /* 构建目录正被占用：有进程还在的 .use-<键>-<pid>-* 标记 */
@@ -243,19 +284,29 @@ async function staleUseMarkers(cache) {
 
 /** 淘汰中断留下的 .evict-*（进程已不存在的） */
 async function staleEvictions(cache) {
+  const [buildNames, ...cacheLists] = await Promise.all([
+    fs.readdir(path.join(cache, BUILDS)).catch(() => []),
+    ...LRU_CACHES.map(async (c) => {
+      const cRoot = path.join(cache, c);
+      const shards = await fs.readdir(cRoot).catch(() => []);
+      const hits = await mapLimit(shards, SCAN_CONCURRENCY, async (shard) => {
+        const names = await fs.readdir(path.join(cRoot, shard)).catch(() => []);
+        const found = [];
+        for (const name of names) {
+          const m = /^\.evict-(\d+)-/.exec(name);
+          if (m && !processAlive(Number(m[1]))) found.push(path.join(cRoot, shard, name));
+        }
+        return found;
+      });
+      return hits.flat();
+    }),
+  ]);
   const out = [];
-  for (const name of await fs.readdir(path.join(cache, BUILDS)).catch(() => [])) {
+  for (const name of buildNames) {
     const m = /^\.evict-(\d+)-/.exec(name);
     if (m && !processAlive(Number(m[1]))) out.push(path.join(cache, BUILDS, name));
   }
-  for (const c of LRU_CACHES) {
-    for (const shard of await fs.readdir(path.join(cache, c)).catch(() => [])) {
-      for (const name of await fs.readdir(path.join(cache, c, shard)).catch(() => [])) {
-        const m = /^\.evict-(\d+)-/.exec(name);
-        if (m && !processAlive(Number(m[1]))) out.push(path.join(cache, c, shard, name));
-      }
-    }
-  }
+  for (const list of cacheLists) out.push(...list);
   return out;
 }
 

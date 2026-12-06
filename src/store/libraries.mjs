@@ -202,8 +202,9 @@ export async function installLibrary(ctx, spec, seen = new Set(), { dependencies
 
 async function readInstalled(dir) {
   const f = path.join(dir, 'library.properties');
-  if (!(await exists(f))) return null;
-  const p = parseProperties(await fs.readFile(f, 'utf8'));
+  const txt = await fs.readFile(f, 'utf8').catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  if (txt === null) return null;
+  const p = parseProperties(txt);
   return { name: p.get('name'), version: p.get('version'), sentence: p.get('sentence'), dir };
 }
 
@@ -217,8 +218,9 @@ async function leftovers(nameDir) {
   return (await fs.readdir(parent).catch(() => [])).filter((n) => n.startsWith(`${base}.migrate-`)).sort().map((n) => path.join(parent, n));
 }
 
-async function migrateName(nameDir, signal) {
-  if (!(await exists(path.join(nameDir, 'library.properties'))) && !(await leftovers(nameDir)).length) return;
+async function migrateName(nameDir, signal, hasLeftovers) {
+  const need = hasLeftovers ?? (await leftovers(nameDir)).length > 0;
+  if (!need && !(await exists(path.join(nameDir, 'library.properties')))) return;
   await withLock(`${nameDir}.lock`, async () => {
     if (await exists(path.join(nameDir, 'library.properties'))) {
       const parked = `${nameDir}.migrate-${process.pid}`;
@@ -244,19 +246,26 @@ async function migrateName(nameDir, signal) {
 export async function storeLibraries(ctx) {
   const root = dirs(ctx.env).libraries;
   const names = (await fs.readdir(root).catch(() => [])).filter((n) => !n.startsWith('.') && !/\.(lock|reclaim)$/.test(n));
-  const out = [];
-  for (const folder of [...new Set(names.map((n) => n.replace(/\.(migrate|extract)-\d+$/, '')))].sort()) {
+  const migrateFolders = new Set();
+  for (const n of names) {
+    const m = /^(.+)\.migrate-\d+$/.exec(n);
+    if (m) migrateFolders.add(m[1]);
+  }
+  const folders = [...new Set(names.map((n) => n.replace(/\.(migrate|extract)-\d+$/, '')))].sort();
+  const perFolder = await Promise.all(folders.map(async (folder) => {
     const nameDir = path.join(root, folder);
-    await migrateName(nameDir, ctx.signal);
+    await migrateName(nameDir, ctx.signal, migrateFolders.has(folder));
     const versions = (await fs.readdir(nameDir, { withFileTypes: true }).catch(() => []))
       .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !AUX.test(e.name)).map((e) => e.name)
       .sort((a, b) => compareVersions(a, b) || (a < b ? -1 : a > b ? 1 : 0));
-    for (const v of versions) {
-      const lib = await readInstalled(path.join(nameDir, v));
-      if (lib) out.push({ ...lib, name: lib.name ?? folder, version: lib.version ?? '', folder });
+    const libs = await Promise.all(versions.map((v) => readInstalled(path.join(nameDir, v))));
+    const items = [];
+    for (const lib of libs) {
+      if (lib) items.push({ ...lib, name: lib.name ?? folder, version: lib.version ?? '', folder });
     }
-  }
-  return out;
+    return items;
+  }));
+  return perFolder.flat();
 }
 
 /**
