@@ -119,6 +119,7 @@ export function boardProperties(boards, id, menus) {
  *  PropertyMap：占位符 {key} 由内向外反复展开；未知键原样保留（与 arduino-cli 相同）
  * ------------------------------------------------------------------ */
 const PLACEHOLDER = /\{([^{}]+)\}/g;
+const hasOwn = Object.prototype.hasOwnProperty;
 
 export class PropertyMap {
   constructor(entries) { this.map = new Map(entries); }
@@ -128,13 +129,21 @@ export class PropertyMap {
   merge(other) { for (const [k, v] of other instanceof PropertyMap ? other.map : other) this.map.set(k, v); return this; }
   keys() { return [...this.map.keys()]; }
   clone() { return new PropertyMap(this.map); }
-  expand(value) {
+  expand(value, overrides = null) {
     let cur = String(value ?? '');
     if (!cur.includes('{')) return cur;
+    const map = this.map;
     for (let i = 0; i < 100; i++) {
-      const next = cur.replace(PLACEHOLDER, (m, k) => (this.map.has(k) ? this.map.get(k) : m));
-      if (next === cur) return cur;
+      let changed = false;
+      const next = cur.replace(PLACEHOLDER, (m, k) => {
+        if (overrides && hasOwn.call(overrides, k)) { changed = true; return String(overrides[k]); }
+        const v = map.get(k);
+        if (v !== undefined) { changed = true; return v; }
+        return m;
+      });
+      if (!changed) return cur;
       cur = next;
+      if (!cur.includes('{')) return cur;
     }
     return cur;
   }
@@ -147,8 +156,6 @@ export class PropertyMap {
   }
 }
 
-const QUOTES = new Set(['"', "'"]);
-
 /* ------------------------------------------------------------------ *
  *  命令行切分：配方一行 → argv
  *  - 以单个空格切词；连续空格产生的空词丢弃
@@ -159,29 +166,36 @@ const QUOTES = new Set(['"', "'"]);
  * ------------------------------------------------------------------ */
 export function splitQuoted(src) {
   const argv = [];
-  let quoted = null; // 开启中的引号参数：{ q, words }
-  for (const word of src.split(' ')) {
-    if (quoted) quoted.words.push(word);
-    else if (QUOTES.has(word[0])) quoted = { q: word[0], words: [word] };
-    else if (word) argv.push(word);
-    if (quoted && closes(quoted)) {
-      const arg = quoted.words.join(' ').slice(1, -1);
-      if (arg) argv.push(arg);
-      quoted = null;
+  const len = src.length;
+  let quoteCode = 0;
+  let quoteStart = 0;
+  let pos = 0;
+  while (pos <= len) {
+    let sp = src.indexOf(' ', pos);
+    if (sp === -1) sp = len;
+    if (quoteCode === 0) {
+      if (sp > pos) {
+        const c0 = src.charCodeAt(pos);
+        if (c0 === 34 || c0 === 39) {
+          quoteCode = c0;
+          quoteStart = pos;
+        } else {
+          argv.push(src.slice(pos, sp));
+        }
+      }
     }
+    if (quoteCode !== 0 && sp - quoteStart >= 2 && src.charCodeAt(sp - 1) === quoteCode) {
+      if (sp - 1 > quoteStart + 1) argv.push(src.slice(quoteStart + 1, sp - 1));
+      quoteCode = 0;
+    }
+    pos = sp + 1;
   }
-  if (quoted) {
-    throw fail('RECIPE_QUOTING', `missing closing ${quoted.q} in recipe command: ${src}`, {
+  if (quoteCode !== 0) {
+    throw fail('RECIPE_QUOTING', `missing closing ${String.fromCharCode(quoteCode)} in recipe command: ${src}`, {
       exit: EXIT.ENV, fix: 'check the platform recipe for an unbalanced quote',
     });
   }
   return argv;
-}
-
-/** 引号参数闭合：末词以同一引号结尾，且不是开启引号本身（单独的 " 词不自闭合）。 */
-function closes({ q, words }) {
-  const joined = words.join(' ');
-  return joined.length >= 2 && joined.endsWith(q);
 }
 
 /** 配方枚举：prefix…suffix 且值非空，按字典序（Arduino 规范明确如此）。 */

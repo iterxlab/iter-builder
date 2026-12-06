@@ -68,22 +68,24 @@ export async function responseFileDigests(lines, cwd = process.cwd()) {
 /** 多个路径 → `"a" "b"`，与 Arduino 的 {includes}/{object_files} 形状一致。 */
 export const quoteList = (items, prefix = '') => items.map((x) => `"${prefix}${x}"`).join(' ');
 
-/** 展开一条配方（vars 临时覆盖，不污染共享属性表）。 */
-export function recipeCommand(props, key, vars = {}) {
-  const local = props.clone();
-  for (const [k, v] of Object.entries(vars)) local.set(k, v);
-  const raw = local.get(key);
+const hasOwn = Object.prototype.hasOwnProperty;
+
+/** 展开一条配方（vars 临时覆盖，不克隆共享属性表、也不污染它）。 */
+export function recipeCommand(props, key, vars = null) {
+  const hasVars = vars && Object.keys(vars).length > 0;
+  const raw = hasVars && hasOwn.call(vars, key) ? String(vars[key]) : props.get(key);
   if (raw === undefined || raw === '') {
     throw fail('RECIPE_MISSING', `platform does not define ${key}`, { exit: EXIT.ENV, fix: 'the platform is incomplete or unsupported; try another version' });
   }
-  const line = local.expand(raw);
+  const line = props.expand(raw, hasVars ? vars : null);
   const argv = splitQuoted(line);
-  return { key, line, argv, ...nativeTools(local) };
+  return { key, line, argv, ...nativeTools(props, hasVars ? vars : null) };
 }
 
 /* useNativeTools 在 Windows 构建里写的标记：builtin 据此进程内执行真 esptool、cmd /c 钩子，记忆 gen_esp32part 结果 */
-function nativeTools(props) {
-  const native = { esptool: props.get('iterb.native.esptool'), cmd: props.get('iterb.native.cmd') === '1', memo: props.get('iterb.native.memo') };
+function nativeTools(props, vars) {
+  const get = (k) => (vars && hasOwn.call(vars, k) ? String(vars[k]) : props.get(k));
+  const native = { esptool: get('iterb.native.esptool'), cmd: get('iterb.native.cmd') === '1', memo: get('iterb.native.memo') };
   return native.esptool || native.cmd || native.memo ? { native } : {};
 }
 
