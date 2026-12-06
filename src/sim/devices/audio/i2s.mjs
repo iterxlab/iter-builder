@@ -18,7 +18,14 @@ export function listenI2s(io, { bits, onSample, onRate }) {
   let shift = 0; let count = 0; let ws = null; let word = null; let wsRiseUs = null;
   io.i2sHub()?.onWrite(({ rate, channels, samples }) => {
     onRate(rate);
-    samples.forEach((value, i) => onSample(value, i % channels, channels));
+    const len = samples.length;
+    if (channels === 1) {
+      for (let i = 0; i < len; i++) onSample(samples[i], 0, 1);
+    } else if (channels === 2) {
+      for (let i = 0; i < len; i++) onSample(samples[i], i & 1, 2);
+    } else {
+      for (let i = 0; i < len; i++) onSample(samples[i], i % channels, channels);
+    }
   });
   if (io.has('din')) {
     io.onPin('bclk', (level, us) => {
@@ -63,12 +70,13 @@ export const i2sAmp = {
     const { bits, blockSamples, channel } = io.params; const chip = AMP_CHIPS[io.params.chip];
     if (!chip.sd && io.has('sd')) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (i2s-amp generic): pin sd needs chip: "max98357a"`, { exit: EXIT.USAGE });
     const wanted = CHANNELS[channel];
-    let samples = 0; let peak = 0; let rateHz = null; let block = [];
+    let samples = 0; let peak = 0; let rateHz = null;
+    const block = new Int16Array(blockSamples); let fill = 0;
     let left = null; let enabled = true; let starting = false; let startTimer = null; let played = 0; let playedPeak = 0; let receiving = false; let unmodeled = 0; let rateReported = null;
     const flush = () => {
-      if (!block.length) return;
-      const pcm = Int16Array.from(block); block = [];
-      io.emit('audio', { rate: rateHz, samples: pcm.length, pcm16le: Buffer.from(pcm.buffer).toString('base64') });
+      if (!fill) return;
+      const count = fill; fill = 0;
+      io.emit('audio', { rate: rateHz, samples: count, pcm16le: Buffer.from(block.buffer, 0, count * 2).toString('base64') });
     };
     /* 采样率超出芯片的 LRCLK 范围：手册没有定义输出，计 unmodeled（每个新率一次） */
     const checkRate = () => {
@@ -78,11 +86,15 @@ export const i2sAmp = {
     };
     /* 总线上到达的样本都计入 samples / peak；只有开着（不关断、过了开机时间）时才出声：played、audio 事件 */
     const take = (value) => {
-      samples++; peak = Math.max(peak, Math.abs(value));
+      samples++;
+      const abs = value < 0 ? -value : value;
+      if (abs > peak) peak = abs;
       if (!enabled || starting) return;
-      played++; playedPeak = Math.max(playedPeak, Math.abs(value)); block.push(value);
+      played++;
+      if (abs > playedPeak) playedPeak = abs;
+      block[fill++] = value;
       if (!receiving) { receiving = true; io.mark?.(); }
-      if (block.length >= blockSamples) flush();
+      if (fill >= blockSamples) flush();
     };
     /* 声道选择（单声道配置的样本给哪一声道都是它）；(左 + 右)/2：右字到达时与同一帧的左字合成 */
     const onSample = (value, slot, channels) => {
@@ -116,7 +128,7 @@ export const i2sAmp = {
       }),
       publish: () => { flush(); return null; },
       power: (on) => {
-        if (!on) { block = []; rx.reset(); left = null; startTimer?.(); startTimer = null; starting = false; receiving = false; if (chip.sd && io.has('sd')) io.wirePull('sd', null); return; }
+        if (!on) { fill = 0; rx.reset(); left = null; startTimer?.(); startTimer = null; starting = false; receiving = false; if (chip.sd && io.has('sd')) io.wirePull('sd', null); return; }
         powerUp(io.nowUs());
       },
     };

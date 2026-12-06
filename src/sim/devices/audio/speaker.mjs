@@ -18,17 +18,33 @@ export class PcmSink {
     this.blockSize = Math.round((rate * blockMs) / 1000);
     this.onBlock = onBlock;
     this.block = new Int16Array(this.blockSize);
+    this.blockNonZero = false;
     this.fill = 0; this.level = 0; this.cursor = 0; this.index = 0; this.area = 0; this.prevIn = 0; this.prevOut = 0; this.samples = 0; this.silent = 0; this.peak = 0;
   }
 
   /* 把当前电平积分到时间 us；跨采样边界时吐出样本。边界由整数下标算出，浮点误差不会让循环停在原地 */
   advance(us) {
-    let boundary = (this.index + 1) * this.sampleUs;
+    const sampleUs = this.sampleUs;
+    let boundary = (this.index + 1) * sampleUs;
     while (us >= boundary) {
+      if (this.fill === 0 && this.level === 0 && this.area === 0 && this.prevIn === 0 && Math.abs(this.prevOut) < 1e-9) {
+        const remaining = Math.floor(us / sampleUs) - this.index;
+        const fullBlocks = Math.floor(remaining / this.blockSize);
+        if (fullBlocks > 0) {
+          const skip = fullBlocks * this.blockSize;
+          this.samples += skip;
+          this.silent += skip;
+          this.index += skip;
+          this.cursor = this.index * sampleUs;
+          this.prevOut *= Math.pow(DC_POLE, skip);
+          boundary = (this.index + 1) * sampleUs;
+          continue;
+        }
+      }
       this.area += this.level * (boundary - this.cursor);
-      this.push(this.area / this.sampleUs);
+      this.push(this.area / sampleUs);
       this.area = 0; this.cursor = boundary; this.index++;
-      boundary = (this.index + 1) * this.sampleUs;
+      boundary = (this.index + 1) * sampleUs;
     }
     this.area += this.level * (us - this.cursor);
     this.cursor = us;
@@ -39,19 +55,24 @@ export class PcmSink {
   push(x) {
     const y = x - this.prevIn + DC_POLE * this.prevOut;
     this.prevIn = x; this.prevOut = y;
-    const sample = Math.max(-32768, Math.min(32767, Math.round(y * 32767)));
+    const raw = Math.round(y * 32767);
+    const sample = raw < -32768 ? -32768 : raw > 32767 ? 32767 : raw;
     this.block[this.fill++] = sample;
+    if (sample !== 0) {
+      this.blockNonZero = true;
+      const abs = sample < 0 ? -sample : sample;
+      if (abs > this.peak) this.peak = abs;
+    }
     this.samples++;
-    this.peak = Math.max(this.peak, Math.abs(sample));
     if (this.fill === this.blockSize) this.flush();
   }
 
   flush() {
     if (!this.fill) return;
-    const pcm = this.block.subarray(0, this.fill);
-    if (pcm.some((s) => s !== 0)) this.onBlock(pcm);
+    if (this.blockNonZero) this.onBlock(this.block.subarray(0, this.fill));
     else this.silent += this.fill;
     this.fill = 0;
+    this.blockNonZero = false;
   }
 }
 

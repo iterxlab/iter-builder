@@ -35,14 +35,22 @@ export const max7219 = {
   observations: observe({number: 'loads', array: 'modules'}),
   create(io) {
     const { count } = io.params;
-    let modules = Array.from({ length: count }, freshModule); let shift = new Array(count * 2).fill(0); let loads = 0;
+    const shiftLen = count * 2;
+    let modules = Array.from({ length: count }, freshModule);
+    const shift = new Uint8Array(shiftLen);
+    let head = 0;
+    let loads = 0;
     const latch = () => {
-      modules.forEach((m, i) => applyWord(m, shift[shift.length - 2 - i * 2] & 0x0f, shift[shift.length - 1 - i * 2]));
+      for (let i = 0; i < count; i++) {
+        const regIdx = (head - 2 - i * 2 + shiftLen) % shiftLen;
+        const valIdx = (head - 1 - i * 2 + shiftLen) % shiftLen;
+        applyWord(modules[i], shift[regIdx] & 0x0f, shift[valIdx]);
+      }
       loads++;
       io.mark();
     };
     io.spi({
-      byte: (b) => { shift.shift(); shift.push(b); },
+      byte: (b) => { shift[head] = b; if (++head === shiftLen) head = 0; },
       select: (selected) => { if (!selected) latch(); },
     });
     /* on：这片此刻是否在点亮（显示测试越过关断，关断时不亮），与 segments 同源；宿主不必自己组合 shutdown 与 test */
@@ -56,7 +64,7 @@ export const max7219 = {
         published = key;
         return { kind: 'segments', data: state() };
       },
-      power: (on) => { if (!on) { modules = Array.from({ length: count }, freshModule); shift = new Array(count * 2).fill(0); } },
+      power: (on) => { if (!on) { modules = Array.from({ length: count }, freshModule); shift.fill(0); head = 0; } },
     };
   },
 };
