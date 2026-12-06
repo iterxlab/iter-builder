@@ -27,17 +27,24 @@ if (firstArg === '--version' || firstArg === 'version') {
 }
 
 /* 启用 Node 22+ V8 编译缓存（仅在 ITERB_HOME/cache 已存在且非 runtime-info 时启用，保持无副作用目录干净） */
+const home = process.env.ITERB_HOME || path.join(os.homedir(), '.iterb');
 if (typeof enableCompileCache === 'function' && firstArg !== 'runtime-info' && process.env.ITERB_NO_COMPILE_CACHE !== '1') {
-  const home = process.env.ITERB_HOME || path.join(os.homedir(), '.iterb');
   const cacheDir = path.join(home, 'cache');
   if (existsSync(cacheDir)) {
     try { enableCompileCache(path.join(cacheDir, 'v8-compile-cache')); } catch { /* 忽略只读目录 */ }
   }
 }
 
-/* 本地/信息类命令不联网，跳过代理重执行免双进程开销 */
-const NO_NETWORK_CMDS = new Set(['--help', '-h', 'help', 'runtime-info', 'list', 'boards', 'ports', 'new', 'gc']);
-const skipProxyReexec = !firstArg || NO_NETWORK_CMDS.has(firstArg) || process.argv.includes('--help') || process.argv.includes('-h');
+/* 本地/信息类命令不联网，跳过代理重执行免双进程开销；search/doctor 在索引目录已有缓存时同样免重启 */
+const NO_NETWORK_CMDS = new Set(['--help', '-h', 'help', 'runtime-info', 'list', 'boards', 'ports', 'new', 'gc', 'remove', 'monitor']);
+const CACHED_INDEX_CMDS = new Set(['search', 'doctor']);
+const isLocalLibCmd = firstArg === 'lib' && process.argv[3] === 'list';
+const skipProxyReexec = !firstArg
+  || NO_NETWORK_CMDS.has(firstArg)
+  || isLocalLibCmd
+  || (CACHED_INDEX_CMDS.has(firstArg) && existsSync(path.join(home, 'indexes')))
+  || process.argv.includes('--help')
+  || process.argv.includes('-h');
 
 /* 内置 fetch 只在 Node 22.21+/24+ 且 NODE_USE_ENV_PROXY=1 时读取代理环境变量 */
 const proxy = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;

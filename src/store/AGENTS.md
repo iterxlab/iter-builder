@@ -3,7 +3,7 @@
 > L2 | 父级: ../AGENTS.md
 
 成员清单
-indexes.mjs: 多源 package_index.json 拉取（并发、单源失败不拖垮；配了 ITERB_MIRRORS 先取团队镜像里的同名快照，再回上游）、按 packager 合并去重、坏字段容错、版本比较、平台/工具/板卡查询；findInCatalog 查不到且有索引从未取到时只补取缺的那几份一次（每个 ctx 一次，并发调用合并同一加载/补取），仍缺报 INDEX_UNAVAILABLE 并列出失败源。
+indexes.mjs: 多源 package_index.json 拉取（并发、单源失败不拖垮；配了 ITERB_MIRRORS 先取团队镜像里的同名快照，再回上游）与并发本地索引缓存读取 readCatalog、按 packager 合并去重、坏字段容错、版本比较、平台/工具/板卡查询；findInCatalog 查不到且有索引从未取到时只补取缺的那几份一次（每个 ctx 一次，并发调用合并同一加载/补取），仍缺报 INDEX_UNAVAILABLE 并列出失败源。
 hosts.mjs: package_index host 三元组 → 当前宿主，带有序回退（arm64 Mac → x86_64、Win x64 → i686、any/*）；i386-apple-darwin 保留为回退（生态里多为 64 位 Intel 包），真 32 位程序运行时报 HOST_UNSUPPORTED。
 download.mjs: 按校验和内容寻址落盘，Range 断点续传，整文件下载落盘同时流式计算哈希校验（省掉二次全量读盘；断点续传与 416 仍走 hashFile 复验），校验通过才 rename 提升，已存在即复用；SHA-256/SHA-1/MD5；ctx.signal 与 30 分钟超时合并，取消即删 .part、释放锁、抛 ABORTED（不换源不重试）；.part 按校验和归属，网络失败保留、换源或下次调用接着续，校验不符才作废；exportMirror 导出 sha256 归档树 + indexes/ 索引快照 + manifest.json（路径、sha256、字节数）。
 extract.mjs: 零依赖 tar（ustar/pax/GNU 长名，跳过 ./ 根条目）+ gzip/zstd（含裸 .zst）、zip（含 zip64、空文件）流式解包；bz2/xz 交系统 tar；路径与链接不准逃逸；单根目录剥离；Windows 无权限时符号链接退化为复制；暂存目录 stagingPath(dest)，signal 取消时逐条目停下。

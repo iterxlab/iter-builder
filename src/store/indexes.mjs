@@ -92,13 +92,15 @@ function mergePackage(into, pkg, url) {
   into.set(pkg.name, cur);
 }
 
-/* 读本地缓存的全部索引：没有缓存文件（从未取到）的记进 missing */
+/* 读本地缓存的全部索引（并发读盘、按 cfg.indexes 原顺序合并）：没有缓存文件（从未取到）的记进 missing */
 async function readCatalog(ctx) {
   const { cfg, env = process.env } = ctx;
+  const loaded = await Promise.all(cfg.indexes.map((url) => readJson(indexFile(env, url), null)));
   const packages = new Map();
   const missing = [];
-  for (const url of cfg.indexes) {
-    const cached = await readJson(indexFile(env, url), null);
+  for (let i = 0; i < cfg.indexes.length; i++) {
+    const url = cfg.indexes[i];
+    const cached = loaded[i];
     if (!cached) { missing.push(url); continue; }
     for (const pkg of list(cached.body.packages)) mergePackage(packages, pkg, url);
   }
