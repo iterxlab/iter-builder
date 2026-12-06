@@ -34,30 +34,39 @@ export class I2cBus {
   disconnect(device) { this.targets = this.targets.filter((target) => target !== device); }
 
   connect(address, write) {
-    this.targets = this.endpoints
-      .filter((e) => e.address === address && (e.device.alive?.() ?? true) && (e.device.accept?.(write) ?? true))
-      .map((e) => e.device);
-    const ack = this.targets.length > 0;
-    this.txn = { address, write, ack, bytes: [], ...(this.targets.length > 1 ? { responders: this.targets.length } : {}) };
-    if (this.targets.length > 1) {
-      const fact = { address, write, devices: this.targets.map((d) => d.id ?? null) };
+    const targets = [];
+    for (let i = 0; i < this.endpoints.length; i++) {
+      const e = this.endpoints[i];
+      if (e.address === address && (e.device.alive?.() ?? true) && (e.device.accept?.(write) ?? true)) {
+        targets.push(e.device);
+      }
+    }
+    this.targets = targets;
+    const ack = targets.length > 0;
+    this.txn = this.taps.size > 0
+      ? { address, write, ack, bytes: [], ...(targets.length > 1 ? { responders: targets.length } : {}) }
+      : null;
+    if (targets.length > 1 && this.collisions.size > 0) {
+      const fact = { address, write, devices: targets.map((d) => d.id ?? null) };
       for (const listener of this.collisions) listener(fact);
     }
-    for (const device of this.targets) device.begin?.(write);
+    for (let i = 0; i < targets.length; i++) targets[i].begin?.(write);
     return ack;
   }
 
   write(byte) {
-    this.txn?.bytes.push(byte);
+    if (this.txn) this.txn.bytes.push(byte);
     let ack = false;
-    for (const device of this.targets) ack = (device.write?.(byte) ?? false) || ack;
+    const targets = this.targets;
+    for (let i = 0; i < targets.length; i++) ack = (targets[i].write?.(byte) ?? false) || ack;
     return ack;
   }
 
   read(ack) {
     let byte = 0xff;
-    for (const device of this.targets) byte &= device.read?.(ack) ?? 0xff;
-    this.txn?.bytes.push(byte);
+    const targets = this.targets;
+    for (let i = 0; i < targets.length; i++) byte &= targets[i].read?.(ack) ?? 0xff;
+    if (this.txn) this.txn.bytes.push(byte);
     return byte;
   }
 
@@ -85,11 +94,43 @@ export class SpiBus {
 
   attach(peer) { this.peers.push(peer); }
 
-  transfer(value, { mode = null, duplex = false, mosi } = {}) {
-    const selected = this.peers.filter((peer) => peer.selected()).map((peer) => [peer, peer.heard(value, mosi)]);
+  transfer(value, opts) {
+    const mode = opts?.mode ?? null;
+    const duplex = opts?.duplex ?? false;
+    const mosi = opts?.mosi;
+    const peers = this.peers;
+    const len = peers.length;
+    if (len === 1) {
+      const peer = peers[0];
+      if (!peer.selected()) return 0xff;
+      const heard = peer.heard(value, mosi);
+      const miso = peer.byte(heard, mode) ?? 0xff;
+      peer.seen?.(heard, duplex ? miso : null, mode);
+      return miso;
+    }
+    let firstPeer = null;
+    let firstHeard = null;
+    let multi = null;
+    for (let i = 0; i < len; i++) {
+      const peer = peers[i];
+      if (!peer.selected()) continue;
+      const heard = peer.heard(value, mosi);
+      if (firstPeer === null) { firstPeer = peer; firstHeard = heard; }
+      else {
+        if (multi === null) multi = [[firstPeer, firstHeard]];
+        multi.push([peer, heard]);
+      }
+    }
+    if (firstPeer === null) return 0xff;
+    if (multi === null) {
+      const miso = firstPeer.byte(firstHeard, mode) ?? 0xff;
+      firstPeer.seen?.(firstHeard, duplex ? miso : null, mode);
+      return miso;
+    }
     let miso = 0xff;
-    for (const [peer, heard] of selected) miso = peer.byte(heard, mode) ?? miso;
-    for (const [peer, heard] of selected) peer.seen?.(heard, duplex ? miso : null, mode);
+    for (let i = 0; i < multi.length; i++) miso = multi[i][0].byte(multi[i][1], mode) ?? miso;
+    const seenMiso = duplex ? miso : null;
+    for (let i = 0; i < multi.length; i++) multi[i][0].seen?.(multi[i][1], seenMiso, mode);
     return miso;
   }
 

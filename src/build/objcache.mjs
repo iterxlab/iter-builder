@@ -311,12 +311,13 @@ export function createObjectCache({ root, ...scope }) {
     if (!(await touch(dir))) return false;
     const names = (await fs.readdir(dir).catch(() => [])).filter((n) => !n.startsWith('.')).sort();
     const ctx = context(cmd);
-    for (const name of names) {
-      const manifest = await fs.readFile(path.join(dir, name, 'manifest.json'), 'utf8').then(JSON.parse, () => null);
+    const manifests = await Promise.all(names.map((name) => fs.readFile(path.join(dir, name, 'manifest.json'), 'utf8').then(JSON.parse, () => null)));
+    for (let i = 0; i < names.length; i++) {
+      const manifest = manifests[i];
       if (!manifest) continue; // 正被淘汰的条目
       const deps = await matches(manifest, ctx);
       if (!deps || !(await sameResolution(manifest.resolve, cmd, deps))) continue;
-      if (await take(path.join(dir, name), manifest, deps)) return true;
+      if (await take(path.join(dir, names[i]), manifest, deps)) return true;
     }
     return false;
   }
@@ -430,5 +431,5 @@ async function evict(dir) {
   if (names.length <= MAX_ENTRIES) return;
   const aged = await Promise.all(names.map(async (n) => ({ n, t: (await fs.stat(path.join(dir, n)).catch(() => null))?.mtimeMs ?? 0 })));
   aged.sort((a, b) => a.t - b.t);
-  for (const { n } of aged.slice(0, aged.length - MAX_ENTRIES)) await rmrf(path.join(dir, n)).catch(() => {});
+  await Promise.all(aged.slice(0, aged.length - MAX_ENTRIES).map(({ n }) => rmrf(path.join(dir, n)).catch(() => {})));
 }
