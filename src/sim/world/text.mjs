@@ -15,9 +15,15 @@ const RECENT = 64;
 /* 文字段的框：锚点不同纵向范围不同（GFX 经典字体左上角；GFX 自定义字体与 U8g2 基线；U8g2 还可以顶/底/中） */
 function boxOf(run) {
   const h = run.height;
-  const top = {
-    'top-left': run.y, top: run.y + 1, baseline: run.y - (run.ascent ?? h), bottom: run.y - h, center: run.y - h / 2,
-  }[run.anchor] ?? run.y;
+  let top;
+  switch (run.anchor) {
+    case 'top-left': top = run.y; break;
+    case 'top': top = run.y + 1; break;
+    case 'baseline': top = run.y - (run.ascent ?? h); break;
+    case 'bottom': top = run.y - h; break;
+    case 'center': top = run.y - h / 2; break;
+    default: top = run.y; break;
+  }
   return { x0: run.x, x1: run.x + run.width, y0: top, y1: top + h };
 }
 const overlaps = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;

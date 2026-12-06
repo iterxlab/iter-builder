@@ -63,24 +63,18 @@ const COMMANDS = {
 const rgb565 = (r5, g6, b5) => (r5 << 11) | (g6 << 5) | b5;
 const from444 = (r, g, b) => rgb565((r << 1) | (r >> 3), (g << 2) | (g >> 2), (b << 1) | (b >> 3));
 const from111 = (bits) => rgb565(bits & 4 ? 0x1f : 0, bits & 2 ? 0x3f : 0, bits & 1 ? 0x1f : 0);
-const FORMATS = {
-  1: { bytes: 1, pixels: ([a]) => [from111(a >> 3), from111(a)] },
-  3: { bytes: 3, pixels: ([a, b, c]) => [from444(a >> 4, a & 15, b >> 4), from444(b & 15, c >> 4, c & 15)] },
-  5: { bytes: 2, pixels: ([a, b]) => [(a << 8) | b] },
-  6: { bytes: 3, pixels: ([a, b, c]) => [rgb565(a >> 3, b >> 2, c >> 3)] },
-};
 
-/* MADCTL：MV 先交换行列（列计数器走物理 Y），MX 再镜像物理 X、MY 镜像物理 Y；依据各手册的“MADCTL 写方向”图（MV=1、MY=1 时从左下角向上写） */
-function physical(r, col, row, ramW, ramH) {
-  const [x, y] = r.madctl & MV ? [row, col] : [col, row];
-  return [r.madctl & 0x40 ? ramW - 1 - x : x, r.madctl & 0x80 ? ramH - 1 - y : y];
-}
-
-function copyRow(out, ram, { y, width, ramW, ramH, xOffset, yOffset, flipX, flipY }) {
+function copyRow(out, ram, y, width, ramW, ramH, xOffset, yOffset, flipX, flipY) {
   const memY = flipY ? ramH - 1 - (y + yOffset) : y + yOffset;
+  const toRow = y * width * 2;
+  if (!flipX) {
+    const fromRow = (memY * ramW + xOffset) * 2;
+    out.set(ram.subarray(fromRow, fromRow + width * 2), toRow);
+    return;
+  }
   for (let x = 0; x < width; x++) {
-    const memX = flipX ? ramW - 1 - (x + xOffset) : x + xOffset;
-    const from = (memY * ramW + memX) * 2; const to = (y * width + x) * 2;
+    const memX = ramW - 1 - (x + xOffset);
+    const from = (memY * ramW + memX) * 2; const to = toRow + x * 2;
     out[to] = ram[from]; out[to + 1] = ram[from + 1];
   }
 }
@@ -103,10 +97,19 @@ function dcsDevice(type, chip) {
     create(io) {
       const { width, height, xOffset, yOffset } = io.params; const [ramW, ramH] = ramSize(io.params.ram);
       const ram = new Uint8Array(ramW * ramH * 2);
+      let formatMask = 0;
+      for (const f of chip.formats) formatMask |= 1 << f;
       let cachedFrame = null;
-      let r = freshRegs(ramW, ramH, chip.colmod); let cmd = null; let args = []; let pixel = []; let bytesIn = 0;
+      let r = freshRegs(ramW, ramH, chip.colmod); let cmd = null; let args = [];
+      let pLen = 0; let p0 = 0; let p1 = 0; let bytesIn = 0;
+      /* MADCTL：MV 先交换行列（列计数器走物理 Y），MX 再镜像物理 X、MY 镜像物理 Y；依据各手册的“MADCTL 写方向”图 */
       const put = (word) => {
-        const [x, y] = physical(r, r.col, r.row, ramW, ramH);
+        const madctl = r.madctl;
+        const swap = madctl & MV;
+        let x = swap ? r.row : r.col;
+        let y = swap ? r.col : r.row;
+        if (madctl & 0x40) x = ramW - 1 - x;
+        if (madctl & 0x80) y = ramH - 1 - y;
         if (x >= 0 && y >= 0 && x < ramW && y < ramH) {
           const at = (y * ramW + x) * 2; const hi = word >> 8; const lo = word & 0xff;
           if (ram[at] !== hi || ram[at + 1] !== lo) { ram[at] = hi; ram[at + 1] = lo; cachedFrame = null; }
@@ -117,16 +120,37 @@ function dcsDevice(type, chip) {
       };
       const pixelByte = (b) => {
         const code = r.colmod & 7;
-        if (!chip.formats.includes(code)) return;
-        pixel.push(b);
-        if (pixel.length < FORMATS[code].bytes) return;
-        for (const word of FORMATS[code].pixels(pixel)) put(word);
-        pixel = [];
+        if (!(formatMask & (1 << code))) return;
+        if (code === 5) {
+          if (pLen === 0) { p0 = b; pLen = 1; return; }
+          pLen = 0;
+          put((p0 << 8) | b);
+          return;
+        }
+        if (code === 6) {
+          if (pLen === 0) { p0 = b; pLen = 1; return; }
+          if (pLen === 1) { p1 = b; pLen = 2; return; }
+          pLen = 0;
+          put(rgb565(p0 >> 3, p1 >> 2, b >> 3));
+          return;
+        }
+        if (code === 3) {
+          if (pLen === 0) { p0 = b; pLen = 1; return; }
+          if (pLen === 1) { p1 = b; pLen = 2; return; }
+          pLen = 0;
+          put(from444(p0 >> 4, p0 & 15, p1 >> 4));
+          put(from444(p1 & 15, b >> 4, b & 15));
+          return;
+        }
+        if (code === 1) {
+          put(from111(b >> 3));
+          put(from111(b));
+        }
       };
       /* keep = 软件复位保留的寄存器名；RESX 与上电不保留任何寄存器 */
-      const reset = (keep = []) => { r = freshRegs(ramW, ramH, chip.colmod, Object.fromEntries(keep.map((k) => [k, r[k]]))); cmd = null; pixel = []; };
+      const reset = (keep = []) => { r = freshRegs(ramW, ramH, chip.colmod, Object.fromEntries(keep.map((k) => [k, r[k]]))); cmd = null; pLen = 0; };
       const command = (b) => {
-        cmd = b; args = []; pixel = [];
+        cmd = b; args = []; pLen = 0;
         if (b === SWRESET) { reset(chip.swKeeps); io.mark(); return; }
         if (b === RAMWR) { r.col = r.colStart; r.row = r.rowStart; return; }
         if (COMMANDS[b]?.n === 0) { COMMANDS[b].run(r, []); io.mark(); }
@@ -144,7 +168,7 @@ function dcsDevice(type, chip) {
       const buildFrame = () => {
         if (cachedFrame === null) {
           const out = new Uint8Array(width * height * 2);
-          for (let y = 0; y < height; y++) copyRow(out, ram, { y, width, height, ramW, ramH, xOffset, yOffset, flipX, flipY });
+          for (let y = 0; y < height; y++) copyRow(out, ram, y, width, ramW, ramH, xOffset, yOffset, flipX, flipY);
           cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes: out });
         }
         return { ...cachedFrame };
