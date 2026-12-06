@@ -148,6 +148,7 @@ export class UartLink {
   head = 0;
   pumping = false;
   tx = [];
+  txFrames = [];
   txHead = 0;
   txEndUs = 0;
   txCancel = null;
@@ -169,8 +170,9 @@ export class UartLink {
   /* startUs：这个字节的起始位在线上开始的时刻（知道它的来路给出：位级采样的软串口取起始位下降沿，AVR 发送器取到达减一帧，send 排期取上线时刻）；
    * 外设据此判断一个字节发送期间别的引脚（RS-485 的 DE）有没有变过；每条来路都在停止位结束时调用，到达时刻 = startUs + 一帧 */
   fromMcu(byte, startUs) {
-    if (!this.listeners.length) this.consoleListener?.(byte);
-    for (const listener of this.listeners) listener(byte, startUs);
+    const listeners = this.listeners;
+    if (!listeners.length) { this.consoleListener?.(byte); return; }
+    for (let i = 0; i < listeners.length; i++) listeners[i](byte, startUs);
   }
 
   setBaud(baud) { this.byteUs = 1e7 / baud; }
@@ -181,8 +183,11 @@ export class UartLink {
   /* 固件写进发送 FIFO 的字节：线空闲时从此刻起发，线忙时排在正在发的字节后面；每个字节在它的停止位结束时到达外设。
    * frameUs：这些字节每一帧的时长（引擎知道固件的波特率与帧格式时给出，如 RP2040 的 PL011）；不给取本线的 byteUs（8N1） */
   send(bytes, frameUs = this.byteUs) {
-    for (const byte of bytes) this.tx.push([byte, frameUs]);
-    if (!this.txCancel) this.transmitNext(this.clock.nowUs());
+    for (let i = 0; i < bytes.length; i++) {
+      this.tx.push(bytes[i]);
+      this.txFrames.push(frameUs);
+    }
+    if (!this.txCancel && this.txHead < this.tx.length) this.transmitNext(this.clock.nowUs());
   }
 
   /* 还在发送 FIFO 里、没开始上线的字节数（线上正在发的那个不算） */
@@ -190,14 +195,22 @@ export class UartLink {
 
   /* startUs：空闲的线从写入时刻起发；忙的线紧接着上一个字节的停止位（与回调何时被执行无关：墙钟引擎的定时器会迟到） */
   transmitNext(startUs) {
-    const [byte, frameUs] = this.tx[this.txHead++];
-    if (this.txHead === this.tx.length) { this.tx.length = 0; this.txHead = 0; }
+    const idx = this.txHead++;
+    const byte = this.tx[idx];
+    const frameUs = this.txFrames[idx];
+    if (this.txHead === this.tx.length) {
+      this.tx.length = 0; this.txFrames.length = 0; this.txHead = 0;
+    } else if (this.txHead >= 4096 && this.txHead * 2 >= this.tx.length) {
+      this.tx = this.tx.slice(this.txHead);
+      this.txFrames = this.txFrames.slice(this.txHead);
+      this.txHead = 0;
+    }
     this.txEndUs = startUs + frameUs;
     this.onTxStart?.();
     this.txCancel = this.clock.at(this.txEndUs, () => {
       this.txCancel = null;
       this.fromMcu(byte, startUs);
-      if (this.tx.length) this.transmitNext(this.txEndUs);
+      if (this.txHead < this.tx.length) this.transmitNext(this.txEndUs);
       else this.onTxStart?.();
     });
   }
@@ -237,6 +250,6 @@ export class UartLink {
   reset() {
     this.queue.length = 0; this.head = 0;
     if (this.rxCancel) { this.rxCancel(); this.rxCancel = null; this.pumping = false; }
-    this.txCancel?.(); this.txCancel = null; this.tx.length = 0; this.txHead = 0;
+    this.txCancel?.(); this.txCancel = null; this.tx.length = 0; this.txFrames.length = 0; this.txHead = 0;
   }
 }

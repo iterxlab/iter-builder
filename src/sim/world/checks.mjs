@@ -100,7 +100,31 @@ const OPERATORS = {
 
 export const OPERATOR_NAMES = Object.keys(OPERATORS);
 
-const readPath = (root, path) => path.split('.').reduce((value, key) => value?.[key], root);
+const cloneValue = (v) => (v !== null && typeof v === 'object' ? structuredClone(v) : v);
+
+function compilePath(path) {
+  if (!path.includes('.')) return (root) => root?.[path];
+  const keys = path.split('.');
+  return (root) => {
+    let value = root;
+    for (let i = 0; i < keys.length; i++) {
+      if (value == null) return undefined;
+      value = value[keys[i]];
+    }
+    return value;
+  };
+}
+
+const readPath = (root, path) => {
+  if (!path.includes('.')) return root?.[path];
+  const keys = path.split('.');
+  let value = root;
+  for (let i = 0; i < keys.length; i++) {
+    if (value == null) return undefined;
+    value = value[keys[i]];
+  }
+  return value;
+};
 
 /**
  * 设备状态的路径读取：观测声明里带 absent 的路径是按键取值的表（如 wifi-ap 的 mqtt.topics、mqtt.retained），表里没有的键读作声明的 absent 值
@@ -163,6 +187,26 @@ const MODES = {
 /** 'changes' 不在 MODES 里：它不逐次判定，窗口走完才对整张变化表求值（changesCheck） */
 export const WINDOW_MODES = [...Object.keys(MODES), 'changes'];
 
+function compileJudge(expect) {
+  const entries = entriesOf(expect);
+  if (!entries.length) return () => false;
+  const checks = entries.map(([name, test]) => (
+    name === 'matches'
+      ? { want: new RegExp(expect.matches), test: (actual, re) => re.test(String(actual)) }
+      : { want: expect[name], test }
+  ));
+  if (checks.length === 1) {
+    const { want, test } = checks[0];
+    return (actual) => test(actual, want);
+  }
+  return (actual) => {
+    for (let i = 0; i < checks.length; i++) {
+      if (!checks[i].test(actual, checks[i].want)) return false;
+    }
+    return true;
+  };
+}
+
 /**
  * 时间窗断言的累加器：调用方在采样时刻喂入目标设备的 state()（微秒时刻），结束时取结果。
  * reached = 仿真走到了窗末；没走到又没定论时结果是 ok:null（CHECK_NOT_REACHED）。
@@ -170,12 +214,14 @@ export const WINDOW_MODES = [...Object.keys(MODES), 'changes'];
 export function windowCheck(expect, read = readPath) {
   if (expect.mode === 'changes') return changesCheck(expect, read);
   const mode = MODES[expect.mode];
+  const get = read === readPath ? compilePath(expect.path) : (state) => read(state, expect.path);
+  const test = compileJudge(expect);
   let samples = 0; let last = null; let first = null;
   return {
     sample(state, us) {
       samples++;
-      last = read(state, expect.path);
-      if (!first && mode.decisive(judge(expect, last))) first = { us, actual: last };
+      last = get(state);
+      if (!first && mode.decisive(test(last))) first = { us, actual: last };
     },
     result(reached) {
       if (first) return { ...echo(expect), ok: mode.decided, actual: first.actual, firstAt: first.us, samples };
@@ -189,16 +235,26 @@ export function windowCheck(expect, read = readPath) {
  * 结果的 actual 是 {changes, intervals}（毫秒，合并后），另带 values（每次变化后的值，最多 CHANGE_VALUES_MAX 个，供回执对照） */
 const CHANGE_VALUES_MAX = 64;
 function changesCheck(expect, read) {
+  const get = read === readPath ? compilePath(expect.path) : (state) => read(state, expect.path);
   let samples = 0; let started = false; let last; const times = []; const values = [];
   return {
     sample(state, us) {
       samples++;
-      const value = structuredClone(read(state, expect.path) ?? null);
-      if (started && !isDeepStrictEqual(value, last)) {
-        times.push(us / 1000);
-        if (values.length < CHANGE_VALUES_MAX) values.push(value);
+      const raw = get(state) ?? null;
+      if (started) {
+        const same = (raw === null || typeof raw !== 'object') && (last === null || typeof last !== 'object')
+          ? Object.is(raw, last)
+          : isDeepStrictEqual(raw, last);
+        if (!same) {
+          const cloned = cloneValue(raw);
+          times.push(us / 1000);
+          if (values.length < CHANGE_VALUES_MAX) values.push(cloned);
+          last = cloned;
+        }
+      } else {
+        started = true;
+        last = cloneValue(raw);
       }
-      started = true; last = value;
     },
     result(reached) {
       if (!reached) return unverifiable(expect, 'CHECK_NOT_REACHED', { samples });
@@ -219,9 +275,10 @@ function probeEcho(probe) {
  * complete = 仿真走到了探针的最后一个时刻。值是采样那一刻的深拷贝，之后状态再变也不影响已记下的值。
  */
 export function probeRecorder(probe, read = readPath) {
+  const get = read === readPath ? compilePath(probe.path) : (state) => read(state, probe.path);
   const values = [];
   return {
-    sample(state, us) { values.push({ us, value: structuredClone(read(state, probe.path) ?? null) }); },
+    sample(state, us) { values.push({ us, value: cloneValue(get(state) ?? null) }); },
     result(complete) { return { ...probeEcho(probe), values, complete }; },
   };
 }
