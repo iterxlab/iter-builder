@@ -92,9 +92,13 @@ function createPreprocessor(props) {
     const { line, argv } = render(file, []);
     return { ...cmd, includeDirs: includes, shared: { line, argv } };
   };
-  return (file, includes) => (canonical
-    ? { ...run(file, includes), cwd: context.opts.cwd, keyCmd: keyed(canonical(file, includes), canonical, file, includes) }
-    : { ...run(file, includes), ...at, keyCmd: keyed({ ...run(file, includes), ...at }, run, file, includes) });
+  return (file, includes) => {
+    if (canonical) {
+      return { ...run(file, includes), cwd: context.opts.cwd, keyCmd: keyed(canonical(file, includes), canonical, file, includes) };
+    }
+    const base = { ...run(file, includes), ...at };
+    return { ...base, keyCmd: keyed(base, run, file, includes) };
+  };
 }
 
 export function preprocCommand(props, file, includes) {
@@ -240,13 +244,11 @@ function createResultCache({ root, keyer }) {
     if (!entry || !(entry.header === null || typeof entry.header === 'string') || !Array.isArray(entry.deps)
       || !entry.deps.every((d) => Array.isArray(d) && d.length === 2 && d.every((v) => typeof v === 'string'))
       || (entry.full && entry.full !== src.full)) return false;
-    const files = [file];
-    for (const [n, d] of entry.deps) {
-      const abs = keyer.denormDep(n);
-      if (!abs || (await keyer.digest(abs)) !== d) return false;
-      files.push(abs);
-    }
-    return keyer.sameResolution(entry.resolve, cmd, files);
+    const absList = entry.deps.map(([n]) => keyer.denormDep(n));
+    if (absList.some((p) => !p)) return false;
+    const digests = await Promise.all(absList.map((abs) => keyer.digest(abs)));
+    for (let i = 0; i < entry.deps.length; i++) if (digests[i] !== entry.deps[i][1]) return false;
+    return keyer.sameResolution(entry.resolve, cmd, [file, ...absList]);
   };
   return {
     /* 有全局缓存根时结论可在构建之间共用：进行中去重按 缓存根 + 键 登记 */
@@ -266,18 +268,20 @@ function createResultCache({ root, keyer }) {
     /* 确定结论 → 条目；依赖不满足入缓存条件时为 null */
     async entryOf(r, src, cmd, file) {
       if (!r.opened) return null;
-      const deps = [];
-      for (const abs of r.opened.filter(keyer.mutable).sort()) {
-        const st = await fs.stat(abs).catch(() => null);
-        if (!st?.isFile()) return null;
-        if (!keyer.inBuild(abs) && Math.max(st.mtimeMs, st.ctimeMs) >= keyer.since - SETTLE_MS) return null;
-        const d = await keyer.digest(abs);
-        if (!d) return null;
-        deps.push([keyer.normDep(abs), d]);
-      }
-      /* -H 列出了全部打开过的文件（含系统头文件）：查找名列得全 */
-      const resolve = await keyer.resolution(cmd, [file, ...r.opened]);
-      return { header: r.header ?? null, ...(r.reentrant ? { full: src.full } : {}), deps, resolve };
+      const mutableOpened = r.opened.filter(keyer.mutable).sort();
+      const [depChecks, resolve] = await Promise.all([
+        Promise.all(mutableOpened.map(async (abs) => {
+          const st = await fs.stat(abs).catch(() => null);
+          if (!st?.isFile()) return null;
+          if (!keyer.inBuild(abs) && Math.max(st.mtimeMs, st.ctimeMs) >= keyer.since - SETTLE_MS) return null;
+          const d = await keyer.digest(abs);
+          return d ? [keyer.normDep(abs), d] : null;
+        })),
+        /* -H 列出了全部打开过的文件（含系统头文件）：查找名列得全 */
+        keyer.resolution(cmd, [file, ...r.opened]),
+      ]);
+      if (depChecks.some((x) => !x)) return null;
+      return { header: r.header ?? null, ...(r.reentrant ? { full: src.full } : {}), deps: depChecks, resolve };
     },
     async publish(key, entry) {
       if (!root) return;
@@ -289,7 +293,7 @@ function createResultCache({ root, keyer }) {
       if (names.length <= MAX_ENTRIES) return;
       const aged = await Promise.all(names.map(async (n) => ({ n, t: (await fs.stat(path.join(dir, n)).catch(() => null))?.mtimeMs ?? 0 })));
       aged.sort((a, b) => a.t - b.t);
-      for (const { n } of aged.slice(0, aged.length - MAX_ENTRIES)) await fs.rm(path.join(dir, n), { force: true }).catch(() => {});
+      await Promise.all(aged.slice(0, aged.length - MAX_ENTRIES).map(({ n }) => fs.rm(path.join(dir, n), { force: true }).catch(() => {})));
     },
   };
 }

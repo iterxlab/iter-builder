@@ -130,6 +130,7 @@ export class PropertyMap {
   clone() { return new PropertyMap(this.map); }
   expand(value) {
     let cur = String(value ?? '');
+    if (!cur.includes('{')) return cur;
     for (let i = 0; i < 100; i++) {
       const next = cur.replace(PLACEHOLDER, (m, k) => (this.map.has(k) ? this.map.get(k) : m));
       if (next === cur) return cur;
