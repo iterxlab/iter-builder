@@ -13,12 +13,18 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 
+const CRC16_MODBUS_TABLE = new Uint16Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let bit = 0; bit < 8; bit++) c = (c & 1) ? (c >>> 1) ^ 0xa001 : (c >>> 1);
+  CRC16_MODBUS_TABLE[i] = c;
+}
+
 /** CRC-16/MODBUS：返回 16 位值（发送时低字节在前） */
 export function crc16Modbus(bytes) {
   let crc = 0xffff;
-  for (const b of bytes) {
-    crc ^= b;
-    for (let i = 0; i < 8; i++) crc = crc & 1 ? (crc >>> 1) ^ 0xa001 : crc >>> 1;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = (crc >>> 8) ^ CRC16_MODBUS_TABLE[(crc ^ bytes[i]) & 0xff];
   }
   return crc;
 }

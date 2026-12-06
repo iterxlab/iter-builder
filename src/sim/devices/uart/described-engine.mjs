@@ -49,25 +49,26 @@ const clampNum = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 /** 计算校验和字节数组：sum8 / negSum8 / invSum8 / xor8 为 1 字节，modbusCrc16 为 2 字节（低字节在前）。 */
 export function computeChecksum(kind, bytes, seed = 0) {
+  const len = bytes.length;
   switch (kind) {
     case 'sum8': {
       let s = seed & 0xff;
-      for (const b of bytes) s = (s + b) & 0xff;
+      for (let i = 0; i < len; i++) s = (s + bytes[i]) & 0xff;
       return [s];
     }
     case 'negSum8': {
       let s = seed & 0xff;
-      for (const b of bytes) s = (s + b) & 0xff;
+      for (let i = 0; i < len; i++) s = (s + bytes[i]) & 0xff;
       return [(-s) & 0xff];
     }
     case 'invSum8': {
       let s = seed & 0xff;
-      for (const b of bytes) s = (s + b) & 0xff;
+      for (let i = 0; i < len; i++) s = (s + bytes[i]) & 0xff;
       return [(~s) & 0xff];
     }
     case 'xor8': {
       let x = seed & 0xff;
-      for (const b of bytes) x = (x ^ b) & 0xff;
+      for (let i = 0; i < len; i++) x = (x ^ bytes[i]) & 0xff;
       return [x];
     }
     case 'modbusCrc16': {
@@ -81,6 +82,10 @@ export function computeChecksum(kind, bytes, seed = 0) {
 
 const checksumSize = (kind) => (kind === 'modbusCrc16' ? 2 : 1);
 
+const F32_BUF = new ArrayBuffer(4);
+const F32_VIEW = new DataView(F32_BUF);
+const F32_U8 = new Uint8Array(F32_BUF);
+
 /** 按类型与线性缩放（raw = value * scale + offset，再 clamp）把物理量编码成线上字节。 */
 export function encodeField(value, spec) {
   const type = spec.type ?? 'u8';
@@ -90,14 +95,18 @@ export function encodeField(value, spec) {
   if (!Number.isFinite(v)) v = 0;
   if (spec.clamp) v = clampNum(v, spec.clamp[0], spec.clamp[1]);
   if (!info.float) v = clampNum(Math.round(v), info.min, info.max);
-  const buf = new ArrayBuffer(info.bytes);
-  const view = new DataView(buf);
   switch (type) {
-    case 'u8': view.setUint8(0, v); break;
-    case 'u16be': view.setUint16(0, v, false); break;
-    case 'u16le': view.setUint16(0, v, true); break;
-    case 'i16be': view.setInt16(0, v, false); break;
-    case 'i16le': view.setInt16(0, v, true); break;
+    case 'u8': return [v & 0xff];
+    case 'u16be':
+    case 'i16be': {
+      const u = v & 0xffff;
+      return [(u >> 8) & 0xff, u & 0xff];
+    }
+    case 'u16le':
+    case 'i16le': {
+      const u = v & 0xffff;
+      return [u & 0xff, (u >> 8) & 0xff];
+    }
     case 'u24le': {
       const u = v >>> 0;
       return [u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff];
@@ -106,18 +115,26 @@ export function encodeField(value, spec) {
       const u = (v < 0 ? v + 0x1000000 : v) & 0xffffff;
       return [u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff];
     }
-    case 'u32be': view.setUint32(0, v >>> 0, false); break;
-    case 'u32le': view.setUint32(0, v >>> 0, true); break;
+    case 'u32be': {
+      const u = v >>> 0;
+      return [(u >>> 24) & 0xff, (u >>> 16) & 0xff, (u >>> 8) & 0xff, u & 0xff];
+    }
+    case 'u32le': {
+      const u = v >>> 0;
+      return [u & 0xff, (u >>> 8) & 0xff, (u >>> 16) & 0xff, (u >>> 24) & 0xff];
+    }
     case 'u32cdab': {
       const u = v >>> 0;
-      view.setUint16(0, u & 0xffff, false);
-      view.setUint16(2, (u >>> 16) & 0xffff, false);
-      break;
+      return [(u >>> 8) & 0xff, u & 0xff, (u >>> 24) & 0xff, (u >>> 16) & 0xff];
     }
-    case 'f32be': view.setFloat32(0, v, false); break;
-    case 'f32le': view.setFloat32(0, v, true); break;
+    case 'f32be':
+      F32_VIEW.setFloat32(0, v, false);
+      return [F32_U8[0], F32_U8[1], F32_U8[2], F32_U8[3]];
+    case 'f32le':
+      F32_VIEW.setFloat32(0, v, true);
+      return [F32_U8[0], F32_U8[1], F32_U8[2], F32_U8[3]];
   }
-  return Array.from(new Uint8Array(buf));
+  return [];
 }
 
 /** 从帧字节数组解码一个物理量或命令参数（反解 offset / scale）。 */
@@ -125,28 +142,56 @@ export function decodeField(bytes, offset, spec) {
   const type = spec.type ?? 'u8';
   const info = FIELD_TYPES[type];
   if (!info) throw new Error(`unknown UART field type: ${type}`);
-  const buf = new ArrayBuffer(info.bytes);
-  const arr = new Uint8Array(buf);
-  for (let i = 0; i < info.bytes; i++) arr[i] = (bytes[offset + i] ?? 0) & 0xff;
-  const view = new DataView(buf);
+  const b0 = (bytes[offset] ?? 0) & 0xff;
   let raw;
   switch (type) {
-    case 'u8': raw = view.getUint8(0); break;
-    case 'u16be': raw = view.getUint16(0, false); break;
-    case 'u16le': raw = view.getUint16(0, true); break;
-    case 'i16be': raw = view.getInt16(0, false); break;
-    case 'i16le': raw = view.getInt16(0, true); break;
-    case 'u24le': raw = arr[0] | (arr[1] << 8) | (arr[2] << 16); break;
+    case 'u8': raw = b0; break;
+    case 'u16be': raw = (b0 << 8) | ((bytes[offset + 1] ?? 0) & 0xff); break;
+    case 'u16le': raw = b0 | (((bytes[offset + 1] ?? 0) & 0xff) << 8); break;
+    case 'i16be': {
+      const u = (b0 << 8) | ((bytes[offset + 1] ?? 0) & 0xff);
+      raw = u & 0x8000 ? u - 0x10000 : u;
+      break;
+    }
+    case 'i16le': {
+      const u = b0 | (((bytes[offset + 1] ?? 0) & 0xff) << 8);
+      raw = u & 0x8000 ? u - 0x10000 : u;
+      break;
+    }
+    case 'u24le':
+      raw = b0 | (((bytes[offset + 1] ?? 0) & 0xff) << 8) | (((bytes[offset + 2] ?? 0) & 0xff) << 16);
+      break;
     case 'i24le': {
-      const u = arr[0] | (arr[1] << 8) | (arr[2] << 16);
+      const u = b0 | (((bytes[offset + 1] ?? 0) & 0xff) << 8) | (((bytes[offset + 2] ?? 0) & 0xff) << 16);
       raw = u & 0x800000 ? u - 0x1000000 : u;
       break;
     }
-    case 'u32be': raw = view.getUint32(0, false); break;
-    case 'u32le': raw = view.getUint32(0, true); break;
-    case 'u32cdab': raw = ((view.getUint16(2, false) << 16) | view.getUint16(0, false)) >>> 0; break;
-    case 'f32be': raw = view.getFloat32(0, false); break;
-    case 'f32le': raw = view.getFloat32(0, true); break;
+    case 'u32be':
+      raw = ((b0 << 24) | (((bytes[offset + 1] ?? 0) & 0xff) << 16) | (((bytes[offset + 2] ?? 0) & 0xff) << 8) | ((bytes[offset + 3] ?? 0) & 0xff)) >>> 0;
+      break;
+    case 'u32le':
+      raw = (b0 | (((bytes[offset + 1] ?? 0) & 0xff) << 8) | (((bytes[offset + 2] ?? 0) & 0xff) << 16) | (((bytes[offset + 3] ?? 0) & 0xff) << 24)) >>> 0;
+      break;
+    case 'u32cdab': {
+      const lo = (b0 << 8) | ((bytes[offset + 1] ?? 0) & 0xff);
+      const hi = (((bytes[offset + 2] ?? 0) & 0xff) << 8) | ((bytes[offset + 3] ?? 0) & 0xff);
+      raw = ((hi << 16) | lo) >>> 0;
+      break;
+    }
+    case 'f32be':
+      F32_U8[0] = b0;
+      F32_U8[1] = (bytes[offset + 1] ?? 0) & 0xff;
+      F32_U8[2] = (bytes[offset + 2] ?? 0) & 0xff;
+      F32_U8[3] = (bytes[offset + 3] ?? 0) & 0xff;
+      raw = F32_VIEW.getFloat32(0, false);
+      break;
+    case 'f32le':
+      F32_U8[0] = b0;
+      F32_U8[1] = (bytes[offset + 1] ?? 0) & 0xff;
+      F32_U8[2] = (bytes[offset + 2] ?? 0) & 0xff;
+      F32_U8[3] = (bytes[offset + 3] ?? 0) & 0xff;
+      raw = F32_VIEW.getFloat32(0, true);
+      break;
   }
   let v = (raw - (spec.offset ?? 0)) / (spec.scale ?? 1);
   if (spec.clamp) v = clampNum(v, spec.clamp[0], spec.clamp[1]);
