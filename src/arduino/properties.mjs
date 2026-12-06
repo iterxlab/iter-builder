@@ -12,10 +12,11 @@ import { EXIT, fail } from '../core/errors.mjs';
 const HOST = { darwin: 'macosx', win32: 'windows' }[process.platform] ?? 'linux';
 const HOSTS = new Set(['linux', 'macosx', 'windows', 'freebsd']);
 
-/** key=value 行解析；# 注释与空行忽略，值两端空白去掉。保持文件出现顺序。单遍扫描免正则 split 与临时行数组分配。 */
-export function parseProperties(text) {
+/** key=value 行解析；# 注释与空行忽略，值两端空白去掉。保持文件出现顺序。单遍扫描免正则 split 与临时行数组分配；可选 prefix 仅收指定前缀键。 */
+export function parseProperties(text, prefix = '') {
   const map = new Map();
   const len = text.length;
+  const plen = prefix.length;
   let pos = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0;
   while (pos < len) {
     let nl = text.indexOf('\n', pos);
@@ -30,10 +31,12 @@ export function parseProperties(text) {
     if (first >= 0x80) {
       const t = text.slice(ls, end).trim();
       if (!t || t.startsWith('#')) continue;
+      if (plen && !t.startsWith(prefix)) continue;
       const eq = t.indexOf('=');
       if (eq > 0) map.set(t.slice(0, eq).trim(), t.slice(eq + 1).trim());
       continue;
     }
+    if (plen && !text.startsWith(prefix, ls)) continue;
     const eq = text.indexOf('=', ls);
     if (eq <= ls || eq >= end) continue;
     let ke = eq;

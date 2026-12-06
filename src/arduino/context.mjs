@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
 import { ensurePlatform, ensureTools, locateAnyTools, resolveTools } from '../store/install.mjs';
 import { loadPlatformFiles, parseFqbn, formatFqbn } from './platform.mjs';
-import { HOST, PropertyMap, applyHost, boardProperties, defaultMenus, menuOptions } from './properties.mjs';
+import { HOST, PropertyMap, applyHost, boardProperties, menuOptions } from './properties.mjs';
 
 const IDE_VERSION = '10607';
 const MARK = (t) => `<<iterb-tool:${t.packager}/${t.name}/${t.version}>>`;
@@ -31,7 +31,9 @@ function chooseMenus(boards, board, options, fqbn) {
       });
     }
   }
-  return { ...defaultMenus(boards, board), ...options };
+  const defaults = {};
+  for (const [menu, opts] of all) defaults[menu] = opts[0].id;
+  return { ...defaults, ...options };
 }
 
 /** "vendor:name" 形式的引用（build.core / build.variant）解析到被引用平台。 */
@@ -85,7 +87,10 @@ function toolProps(props, tools) {
 export async function resolveBoard(ctx, fqbn, opts = {}) {
   const id = parseFqbn(fqbn);
   const platform = await ensurePlatform(ctx, { vendor: id.vendor, arch: id.arch, version: opts.version });
-  const files = await loadPlatformFiles(platform.dir);
+  const [files, tools] = await Promise.all([
+    loadPlatformFiles(platform.dir, { boardId: id.board }),
+    resolveTools(ctx, platform),
+  ]);
   if (!files.boards.has(`${id.board}.name`)) {
     throw fail('BOARD_UNKNOWN', `board "${id.board}" not found in ${platform.id}@${platform.version}`, {
       exit: EXIT.USAGE, fix: `iterb boards ${id.vendor}:${id.arch}`,
@@ -93,15 +98,18 @@ export async function resolveBoard(ctx, fqbn, opts = {}) {
   }
   const menus = chooseMenus(files.boards, id.board, id.options, fqbn);
   const boardMap = boardProperties(files.boards, id.board, menus);
-  const core = await referenced(ctx, boardMap.get('build.core') ?? 'arduino', id.arch, platform);
-  const variant = await referenced(ctx, boardMap.get('build.variant'), id.arch, platform);
-  const coreFiles = core.platform === platform ? null : await loadPlatformFiles(core.platform.dir);
+  const [core, variant] = await Promise.all([
+    referenced(ctx, boardMap.get('build.core') ?? 'arduino', id.arch, platform),
+    referenced(ctx, boardMap.get('build.variant'), id.arch, platform),
+  ]);
+  const [coreFiles, coreTools] = core.platform === platform
+    ? [null, null]
+    : await Promise.all([loadPlatformFiles(core.platform.dir), resolveTools(ctx, core.platform)]);
   const props = new PropertyMap(applyHost(new Map([...(coreFiles?.platform ?? []), ...files.platform, ...boardMap])));
   const full = formatFqbn({ ...id, options: menus });
   /* build.fqbn 用调用方给出的 FQBN（只含显式选项），与 Arduino 一致——它会经 -DARDUINO_FQBN 编进固件 */
   runtimeProps(props, { platform, core, variant, fqbn: formatFqbn(id), arch: id.arch, board: id.board, ...opts });
-  const tools = await resolveTools(ctx, platform);
-  if (core.platform !== platform) tools.push(...(await resolveTools(ctx, core.platform)).filter((t) => !tools.some((x) => x.name === t.name)));
+  if (coreTools) tools.push(...coreTools.filter((t) => !tools.some((x) => x.name === t.name)));
   toolProps(props, tools);
   return { fqbn: full, id, menus, props, platform, corePlatform: core.platform, tools, boards: files.boards };
 }

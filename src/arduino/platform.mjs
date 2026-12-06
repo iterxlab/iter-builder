@@ -53,15 +53,29 @@ export function formatFqbn({ vendor, arch, board, options = {} }) {
   return `${vendor}:${arch}:${board}${opts ? `:${opts}` : ''}`;
 }
 
-async function readProps(file) {
-  try { return parseProperties(await fs.readFile(file, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return new Map(); throw e; }
+async function readTextOptional(file) {
+  try { return await fs.readFile(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
 }
 
-/** 平台目录 → {platform, boards} 两张属性表（*.local.txt 覆盖在后；无 local 覆盖时直接复用原 Map 免复制数万条目）。 */
-export async function loadPlatformFiles(dir) {
-  const [p, pl, b, bl] = await Promise.all(['platform.txt', 'platform.local.txt', 'boards.txt', 'boards.local.txt']
-    .map((f) => readProps(path.join(dir, f))));
-  if (!b.size) throw fail('PLATFORM_BROKEN', `no boards.txt in ${dir}`, { exit: EXIT.ENV, fix: 'iterb install <platform> --force' });
+async function readProps(file, prefix = '') {
+  const txt = await readTextOptional(file);
+  return txt === null ? new Map() : parseProperties(txt, prefix);
+}
+
+/** 平台目录 → {platform, boards} 两张属性表（*.local.txt 覆盖在后；给 boardId 时仅解析该板前缀键，免建十万级 boards Map）。 */
+export async function loadPlatformFiles(dir, { boardId } = {}) {
+  const prefix = boardId ? `${boardId}.` : '';
+  const [p, pl, bTxt, blTxt] = await Promise.all([
+    readProps(path.join(dir, 'platform.txt')),
+    readProps(path.join(dir, 'platform.local.txt')),
+    readTextOptional(path.join(dir, 'boards.txt')),
+    readTextOptional(path.join(dir, 'boards.local.txt')),
+  ]);
+  const b = bTxt === null ? new Map() : parseProperties(bTxt, prefix);
+  const bl = blTxt === null ? new Map() : parseProperties(blTxt, prefix);
+  if (!b.size && (!boardId || bTxt === null || !parseProperties(bTxt).size)) {
+    throw fail('PLATFORM_BROKEN', `no boards.txt in ${dir}`, { exit: EXIT.ENV, fix: 'iterb install <platform> --force' });
+  }
   if (pl.size) for (const [k, v] of pl) p.set(k, v);
   if (bl.size) for (const [k, v] of bl) b.set(k, v);
   return { platform: p, boards: b };
