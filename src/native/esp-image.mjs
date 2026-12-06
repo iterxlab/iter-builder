@@ -43,18 +43,31 @@ function loadableSections(elf) {
     .map((h) => ({ name: nameOf(h), addr: h.addr, data: elf.subarray(h.offset, h.offset + h.size) }));
 }
 
+const ZERO_PAD = [Buffer.alloc(0), Buffer.alloc(1), Buffer.alloc(2), Buffer.alloc(3)];
+
 /* ------------------------------------------------------------------ *
  *  节 → 段：按地址排序，每节补零到 4 字节，补齐后首尾相接即合并（段名取首节）
  * ------------------------------------------------------------------ */
 function mergeSections(sections) {
-  const segs = [];
+  const groups = [];
   for (const s of [...sections].sort((a, b) => a.addr - b.addr)) {
-    const data = Buffer.concat([s.data, Buffer.alloc(pad4(s.data.length))]);
-    const last = segs.at(-1);
-    if (last && last.addr + last.data.length === s.addr) last.data = Buffer.concat([last.data, data]);
-    else segs.push({ name: s.name, addr: s.addr, data });
+    const pad = pad4(s.data.length);
+    const alignedLen = s.data.length + pad;
+    const last = groups.at(-1);
+    if (last && last.addr + last.len === s.addr) {
+      last.chunks.push(s.data);
+      if (pad) last.chunks.push(ZERO_PAD[pad]);
+      last.len += alignedLen;
+    } else {
+      const chunks = pad ? [s.data, ZERO_PAD[pad]] : [s.data];
+      groups.push({ name: s.name, addr: s.addr, chunks, len: alignedLen });
+    }
   }
-  return segs;
+  return groups.map((g) => ({
+    name: g.name,
+    addr: g.addr,
+    data: g.chunks.length === 1 ? g.chunks[0] : Buffer.concat(g.chunks, g.len),
+  }));
 }
 
 /* 描述结构所在的段排在同类最前，其余保持地址序 */
@@ -122,19 +135,41 @@ function header(chip, entry, count, { flashMode, flashFreq, flashSize }) {
   return h;
 }
 
-function serialize(head, placed) {
-  const parts = [head];
-  let sum = 0xef;
-  for (const s of placed) {
-    const sh = Buffer.alloc(8); sh.writeUInt32LE(s.addr, 0); sh.writeUInt32LE(s.data.length, 4);
-    parts.push(sh, s.data);
-    for (const b of s.data) sum ^= b;
+function xorBuffer(buf, seed) {
+  const len = buf.length;
+  let i = 0;
+  let xor32 = 0;
+  const aligned = len & ~3;
+  for (; i < aligned; i += 4) {
+    xor32 ^= buf[i] | (buf[i + 1] << 8) | (buf[i + 2] << 16) | (buf[i + 3] << 24);
   }
-  const bodyLen = parts.reduce((n, p) => n + p.length, 0);
-  const tail = Buffer.alloc(16 - (bodyLen % 16));
-  tail[tail.length - 1] = sum;
-  const image = Buffer.concat([...parts, tail]);
-  return Buffer.concat([image, createHash('sha256').update(image).digest()]);
+  let sum = seed ^ (xor32 & 0xff) ^ ((xor32 >>> 8) & 0xff) ^ ((xor32 >>> 16) & 0xff) ^ ((xor32 >>> 24) & 0xff);
+  for (; i < len; i++) sum ^= buf[i];
+  return sum;
+}
+
+function serialize(head, placed) {
+  let bodyLen = head.length;
+  for (let i = 0; i < placed.length; i++) bodyLen += 8 + placed[i].data.length;
+  const tailLen = 16 - (bodyLen % 16);
+  const imageLen = bodyLen + tailLen;
+  const out = Buffer.allocUnsafe(imageLen + 32);
+  head.copy(out, 0);
+  let pos = head.length;
+  let sum = 0xef;
+  for (let i = 0; i < placed.length; i++) {
+    const s = placed[i];
+    out.writeUInt32LE(s.addr, pos);
+    out.writeUInt32LE(s.data.length, pos + 4);
+    pos += 8;
+    s.data.copy(out, pos);
+    pos += s.data.length;
+    sum = xorBuffer(s.data, sum);
+  }
+  out.fill(0, pos, imageLen - 1);
+  out[imageLen - 1] = sum;
+  createHash('sha256').update(out.subarray(0, imageLen)).digest().copy(out, imageLen);
+  return out;
 }
 
 function checkOptions(chip, { flashMode, flashFreq, flashSize }) {
