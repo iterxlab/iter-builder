@@ -89,6 +89,12 @@ function collisionWarning({ address, devices, count, firstUs }) {
 /* 设备看到的全部世界：引脚按接线名访问，所有回调受本设备供电门控；i2cWatch(bus) 让世界听这条 I2C 总线的地址冲突 */
 function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
   const pins = Object.fromEntries(Object.entries(spec.pins).map(([key, name]) => [key, port.pinName(name)]));
+  const recCache = Object.create(null);
+  const recOf = (key) => {
+    let r = recCache[key];
+    if (r === undefined) { r = port.record(pins[key]); recCache[key] = r; }
+    return r;
+  };
   const owned = new Set();
   /* 机械触点（io.contact）此刻的状态：引脚 → 触点接到的电平。与供电无关地保存，有电时作用在引脚上，再有电时由 applyDevicePower 按它重新接上 */
   const contacts = new Map();
@@ -111,8 +117,8 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
     after: (us, fn) => port.after(us, gate0(fn)),
     at: (us, fn) => port.at(us, gate0(fn)),
     onPin: (key, fn) => port.onPin(pins[key], gate2(fn)),
-    level: (key) => port.level(pins[key]),
-    mcu: (key) => port.mcu(pins[key]),
+    level: (key) => recOf(key).level,
+    mcu: (key) => { const r = recOf(key); return { out: r.out, pull: r.pull }; },
     onMcu: (key, fn) => port.onMcu(pins[key], gate1(fn)),
     has: (key) => pins[key] !== undefined,
     preciseEdges: port.has('edges'),
@@ -198,9 +204,10 @@ const lineByte = (level) => (level === 1 ? 0xff : level === 0 ? 0x00 : null);
 function attachSpi(port, pins, peer, gate0, gate2, gate3, driveMiso, busGates, linked, transportPower) {
   const bus = spiFor(port, pins.sck, pins.mosi);
   const csPin = pins.cs;
+  const csRec = csPin !== undefined ? port.record(csPin) : null;
   const selected = busGates.length
-    ? () => linked() && (csPin === undefined || port.level(csPin) === 0)
-    : (csPin === undefined ? () => true : () => port.level(csPin) === 0);
+    ? () => linked() && (csRec === null || csRec.level === 0)
+    : (csRec === null ? () => true : () => csRec.level === 0);
   const wiredMiso = pins.miso !== undefined;
   const byte = wiredMiso ? peer.byte : (b, mode) => { peer.byte(b, mode); return undefined; };
   const mosiPin = pins.mosi;

@@ -129,10 +129,11 @@ export const st7920 = {
       io.mark();
     };
 
+    const hasRs = io.has('rs');
     const onByte = (b) => {
       if (b === null || b === undefined) return;
       /* ST7920 原生片选 rs 为高电平有效；未接时默认常选通 */
-      if (io.has('rs') && io.level('rs') !== 1) return;
+      if (hasRs && io.level('rs') !== 1) return;
       /* 同步字节 11111_RW_RS_0（bit3=1），与半字节数据 xxxx_0000（bit3=0）永不冲突 */
       if ((b & 0xf9) === 0xf8) {
         syncMode = b;

@@ -46,9 +46,18 @@ export const ili9486 = {
     let pixelBytes = 0;
     let unmodeled = 0;
     let cachedFrame = null;
+    let mv = false;
+    let invX = true;
+    let invY = false;
+    const syncMadctl = () => {
+      mv = (r.madctl & 0x20) !== 0;
+      invX = (r.madctl & 0x40) === 0;
+      invY = (r.madctl & 0x80) !== 0;
+    };
 
     function reset() {
       r = freshRegisters();
+      syncMadctl();
       op = null;
       count = 0;
       highByte = null;
@@ -65,15 +74,17 @@ export const ili9486 = {
     function writePixel(word) {
       // The glass origin is the first source output with MX set. MV exchanges
       // the address counters before the source and gate scan directions apply.
-      let x = r.madctl & 0x20 ? r.row : r.col;
-      let y = r.madctl & 0x20 ? r.col : r.row;
-      if (!(r.madctl & 0x40)) x = WIDTH - 1 - x;
-      if (r.madctl & 0x80) y = HEIGHT - 1 - y;
+      let x = mv ? r.row : r.col;
+      let y = mv ? r.col : r.row;
+      if (invX) x = WIDTH - 1 - x;
+      if (invY) y = HEIGHT - 1 - y;
       if (x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT) {
-        const i = 2 * (y * WIDTH + x);
-        if (gram[i] !== (word >> 8) || gram[i + 1] !== (word & 255)) {
-          gram[i] = word >> 8;
-          gram[i + 1] = word & 255;
+        const i = (y * WIDTH + x) << 1;
+        const hi = (word >> 8) & 0xff;
+        const lo = word & 0xff;
+        if (gram[i] !== hi || gram[i + 1] !== lo) {
+          gram[i] = hi;
+          gram[i + 1] = lo;
           cachedFrame = null;
         }
       }
@@ -143,7 +154,7 @@ export const ili9486 = {
           r.row = r.rowStart = value >>> 16;
           r.rowEnd = value & 0xffff;
         }
-      } else if (op === 0x36) r.madctl = byte;
+      } else if (op === 0x36) { r.madctl = byte; syncMadctl(); }
       else if (op === 0x3a) {
         r.colmod = byte;
         if (![1, 5, 6].includes(byte & 7)) report('unsupported pixel format', { colmod: byte });
@@ -152,6 +163,7 @@ export const ili9486 = {
       io.mark();
     }
 
+    const hasRst = io.has('rst');
     // Adapt the SPI peer before dcSpi dispatches a controller byte. The bridge
     // puts commands/parameters on D7..0 and RGB565 pixels on D15..0.
     function spi(peer) {
@@ -159,7 +171,7 @@ export const ili9486 = {
         clock: { cpol: 'auto', cpha: 'cpol' },
         select() { highByte = null; },
         byte(byte, mode) {
-          if (byte == null || (io.has('rst') && io.level('rst') === 0)) return;
+          if (byte == null || (hasRst && io.level('rst') === 0)) return;
           if (mode === 1 || mode === 2) {
             highByte = null;
             report('SPI data must be sampled on the rising edge', { mode });
@@ -183,17 +195,28 @@ export const ili9486 = {
       if (!cachedFrame) {
         let bytes = gram;
         if (width !== WIDTH || height !== HEIGHT || flipX || flipY || r.idle) {
-          bytes = new Uint8Array(width * height * 2);
-          for (let y = 0; y < height; y++) {
-            const row = flipY ? HEIGHT - 1 - yOffset - y : yOffset + y;
-            for (let x = 0; x < width; x++) {
-              const col = flipX ? WIDTH - 1 - xOffset - x : xOffset + x;
-              const src = 2 * (row * WIDTH + col);
-              let word = (gram[src] << 8) | gram[src + 1];
-              if (r.idle) word = rgb111(((word >> 13) & 4) | ((word >> 9) & 2) | ((word >> 4) & 1));
-              const dest = 2 * (y * width + x);
-              bytes[dest] = word >> 8;
-              bytes[dest + 1] = word & 255;
+          const rowBytes = width << 1;
+          bytes = new Uint8Array(height * rowBytes);
+          if (!flipX && !flipY && !r.idle) {
+            const xOffBytes = xOffset << 1;
+            const gramStride = WIDTH << 1;
+            for (let y = 0; y < height; y++) {
+              const src = (yOffset + y) * gramStride + xOffBytes;
+              bytes.set(gram.subarray(src, src + rowBytes), y * rowBytes);
+            }
+          } else {
+            for (let y = 0; y < height; y++) {
+              const rowBase = (flipY ? HEIGHT - 1 - yOffset - y : yOffset + y) * WIDTH;
+              const destBase = y * rowBytes;
+              for (let x = 0; x < width; x++) {
+                const col = flipX ? WIDTH - 1 - xOffset - x : xOffset + x;
+                const src = (rowBase + col) << 1;
+                let word = (gram[src] << 8) | gram[src + 1];
+                if (r.idle) word = rgb111(((word >> 13) & 4) | ((word >> 9) & 2) | ((word >> 4) & 1));
+                const dest = destBase + (x << 1);
+                bytes[dest] = word >> 8;
+                bytes[dest + 1] = word & 255;
+              }
             }
           }
         }
