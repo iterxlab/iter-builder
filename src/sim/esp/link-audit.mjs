@@ -28,35 +28,44 @@ import { fail, EXIT } from '../../core/errors.mjs';
  * ------------------------------------------------------------------ */
 const SHT_SYMTAB = 2;
 const SYM_BYTES = 16;
+const ELF_HDR_BYTES = 52;
 
-function sectionOf(elf, index) {
-  const at = elf.readUInt32LE(32) + index * elf.readUInt16LE(46);
+function sectionOf(elf, index, shoff = elf.readUInt32LE(32), shentsize = elf.readUInt16LE(46)) {
+  const at = shoff + index * shentsize;
   return { type: elf.readUInt32LE(at + 4), offset: elf.readUInt32LE(at + 16), size: elf.readUInt32LE(at + 20), link: elf.readUInt32LE(at + 24) };
 }
 
-function collectDefined(elf, table, out) {
-  const strings = sectionOf(elf, table.link);
-  for (let at = table.offset; at < table.offset + table.size; at += SYM_BYTES) {
+function collectDefined(elf, table, out, shoff, shentsize) {
+  const strings = sectionOf(elf, table.link, shoff, shentsize);
+  const strOff = strings.offset;
+  const end = table.offset + table.size;
+  for (let at = table.offset; at < end; at += SYM_BYTES) {
     if (elf.readUInt16LE(at + 14) === 0) continue; // st_shndx 为 0：未定义，引用不算链进来
-    const name = strings.offset + elf.readUInt32LE(at);
+    const name = strOff + elf.readUInt32LE(at);
     out.add(elf.toString('latin1', name, elf.indexOf(0, name)));
   }
 }
 
 function symtabsOf(elf) {
-  const isElf32LE = elf.length >= 52 && elf.readUInt32BE(0) === 0x7f454c46 && elf[4] === 1 && elf[5] === 1;
+  const isElf32LE = elf.length >= ELF_HDR_BYTES && elf.readUInt32BE(0) === 0x7f454c46 && elf[4] === 1 && elf[5] === 1;
   if (!isElf32LE) throw fail('SIM_IMAGE_MISSING', 'firmware is not a 32-bit little-endian ELF, cannot audit it', { exit: EXIT.ENV });
+  const shoff = elf.readUInt32LE(32);
+  const shentsize = elf.readUInt16LE(46);
+  const shnum = elf.readUInt16LE(48);
   const tables = [];
-  for (let i = 0; i < elf.readUInt16LE(48); i++) {
-    const section = sectionOf(elf, i);
-    if (section.type === SHT_SYMTAB) tables.push(section);
+  for (let i = 0; i < shnum; i++) {
+    const at = shoff + i * shentsize;
+    if (elf.readUInt32LE(at + 4) === SHT_SYMTAB) {
+      tables.push({ type: SHT_SYMTAB, offset: elf.readUInt32LE(at + 16), size: elf.readUInt32LE(at + 20), link: elf.readUInt32LE(at + 24) });
+    }
   }
-  return tables;
+  return { tables, shoff, shentsize };
 }
 
 export function elfSymbols(elf) {
   const out = new Set();
-  for (const table of symtabsOf(elf)) collectDefined(elf, table, out);
+  const { tables, shoff, shentsize } = symtabsOf(elf);
+  for (const table of tables) collectDefined(elf, table, out, shoff, shentsize);
   return out;
 }
 
@@ -64,16 +73,100 @@ export function elfSymbols(elf) {
 const STT_FUNC = 2;
 export function elfFunctions(elf) {
   const out = [];
-  for (const table of symtabsOf(elf)) {
-    const strings = sectionOf(elf, table.link);
-    for (let at = table.offset; at < table.offset + table.size; at += SYM_BYTES) {
+  const { tables, shoff, shentsize } = symtabsOf(elf);
+  for (const table of tables) {
+    const strings = sectionOf(elf, table.link, shoff, shentsize);
+    const strOff = strings.offset;
+    const end = table.offset + table.size;
+    for (let at = table.offset; at < end; at += SYM_BYTES) {
       const size = elf.readUInt32LE(at + 8);
       if (elf.readUInt16LE(at + 14) === 0 || (elf[at + 12] & 0xf) !== STT_FUNC || size === 0) continue;
-      const name = strings.offset + elf.readUInt32LE(at);
+      const name = strOff + elf.readUInt32LE(at);
       out.push({ addr: elf.readUInt32LE(at + 4), size, name: elf.toString('latin1', name, elf.indexOf(0, name)) });
     }
   }
   return out.sort((a, b) => a.addr - b.addr);
+}
+
+/* 按需只读 ELF 头、节头表与 .symtab/.strtab（跳过十几 MB 的 .text/.debug_*），先在 .strtab 用单次编译正则反查目标符号/前缀偏移，
+ * 再扫 .symtab 验证 st_shndx !== 0，免去对数万无关符号做 latin1 解码与 Set 分配。 */
+const RE_ESCAPE = /[.*+?^${}()|[\]\\]/g;
+function compileSymbolFilter(exactList, prefixList = []) {
+  const alts = [
+    ...[...new Set(exactList)].map((s) => s.replace(RE_ESCAPE, '\\$&')),
+    ...[...new Set(prefixList)].map((p) => `${p.replace(RE_ESCAPE, '\\$&')}[^\\0]*`),
+  ];
+  return new RegExp(`\\0(${alts.join('|')})\\0`, 'g');
+}
+
+async function readExact(fh, size, position) {
+  const buf = Buffer.allocUnsafe(size);
+  let got = 0;
+  while (got < size) {
+    const { bytesRead } = await fh.read(buf, got, size - got, position + got);
+    if (bytesRead === 0) break;
+    got += bytesRead;
+  }
+  return got === size ? buf : buf.subarray(0, got);
+}
+
+async function readMatchingElfSymbols(elfFile, filterRe) {
+  const fh = await fs.open(elfFile, 'r');
+  try {
+    const hdr = await readExact(fh, ELF_HDR_BYTES, 0);
+    const isElf32LE = hdr.length >= ELF_HDR_BYTES && hdr.readUInt32BE(0) === 0x7f454c46 && hdr[4] === 1 && hdr[5] === 1;
+    if (!isElf32LE) throw fail('SIM_IMAGE_MISSING', 'firmware is not a 32-bit little-endian ELF, cannot audit it', { exit: EXIT.ENV });
+    const shoff = hdr.readUInt32LE(32);
+    const shentsize = hdr.readUInt16LE(46);
+    const shnum = hdr.readUInt16LE(48);
+    if (shnum === 0 || shentsize < 28) return new Set();
+    const shbuf = await readExact(fh, shnum * shentsize, shoff);
+    const tables = [];
+    for (let i = 0; i < shnum; i++) {
+      const at = i * shentsize;
+      if (at + 28 > shbuf.length) break;
+      if (shbuf.readUInt32LE(at + 4) === SHT_SYMTAB) {
+        const link = shbuf.readUInt32LE(at + 24);
+        const linkAt = link * shentsize;
+        if (linkAt + 24 <= shbuf.length) {
+          tables.push({
+            symOff: shbuf.readUInt32LE(at + 16),
+            symSize: shbuf.readUInt32LE(at + 20),
+            strOff: shbuf.readUInt32LE(linkAt + 16),
+            strSize: shbuf.readUInt32LE(linkAt + 20),
+          });
+        }
+      }
+    }
+    const out = new Set();
+    for (const t of tables) {
+      if (t.symSize === 0 || t.strSize === 0) continue;
+      const strtab = await readExact(fh, t.strSize, t.strOff);
+      const rawStr = strtab.toString('latin1');
+      const padHead = rawStr.length > 0 && rawStr.charCodeAt(0) !== 0 ? 1 : 0;
+      const padTail = rawStr.length > 0 && rawStr.charCodeAt(rawStr.length - 1) !== 0 ? 1 : 0;
+      const hay = padHead || padTail ? `${padHead ? '\0' : ''}${rawStr}${padTail ? '\0' : ''}` : rawStr;
+      const wantedOffsets = new Map();
+      filterRe.lastIndex = 0;
+      let m;
+      while ((m = filterRe.exec(hay)) !== null) {
+        wantedOffsets.set(m.index + 1 - padHead, m[1]);
+        filterRe.lastIndex = m.index + m[0].length - 1;
+      }
+      if (wantedOffsets.size === 0) continue;
+      const symtab = await readExact(fh, t.symSize, t.symOff);
+      const limit = symtab.length - (symtab.length % SYM_BYTES);
+      for (let at = 0; at < limit; at += SYM_BYTES) {
+        if ((symtab[at + 14] | symtab[at + 15]) === 0) continue;
+        const off = (symtab[at] | (symtab[at + 1] << 8) | (symtab[at + 2] << 16) | (symtab[at + 3] << 24)) >>> 0;
+        const name = wantedOffsets.get(off);
+        if (name !== undefined) out.add(name);
+      }
+    }
+    return out;
+  } finally {
+    await fh.close();
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -185,7 +278,16 @@ const RADIO_USES = [
   { use: 'tls', symbols: ['mbedtls_ssl_handshake'] },
 ];
 
-const matchedSymbols = (entry, symbols) => (entry.symbols ? entry.symbols.filter((s) => symbols.has(s)) : [...symbols].filter((s) => entry.prefixes.some((p) => s.startsWith(p))));
+function matchedSymbols(entry, symbols) {
+  if (entry.symbols) return entry.symbols.filter((s) => symbols.has(s));
+  const out = [];
+  for (const s of symbols) {
+    for (let i = 0; i < entry.prefixes.length; i++) {
+      if (s.startsWith(entry.prefixes[i])) { out.push(s); break; }
+    }
+  }
+  return out;
+}
 
 /** 固件链进了哪些射频 / 网络用途；没有一条时是空表。 */
 export const radioReach = (symbols) => RADIO_USES.filter((r) => !(r.unless ?? []).some((s) => symbols.has(s)))
@@ -212,12 +314,17 @@ export function classicBluetoothWarning(uses, refused = null) {
 /* 替身的 Wi-Fi 观察入口：只在固件用了 Arduino WiFi 库时编进来，被调用才留在 ELF 里 */
 const WIFI_OBSERVER = '__wrap_esp_wifi_set_config';
 
+const RADIO_FILTER = compileSymbolFilter(
+  [WIFI_OBSERVER, ...RADIO_USES.flatMap((r) => [...(r.symbols ?? []), ...(r.unless ?? [])])],
+  RADIO_USES.flatMap((r) => r.prefixes ?? []),
+);
+
 /**
  * ESP32 族（规则表覆盖的芯片）读 ELF：{uses: 射频用途, wifiObserved: 替身的 Wi-Fi 观察入口在不在}；其余芯片没有这张表，返回 null。不接电路也能用。
  */
 export async function linkedRadios({ mcu, elfFile }) {
   if (!familyAudited(mcu)) return null;
-  const symbols = elfSymbols(await fs.readFile(elfFile));
+  const symbols = await readMatchingElfSymbols(elfFile, RADIO_FILTER);
   return { uses: radioReach(symbols), wifiObserved: symbols.has(WIFI_OBSERVER) };
 }
 
@@ -306,15 +413,33 @@ const familyAudited = (mcu) => RULES.some((r) => r.chips.includes(mcu));
 /* 每种策略下哪个结论是致命的：'fail' 任何阻断都抛；'report' 只有固件级的 stall 抛，设备级结论进 unsupported */
 const FATAL = { fail: (j) => j.blocker, report: (j) => j.stall };
 
+const AUDIT_FILTER_RP2040 = compileSymbolFilter(
+  [
+    ...TEXT_FAMILIES.rp2040.hooks.flatMap((h) => h.symbols ?? []),
+    ...TEXT_FAMILIES.rp2040.blind.flatMap((b) => [...(b.symbols ?? []), ...(b.unless ?? [])]),
+  ],
+  TEXT_FAMILIES.rp2040.blind.flatMap((b) => b.prefixes ?? []),
+);
+
+const AUDIT_FILTER_ESP32 = compileSymbolFilter(
+  [
+    ...RULES.flatMap((r) => r.symbols ?? []),
+    ...TAKEOVER_PATHS.flatMap((p) => p.symbols ?? []),
+    ...TEXT_FAMILIES.esp32.hooks.flatMap((h) => h.symbols ?? []),
+    ...TEXT_FAMILIES.esp32.blind.flatMap((b) => [...(b.symbols ?? []), ...(b.unless ?? [])]),
+  ],
+  TEXT_FAMILIES.esp32.blind.flatMap((b) => b.prefixes ?? []),
+);
+
 /** 没有规则的芯片不读 ELF（RP2040 只读文字入口）；阻断延后到 enforce(policy)，让引擎能力缺口这类更具体的结论先说话。 */
 export async function auditFirmware({ mcu, engine, elfFile, circuit }) {
   const reach = (type) => takeoverReach(mcu, type);
   if (engine === 'rp2040js') {
-    const text = textReach(elfSymbols(await fs.readFile(elfFile)), 'rp2040');
+    const text = textReach(await readMatchingElfSymbols(elfFile, AUDIT_FILTER_RP2040), 'rp2040');
     return { warnings: textWarnings(text), unsupported: [], reach, text, enforce() {} };
   }
   if (!familyAudited(mcu)) return { warnings: [], unsupported: [], reach, text: null, enforce() {} };
-  const symbols = elfSymbols(await fs.readFile(elfFile));
+  const symbols = await readMatchingElfSymbols(elfFile, AUDIT_FILTER_ESP32);
   const judged = judgeSymbols({ mcu, symbols, circuit });
   const text = textReach(symbols);
   return {
