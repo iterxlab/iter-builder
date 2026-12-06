@@ -9,7 +9,7 @@
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { exists, walkFiles } from '../core/fsx.mjs';
+import { walkFiles } from '../core/fsx.mjs';
 import { parseProperties } from './properties.mjs';
 
 const SRC = /\.(c|cpp|cc|cxx|S|s)$/;
@@ -25,11 +25,24 @@ export function libraryRoots(board, userRoots = []) {
 
 async function parseLibrary(dir, root, folder = path.basename(dir)) {
   const propsFile = path.join(dir, 'library.properties');
-  const props = (await exists(propsFile)) ? parseProperties(await fs.readFile(propsFile, 'utf8')) : new Map();
-  const recursive = props.size > 0 && (await exists(path.join(dir, 'src')));
-  const srcDir = recursive ? path.join(dir, 'src') : dir;
-  const headers = (await fs.readdir(srcDir).catch(() => [])).filter((f) => HDR.test(f));
-  if (!headers.length && !(await exists(propsFile))) return null;
+  const propsText = await fs.readFile(propsFile, 'utf8').catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+  const hasPropsFile = propsText !== null;
+  const props = hasPropsFile ? parseProperties(propsText) : new Map();
+  let recursive = false;
+  let srcDir = dir;
+  let srcEntries = null;
+  if (props.size > 0) {
+    const candidate = path.join(dir, 'src');
+    const entries = await fs.readdir(candidate).catch(() => null);
+    if (entries !== null) {
+      recursive = true;
+      srcDir = candidate;
+      srcEntries = entries;
+    }
+  }
+  const rawEntries = srcEntries ?? (await fs.readdir(srcDir).catch(() => []));
+  const headers = rawEntries.filter((f) => HDR.test(f));
+  if (!headers.length && !hasPropsFile) return null;
   const archs = (props.get('architectures') ?? '*').split(',').map((s) => s.trim()).filter(Boolean);
   return {
     name: props.get('name') ?? folder, version: props.get('version') ?? '', dir, dirName: folder, srcDir, recursive,
@@ -41,25 +54,25 @@ async function parseLibrary(dir, root, folder = path.basename(dir)) {
 
 async function rootEntries(root) {
   if (root.entries) return root.entries;
-  const out = [];
-  for (const name of (await fs.readdir(root.dir).catch(() => [])).sort()) {
-    const dir = path.join(root.dir, name);
-    if (name.startsWith('.') || !(await fs.stat(dir).then((s) => s.isDirectory(), () => false))) continue;
-    out.push({ dir, folder: name });
-  }
-  return out;
+  const raw = await fs.readdir(root.dir, { withFileTypes: true }).catch(() => []);
+  raw.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const checked = await Promise.all(raw.map(async (e) => {
+    if (e.name.startsWith('.')) return null;
+    const dir = path.join(root.dir, e.name);
+    const isDir = e.isDirectory() || (e.isSymbolicLink() && (await fs.stat(dir).then((s) => s.isDirectory(), () => false)));
+    return isDir ? { dir, folder: e.name } : null;
+  }));
+  return checked.filter(Boolean);
 }
 
 /** 扫描全部库根（按根的顺序、根内按目录名）；同一头文件的多个候选由 createResolver 裁决。库对象带 root（来自哪个根）。 */
 export async function scanLibraries(roots) {
-  const libs = [];
-  for (const root of roots) {
-    for (const { dir, folder } of await rootEntries(root)) {
-      const lib = await parseLibrary(dir, root, folder);
-      if (lib) libs.push(Object.assign(lib, { root }));
-    }
-  }
-  return libs;
+  const perRoot = await Promise.all(roots.map(async (root) => {
+    const entries = await rootEntries(root);
+    const parsed = await Promise.all(entries.map(({ dir, folder }) => parseLibrary(dir, root, folder)));
+    return parsed.filter(Boolean).map((lib) => Object.assign(lib, { root }));
+  }));
+  return perRoot.flat();
 }
 
 /* ------------------------------------------------------------------ *
@@ -91,8 +104,12 @@ export function createResolver(libs, arch) {
 /** 库的编译单元与 include 目录。 */
 export async function librarySources(lib) {
   if (lib.recursive) return { sources: (await walkFiles(lib.srcDir)).filter((f) => SRC.test(f)), includes: [lib.srcDir] };
-  const root = (await walkFiles(lib.dir, { recursive: false })).filter((f) => SRC.test(f));
-  const util = (await walkFiles(path.join(lib.dir, 'utility'))).filter((f) => SRC.test(f));
+  const [rootFiles, utilFiles] = await Promise.all([
+    walkFiles(lib.dir, { recursive: false }),
+    walkFiles(path.join(lib.dir, 'utility')),
+  ]);
+  const root = rootFiles.filter((f) => SRC.test(f));
+  const util = utilFiles.filter((f) => SRC.test(f));
   const includes = [lib.dir];
   if (util.length) includes.push(path.join(lib.dir, 'utility'));
   return { sources: [...root, ...util], includes };

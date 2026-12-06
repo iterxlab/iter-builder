@@ -32,15 +32,16 @@ const SKETCH_SOURCE = /\.(ino|pde|c|cc|cpp|cxx|h|hh|hpp|hxx|inc|S)$/;
 
 export async function sketchSourcesDigest(sketchDir, skipDirs = []) {
   const skip = new Set(skipDirs.map((d) => path.resolve(d)));
-  const files = [];
   const walk = async (dir) => {
-    for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    const parts = await Promise.all(entries.map((e) => {
       const p = path.join(dir, e.name);
-      if (e.isDirectory()) { if (!e.name.startsWith('.') && !skip.has(path.resolve(p))) await walk(p); } else if (SKETCH_SOURCE.test(e.name)) files.push(p);
-    }
+      if (e.isDirectory()) return (!e.name.startsWith('.') && !skip.has(path.resolve(p))) ? walk(p) : [];
+      return SKETCH_SOURCE.test(e.name) ? [p] : [];
+    }));
+    return parts.flat();
   };
-  await walk(sketchDir);
-  files.sort();
+  const files = (await walk(sketchDir)).sort();
   const parts = await Promise.all(files.map(async (f) => `${path.relative(sketchDir, f)}:${await sha256File(f)}`));
   return createHash('sha256').update(parts.join('\n')).digest('hex');
 }

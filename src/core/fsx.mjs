@@ -65,27 +65,27 @@ export function sha256File(p) {
 }
 
 /**
- * 确定性递归遍历：按字节序排序，跳过点目录；返回绝对路径。
+ * 确定性递归遍历：按字节序排序，跳过点目录；并行遍历子目录并保持严格确定顺序，返回绝对路径。
  * @param {string} root
  * @param {{recursive?: boolean, skipDirs?: (name: string) => boolean}} [opts]
  */
 export async function walkFiles(root, opts = {}) {
-  const out = [];
   const recursive = opts.recursive ?? true;
   async function visit(dir) {
     let entries;
-    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return []; }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const e of entries) {
-      if (e.name.startsWith('.')) continue;
+    const parts = await Promise.all(entries.map(async (e) => {
+      if (e.name.startsWith('.')) return [];
       const full = path.join(dir, e.name);
       const isDir = e.isDirectory() || (e.isSymbolicLink() && (await isDirectory(full)));
-      if (!isDir) out.push(full);
-      else if (recursive && !opts.skipDirs?.(e.name)) await visit(full);
-    }
+      if (!isDir) return [full];
+      if (recursive && !opts.skipDirs?.(e.name)) return visit(full);
+      return [];
+    }));
+    return parts.flat();
   }
-  await visit(root);
-  return out;
+  return visit(root);
 }
 
 async function isDirectory(p) {
