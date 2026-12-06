@@ -88,6 +88,72 @@ export function shapeProblems(expr, where) {
   return problems;
 }
 
+const COMPILED = new WeakMap();
+
+function isConstNode(node) {
+  if (node === null || typeof node === 'number' || typeof node === 'boolean') return true;
+  if (typeof node === 'string') return node.length > 2 && node.charCodeAt(0) === 48 && (node.charCodeAt(1) === 120 || node.charCodeAt(1) === 88) && HEX.test(node);
+  return isLit(node);
+}
+
+function constValue(node) {
+  if (typeof node === 'string') return parseInt(node, 16);
+  return isLit(node) ? node.lit : node;
+}
+
+function compileNode(node) {
+  if (isConstNode(node)) { const v = constValue(node); return () => v; }
+  if (typeof node === 'string') return (resolve) => resolve(node);
+  return compileArray(node);
+}
+
+function compileArray(expr) {
+  let fn = COMPILED.get(expr);
+  if (fn) return fn;
+  let accFn = compileNode(expr[0]);
+  for (let i = 1; i < expr.length; i++) {
+    const step = expr[i];
+    const opName = step[0];
+    const prev = accFn;
+    if (opName === 'if' && step.length === 3) {
+      const yesConst = isConstNode(step[1]);
+      const noConst = isConstNode(step[2]);
+      const yesVal = yesConst ? constValue(step[1]) : compileNode(step[1]);
+      const noVal = noConst ? constValue(step[2]) : compileNode(step[2]);
+      accFn = (resolve) => (prev(resolve) ? (yesConst ? yesVal : yesVal(resolve)) : (noConst ? noVal : noVal(resolve)));
+      continue;
+    }
+    const op = OPS[opName];
+    const n = step.length;
+    if (n === 1) {
+      accFn = (resolve) => op(prev(resolve));
+    } else if (n === 2) {
+      if (isConstNode(step[1])) {
+        const c1 = constValue(step[1]);
+        accFn = (resolve) => op(prev(resolve), c1);
+      } else {
+        const a1 = compileNode(step[1]);
+        accFn = (resolve) => op(prev(resolve), a1(resolve));
+      }
+    } else if (n === 3) {
+      const c1Flag = isConstNode(step[1]);
+      const c2Flag = isConstNode(step[2]);
+      if (c1Flag && c2Flag) {
+        const c1 = constValue(step[1]); const c2 = constValue(step[2]);
+        accFn = (resolve) => op(prev(resolve), c1, c2);
+      } else {
+        const a1 = compileNode(step[1]); const a2 = compileNode(step[2]);
+        accFn = (resolve) => op(prev(resolve), a1(resolve), a2(resolve));
+      }
+    } else {
+      const argFns = step.slice(1).map(compileNode);
+      accFn = (resolve) => op(prev(resolve), ...argFns.map((f) => f(resolve)));
+    }
+  }
+  COMPILED.set(expr, accFn);
+  return accFn;
+}
+
 /** 求值：resolve(name) 给出引用的值。 */
 export function evaluate(expr, resolve) {
   if (expr === null || typeof expr === 'number' || typeof expr === 'boolean') return expr;
@@ -98,19 +164,5 @@ export function evaluate(expr, resolve) {
     return resolve(expr);
   }
   if (!Array.isArray(expr)) return 'lit' in expr ? expr.lit : expr;
-  let acc = evaluate(expr[0], resolve);
-  for (let i = 1; i < expr.length; i++) {
-    const step = expr[i];
-    const fn = OPS[step[0]];
-    const n = step.length;
-    if (n === 1) acc = fn(acc);
-    else if (n === 2) acc = fn(acc, evaluate(step[1], resolve));
-    else if (n === 3) acc = fn(acc, evaluate(step[1], resolve), evaluate(step[2], resolve));
-    else {
-      const args = new Array(n - 1);
-      for (let j = 1; j < n; j++) args[j - 1] = evaluate(step[j], resolve);
-      acc = fn(acc, ...args);
-    }
-  }
-  return acc;
+  return compileArray(expr)(resolve);
 }
