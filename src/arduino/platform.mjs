@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./properties 的解析器，node:fs。
- * [OUTPUT]: 对外提供 COMMON_BOARDS、expandBoard（短名 → FQBN）、parseFqbn、formatFqbn、loadPlatformFiles、listBoards、matchBoardsByUsb。
+ * [OUTPUT]: 对外提供 COMMON_BOARDS、expandBoard（短名 → FQBN）、parseFqbn、formatFqbn、loadPlatformFiles、listBoards、listPlatformBoards、matchBoardsByUsb。
  * [POS]: arduino 的平台文件层；读 platform.txt(+local)/boards.txt(+local)，列板卡、校验菜单、按 USB VID/PID 识别板卡。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { boardIds, parseProperties } from './properties.mjs';
+import { parseProperties } from './properties.mjs';
 
 /* ------------------------------------------------------------------ *
  *  常用板卡短名（uno、esp32-s3、pico…）：数据在 boards.json，引擎只做查表
@@ -67,35 +67,115 @@ export async function loadPlatformFiles(dir) {
   return { platform: p, boards: b };
 }
 
-/** 平台内全部板卡（隐藏板 hide=true 除外），附菜单；单遍扫描 boards.txt（O(N+M)，免每板重扫数万行）。 */
+function scanBoardSummary(text, names, hidden, menusByBoard) {
+  const len = text.length;
+  let pos = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (pos < len) {
+    let nl = text.indexOf('\n', pos);
+    if (nl === -1) nl = len;
+    const end = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    let ls = pos;
+    while (ls < end && text.charCodeAt(ls) <= 32) ls++;
+    pos = nl + 1;
+    if (ls >= end || text.charCodeAt(ls) === 35) continue;
+    const eq = text.indexOf('=', ls);
+    if (eq <= ls || eq >= end) continue;
+    let ke = eq;
+    while (ke > ls && text.charCodeAt(ke - 1) <= 32) ke--;
+    const firstDot = text.indexOf('.', ls);
+    if (firstDot <= ls || firstDot >= ke) continue;
+    if (ke - firstDot === 5) {
+      const isName = text.startsWith('.name', firstDot);
+      const isHide = !isName && text.startsWith('.hide', firstDot);
+      if (!isName && !isHide) continue;
+      const id = text.charCodeAt(ls) >= 0x80 ? text.slice(ls, firstDot).trim() : text.slice(ls, firstDot);
+      if (!id || (isName && id === 'menu')) continue;
+      let vs = eq + 1;
+      while (vs < end && text.charCodeAt(vs) <= 32) vs++;
+      let ve = end;
+      while (ve > vs && text.charCodeAt(ve - 1) <= 32) ve--;
+      const val = vs < ve && (text.charCodeAt(vs) >= 0x80 || text.charCodeAt(ve - 1) >= 0x80)
+        ? text.slice(vs, ve).trim()
+        : text.slice(vs, ve);
+      if (isName) names.set(id, val);
+      else if (val === 'true') hidden.add(id);
+      else hidden.delete(id);
+      continue;
+    }
+    if (!text.startsWith('.menu.', firstDot)) continue;
+    const menuStart = firstDot + 6;
+    const secondDot = text.indexOf('.', menuStart);
+    if (secondDot <= menuStart || secondDot >= ke) continue;
+    const thirdDot = text.indexOf('.', secondDot + 1);
+    if (thirdDot !== -1 && thirdDot < ke) continue;
+    const id = text.charCodeAt(ls) >= 0x80 ? text.slice(ls, firstDot).trim() : text.slice(ls, firstDot);
+    const menu = text.slice(menuStart, secondDot);
+    const opt = text.charCodeAt(ke - 1) >= 0x80 ? text.slice(secondDot + 1, ke).trim() : text.slice(secondDot + 1, ke);
+    let boardMenus = menusByBoard.get(id);
+    if (!boardMenus) { boardMenus = new Map(); menusByBoard.set(id, boardMenus); }
+    let opts = boardMenus.get(menu);
+    if (!opts) { opts = new Set(); boardMenus.set(menu, opts); }
+    opts.add(opt);
+  }
+}
+
+/** 仅扫描 boards.txt + boards.local.txt 的 .name/.hide/.menu.<m>.<o> 行列出板卡（免建十万级属性 Map，免读 platform.txt）。 */
+export async function listPlatformBoards(platformId, dir) {
+  const readText = (f) => fs.readFile(path.join(dir, f), 'utf8').catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  const [mainTxt, localTxt] = await Promise.all([readText('boards.txt'), readText('boards.local.txt')]);
+  if (!mainTxt) return null;
+  const names = new Map();
+  const hidden = new Set();
+  const menusByBoard = new Map();
+  scanBoardSummary(mainTxt, names, hidden, menusByBoard);
+  if (localTxt) scanBoardSummary(localTxt, names, hidden, menusByBoard);
+  const out = [];
+  for (const [id, name] of names) {
+    if (hidden.has(id)) continue;
+    const boardMenus = menusByBoard.get(id);
+    const menus = {};
+    if (boardMenus) for (const [m, opts] of boardMenus) menus[m] = [...opts];
+    out.push({ fqbn: `${platformId}:${id}`, name, menus });
+  }
+  return out;
+}
+
+/** 平台内全部板卡（隐藏板 hide=true 除外），附菜单；单遍同时收板卡 id 与菜单（O(N+M)，免二次全表扫描与多余切片）。 */
 export function listBoards(platformId, boards) {
+  const ids = [];
   const menusByBoard = new Map();
   for (const k of boards.keys()) {
     const firstDot = k.indexOf('.');
     if (firstDot <= 0) continue;
+    if (k.length === firstDot + 5 && k.endsWith('.name')) {
+      const id = k.slice(0, firstDot);
+      if (id !== 'menu') ids.push(id);
+      continue;
+    }
     if (!k.startsWith('.menu.', firstDot)) continue;
-    const rest = k.slice(firstDot + 6);
-    const secondDot = rest.indexOf('.');
-    if (secondDot <= 0 || rest.indexOf('.', secondDot + 1) !== -1) continue;
+    const menuStart = firstDot + 6;
+    const secondDot = k.indexOf('.', menuStart);
+    if (secondDot <= menuStart || k.indexOf('.', secondDot + 1) !== -1) continue;
     const id = k.slice(0, firstDot);
-    const menu = rest.slice(0, secondDot);
-    const opt = rest.slice(secondDot + 1);
+    const menu = k.slice(menuStart, secondDot);
+    const opt = k.slice(secondDot + 1);
     let boardMenus = menusByBoard.get(id);
     if (!boardMenus) { boardMenus = new Map(); menusByBoard.set(id, boardMenus); }
     let opts = boardMenus.get(menu);
     if (!opts) { opts = []; boardMenus.set(menu, opts); }
     opts.push(opt);
   }
-  return boardIds(boards)
-    .filter((id) => boards.get(`${id}.hide`) !== 'true')
-    .map((id) => {
-      const boardMenus = menusByBoard.get(id);
-      return {
-        fqbn: `${platformId}:${id}`,
-        name: boards.get(`${id}.name`),
-        menus: boardMenus ? Object.fromEntries(boardMenus) : {},
-      };
+  const out = [];
+  for (const id of ids) {
+    if (boards.get(`${id}.hide`) === 'true') continue;
+    const boardMenus = menusByBoard.get(id);
+    out.push({
+      fqbn: `${platformId}:${id}`,
+      name: boards.get(`${id}.name`),
+      menus: boardMenus ? Object.fromEntries(boardMenus) : {},
     });
+  }
+  return out;
 }
 
 /** USB 身份 → 候选板卡：同时识别 vid.N/pid.N 与 upload_port.N.vid/pid 两种写法。 */

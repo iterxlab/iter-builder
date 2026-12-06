@@ -12,14 +12,42 @@ import { EXIT, fail } from '../core/errors.mjs';
 const HOST = { darwin: 'macosx', win32: 'windows' }[process.platform] ?? 'linux';
 const HOSTS = new Set(['linux', 'macosx', 'windows', 'freebsd']);
 
-/** key=value 行解析；# 注释与空行忽略，值两端空白去掉。保持文件出现顺序。 */
+/** key=value 行解析；# 注释与空行忽略，值两端空白去掉。保持文件出现顺序。单遍扫描免正则 split 与临时行数组分配。 */
 export function parseProperties(text) {
   const map = new Map();
-  for (const line of text.replace(/^﻿/, '').split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) continue;
-    const eq = t.indexOf('=');
-    if (eq > 0) map.set(t.slice(0, eq).trim(), t.slice(eq + 1).trim());
+  const len = text.length;
+  let pos = len > 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (pos < len) {
+    let nl = text.indexOf('\n', pos);
+    if (nl === -1) nl = len;
+    let end = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    let ls = pos;
+    while (ls < end && text.charCodeAt(ls) <= 32) ls++;
+    pos = nl + 1;
+    if (ls >= end) continue;
+    const first = text.charCodeAt(ls);
+    if (first === 35) continue; /* '#' */
+    if (first >= 0x80) {
+      const t = text.slice(ls, end).trim();
+      if (!t || t.startsWith('#')) continue;
+      const eq = t.indexOf('=');
+      if (eq > 0) map.set(t.slice(0, eq).trim(), t.slice(eq + 1).trim());
+      continue;
+    }
+    const eq = text.indexOf('=', ls);
+    if (eq <= ls || eq >= end) continue;
+    let ke = eq;
+    while (ke > ls && text.charCodeAt(ke - 1) <= 32) ke--;
+    const key = ke > ls && text.charCodeAt(ke - 1) >= 0x80 ? text.slice(ls, ke).trim() : text.slice(ls, ke);
+    if (!key) continue;
+    let vs = eq + 1;
+    while (vs < end && text.charCodeAt(vs) <= 32) vs++;
+    let ve = end;
+    while (ve > vs && text.charCodeAt(ve - 1) <= 32) ve--;
+    const val = vs < ve && (text.charCodeAt(vs) >= 0x80 || text.charCodeAt(ve - 1) >= 0x80)
+      ? text.slice(vs, ve).trim()
+      : text.slice(vs, ve);
+    map.set(key, val);
   }
   return map;
 }
@@ -27,9 +55,10 @@ export function parseProperties(text) {
 /** 宿主覆盖：key.macosx 覆盖 key（当前宿主），其他宿主的变体原样保留不参与。 */
 export function applyHost(map, host = HOST) {
   const out = new Map(map);
+  const suffix = `.${host}`;
+  const slen = suffix.length;
   for (const [k, v] of map) {
-    const dot = k.lastIndexOf('.');
-    if (dot > 0 && k.slice(dot + 1) === host) out.set(k.slice(0, dot), v);
+    if (k.length > slen && k.endsWith(suffix)) out.set(k.slice(0, -slen), v);
   }
   return out;
 }
@@ -40,8 +69,11 @@ export function applyHost(map, host = HOST) {
 export function boardIds(boards) {
   const ids = [];
   for (const k of boards.keys()) {
-    const id = k.slice(0, k.indexOf('.'));
-    if (k === `${id}.name` && id !== 'menu') ids.push(id);
+    if (!k.endsWith('.name')) continue;
+    const dot = k.length - 5;
+    if (dot <= 0 || k.indexOf('.') !== dot) continue;
+    const id = k.slice(0, dot);
+    if (id !== 'menu') ids.push(id);
   }
   return ids;
 }
