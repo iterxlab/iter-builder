@@ -91,9 +91,26 @@ export function shapeProblems(expr, where) {
 /** 求值：resolve(name) 给出引用的值。 */
 export function evaluate(expr, resolve) {
   if (expr === null || typeof expr === 'number' || typeof expr === 'boolean') return expr;
-  if (typeof expr === 'string') return HEX.test(expr) ? parseInt(expr, 16) : resolve(expr);
-  if (isLit(expr)) return expr.lit;
+  if (typeof expr === 'string') {
+    if (expr.length > 2 && expr.charCodeAt(0) === 48 && (expr.charCodeAt(1) === 120 || expr.charCodeAt(1) === 88) && HEX.test(expr)) {
+      return parseInt(expr, 16);
+    }
+    return resolve(expr);
+  }
+  if (!Array.isArray(expr)) return 'lit' in expr ? expr.lit : expr;
   let acc = evaluate(expr[0], resolve);
-  for (const [op, ...args] of expr.slice(1)) acc = OPS[op](acc, ...args.map((a) => evaluate(a, resolve)));
+  for (let i = 1; i < expr.length; i++) {
+    const step = expr[i];
+    const fn = OPS[step[0]];
+    const n = step.length;
+    if (n === 1) acc = fn(acc);
+    else if (n === 2) acc = fn(acc, evaluate(step[1], resolve));
+    else if (n === 3) acc = fn(acc, evaluate(step[1], resolve), evaluate(step[2], resolve));
+    else {
+      const args = new Array(n - 1);
+      for (let j = 1; j < n; j++) args[j - 1] = evaluate(step[j], resolve);
+      acc = fn(acc, ...args);
+    }
+  }
   return acc;
 }
