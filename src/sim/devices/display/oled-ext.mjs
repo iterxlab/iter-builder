@@ -66,7 +66,7 @@ function createSsd1327(io) {
   const { width, height, xOffset, yOffset } = io.params;
   const ram = new Uint8Array(64 * 128);
   const fresh = () => ({
-    colStart: 0, colEnd: 63, rowStart: 0, rowEnd: 127, col: 0, row: 0,
+    colStart: 0, colEnd: 63, colMin: 0, colMax: 63, rowStart: 0, rowEnd: 127, rowMin: 0, rowMax: 127, col: 0, row: 0,
     contrast: 0x7f, remap: 0, startLine: 0, offset: 0,
     on: false, inverted: false, allOn: false, allOff: false, locked: false,
   });
@@ -82,8 +82,8 @@ function createSsd1327(io) {
     if (r.locked) return;
     const before = mappingKey();
     switch (op) {
-      case 0x15: r.colStart = a[0] & 0x3f; r.colEnd = a[1] & 0x3f; r.col = r.colStart; break;
-      case 0x75: r.rowStart = a[0] & 0x7f; r.rowEnd = a[1] & 0x7f; r.row = r.rowStart; break;
+      case 0x15: r.colStart = a[0] & 0x3f; r.colEnd = a[1] & 0x3f; r.colMin = Math.min(r.colStart, r.colEnd); r.colMax = Math.max(r.colStart, r.colEnd); r.col = r.colStart; break;
+      case 0x75: r.rowStart = a[0] & 0x7f; r.rowEnd = a[1] & 0x7f; r.rowMin = Math.min(r.rowStart, r.rowEnd); r.rowMax = Math.max(r.rowStart, r.rowEnd); r.row = r.rowStart; break;
       case 0x81: r.contrast = a[0]; break;
       case 0xa0: r.remap = a[0]; break;
       case 0xa1: r.startLine = a[0] & 0x7f; break;
@@ -118,15 +118,11 @@ function createSsd1327(io) {
     if (r.locked) return;
     const at = r.row * 64 + r.col;
     if (ram[at] !== byte) { ram[at] = byte; cachedFrame = null; }
-    const colMin = Math.min(r.colStart, r.colEnd);
-    const colMax = Math.max(r.colStart, r.colEnd);
-    const rowMin = Math.min(r.rowStart, r.rowEnd);
-    const rowMax = Math.max(r.rowStart, r.rowEnd);
     if (r.remap & 0x04) {
-      if (++r.row > rowMax) { r.row = rowMin; if (++r.col > colMax) r.col = colMin; }
-    } else if (++r.col > colMax) {
-      r.col = colMin;
-      if (++r.row > rowMax) r.row = rowMin;
+      if (++r.row > r.rowMax) { r.row = r.rowMin; if (++r.col > r.colMax) r.col = r.colMin; }
+    } else if (++r.col > r.colMax) {
+      r.col = r.colMin;
+      if (++r.row > r.rowMax) r.row = r.rowMin;
     }
     io.mark();
   };

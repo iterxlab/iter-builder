@@ -82,27 +82,41 @@ export const stepperDriver = {
     const meter = new EdgeMeter();
 
     /* 控制脚此刻的电平：不接时取 tied，没有 tied 为 null（按载板接法）；悬空取片内上下拉（没有上下拉同样按载板接法） */
-    const control = (key) => { if (!io.has(key)) return tied[key] ?? null; const level = io.level(key); return level === null ? chip.controlFloating[key] ?? null : level; };
-    const active = (key, on) => on !== null && control(key) === on;
+    const hasEn = io.has('en');
+    const hasSleep = io.has('sleep');
+    const hasReset = io.has('reset');
+    const control = (key, wired) => { if (!wired) return tied[key] ?? null; const level = io.level(key); return level === null ? chip.controlFloating[key] ?? null : level; };
+    const active = (key, wired, onLvl) => onLvl !== null && control(key, wired) === onLvl;
     const enableOff = 1 - chip.enableOn;
-    const resetHeld = () => active('reset', chip.resetOn);
+    const resetHeld = () => active('reset', hasReset, chip.resetOn);
     /* MS/MODE：不接时取 tied，没有 tied 或悬空取片内上下拉 floating */
-    const modeLevel = (key) => { const level = io.has(key) ? io.level(key) : tied[key] ?? null; return level === null ? chip.floating[key] : level; };
-    const modeKey = () => chip.mode.map((key) => String(modeLevel(key))).join('');
+    const modeKeys = chip.mode;
+    const modeWired = modeKeys.map((key) => io.has(key));
+    const modeTied = modeKeys.map((key) => tied[key] ?? null);
+    const modeFloat = modeKeys.map((key) => chip.floating[key]);
+    const modeKey = () => {
+      let s = '';
+      for (let i = 0; i < modeKeys.length; i++) {
+        const level = modeWired[i] ? io.level(modeKeys[i]) : modeTied[i];
+        s += level === null ? modeFloat[i] : level;
+      }
+      return s;
+    };
     const table = () => chip.microsteps[modeKey()];
     const standby = () => table() === 0;
     const microsteps = () => { const n = table(); return n === undefined || n === 0 ? null : n; };
-    const enabled = () => on && !active('en', enableOff) && !active('sleep', chip.sleepOn) && !resetHeld() && !standby();
+    const controlsReady = () => on && !active('en', hasEn, enableOff) && !active('sleep', hasSleep, chip.sleepOn) && !resetHeld();
+    const enabled = () => controlsReady() && !standby();
     const direction = () => (io.level('dir') === chip.forwardDir ? 'forward' : 'reverse');
 
     let high = io.level('step') === 1;
     io.onPin('step', (level, us) => {
       const was = high; high = level === 1;
       meter.edge(high ? 1 : 0, us);
-      if (!high || was || !enabled()) return;
-      const resolution = microsteps();
-      if (resolution === null) return;
-      position += direction() === 'forward' ? 1 : -1;
+      if (!high || was || !controlsReady()) return;
+      const resolution = table();
+      if (resolution === undefined || resolution === 0) return;
+      position += io.level('dir') === chip.forwardDir ? 1 : -1;
       steps++;
       lastStepUs = us;
       io.mark();

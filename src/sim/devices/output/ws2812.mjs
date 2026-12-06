@@ -16,13 +16,18 @@ function channelOrder(order) {
     : [order.indexOf('R'), order.indexOf('G'), order.indexOf('B')];
 }
 
-function pixelOf(bytes, offset, channels) {
-  return channels.length === 4
-    ? [bytes[offset + channels[0]], bytes[offset + channels[1]], bytes[offset + channels[2]], bytes[offset + channels[3]]]
-    : [bytes[offset + channels[0]], bytes[offset + channels[1]], bytes[offset + channels[2]]];
+function writePixel(dst, bytes, offset, c0, c1, c2, c3) {
+  dst[0] = bytes[offset + c0];
+  dst[1] = bytes[offset + c1];
+  dst[2] = bytes[offset + c2];
+  if (c3 >= 0) dst[3] = bytes[offset + c3];
 }
 
-const clonePixels = (pixels) => pixels.map((px) => px.slice());
+const clonePixels = (pixels) => {
+  const out = new Array(pixels.length);
+  for (let i = 0; i < pixels.length; i++) out[i] = pixels[i].slice();
+  return out;
+};
 
 export const ws2812 = {
   type: 'ws2812', needs: ['pulses'], pins: ['din'],
@@ -31,13 +36,14 @@ export const ws2812 = {
   create(io) {
     const { count, order, resetUs } = io.params;
     const channels = channelOrder(order);
+    const c0 = channels[0]; const c1 = channels[1]; const c2 = channels[2]; const c3 = channels.length === 4 ? channels[3] : -1;
     const width = order.length; const capacity = count * width;
     let bytes = new Uint8Array(capacity); let shown = new Array(count).fill(null).map(() => new Array(width).fill(0));
     let n = 0; let cur = 0; let bits = 0; let riseUs = null; let lastFallUs = 0; let armed = false; let bad = false; let frames = 0; let errors = 0;
     const clearLatch = () => { n = 0; cur = 0; bits = 0; bad = false; };
     const latch = () => {
       if (n > 0 && !bad) {
-        for (let i = 0; i * width < n && i < count; i++) shown[i] = pixelOf(bytes, i * width, channels);
+        for (let i = 0, off = 0; off < n && i < count; i++, off += width) writePixel(shown[i], bytes, off, c0, c1, c2, c3);
         frames++;
         io.emit('pixels', { pixels: clonePixels(shown), frames });
       }

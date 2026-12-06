@@ -82,6 +82,11 @@ const COMMANDS = [
   [0xd3, 0xd3, (r, c, [v]) => { r.offset = v & 0x3f; }],
 ];
 
+const CMD_TABLE = new Array(256).fill(null);
+for (const [lo, hi, fn] of COMMANDS) {
+  for (let op = lo; op <= hi; op++) CMD_TABLE[op] = fn;
+}
+
 function advance(r, k) {
   if (r.mode === MODE.VERTICAL) {
     if (++r.page > r.pageEnd) { r.page = r.pageStart; if (++r.col > r.colEnd) r.col = r.colStart; }
@@ -107,7 +112,8 @@ function createOled(io, kind) {
     if (op === k.lock) { locked = Boolean(a[0] & 4); return; }
     if (locked) return;
     const before = mapping();
-    for (const [lo, hi, fn] of COMMANDS) if (op >= lo && op <= hi) fn(r, op, a, k);
+    const fn = CMD_TABLE[op];
+    if (fn) fn(r, op, a, k);
     if (mapping() !== before) cachedFrame = null;
     const reason = k.effects[op]?.(a);
     if (reason) report({ command: op, args: a, reason });
@@ -153,13 +159,22 @@ function createOled(io, kind) {
 /* 面板映射：常见模组 A1/C8 时 RAM 原样对应画面；A0/C0 分别左右、上下镜像；COM 看到的 RAM 行 = 面板行 + 起始行 + 偏移。
    列：A1 时 RAM 列 = xOffset + x（列 127 接 SEG0），A0 时 RAM 列 = SEG 号 = ramWidth - 1 - xOffset - x，面板接在同一组 SEG 上 */
 function panelBits(ram, ramWidth, r, xOffset, width, height) {
-  const out = new Uint8Array(Math.ceil(width / 8) * height);
   const stride = Math.ceil(width / 8);
+  const out = new Uint8Array(stride * height);
+  const remap = r.remap;
+  const comFlip = r.comFlip;
+  const startOffset = r.startLine + r.offset;
+  const xBase = remap ? xOffset : ramWidth - 1 - xOffset;
+  const xStep = remap ? 1 : -1;
   for (let y = 0; y < height; y++) {
-    const row = r.comFlip ? y : height - 1 - y; const line = (row + r.startLine + r.offset) & 63;
-    for (let x = 0; x < width; x++) {
-      const col = r.remap ? xOffset + x : ramWidth - 1 - xOffset - x;
-      if ((ram[(line >> 3) * ramWidth + col] >> (line & 7)) & 1) out[y * stride + (x >> 3)] |= 0x80 >> (x & 7);
+    const row = comFlip ? y : height - 1 - y;
+    const line = (row + startOffset) & 63;
+    const ramRow = (line >> 3) * ramWidth;
+    const bitMask = 1 << (line & 7);
+    const outRow = y * stride;
+    let col = xBase;
+    for (let x = 0; x < width; x++, col += xStep) {
+      if (ram[ramRow + col] & bitMask) out[outRow + (x >> 3)] |= 0x80 >> (x & 7);
     }
   }
   return out;
