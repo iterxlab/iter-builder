@@ -101,7 +101,7 @@ function trackGpio(state, prev, ms, pins) {
     const enabled = state[2 + word] >>> 0; const out = state[word] >>> 0;
     const changed = ((out ^ prev[word]) & enabled) >>> 0;
     for (let bit = 0; changed >>> bit; bit++) {
-      if ((changed >>> bit) & 1) pins.push({ ms: +ms.toFixed(3), pin: `GPIO${word * 32 + bit}`, level: (out >>> bit) & 1 });
+      if ((changed >>> bit) & 1) pins.push({ ms: Math.round(ms * 1000) / 1000, pin: `GPIO${word * 32 + bit}`, level: (out >>> bit) & 1 });
     }
     prev[word] = out;
   }
@@ -175,9 +175,13 @@ function emulatorFor(mod, chip, log) {
 }
 
 async function loadEmulator(ctx, chip, flashImage, elfFile) {
-  const mod = await espEmuModule(ctx);
-  const flash = new Uint8Array(await fs.readFile(flashImage));
-  const elf = elfFile ? new Uint8Array(await fs.readFile(elfFile)) : null;
+  const [mod, flashBuf, elfBuf] = await Promise.all([
+    espEmuModule(ctx),
+    fs.readFile(flashImage),
+    elfFile ? fs.readFile(elfFile) : null,
+  ]);
+  const flash = new Uint8Array(flashBuf.buffer, flashBuf.byteOffset, flashBuf.byteLength);
+  const elf = elfBuf ? new Uint8Array(elfBuf.buffer, elfBuf.byteOffset, elfBuf.byteLength) : null;
   /* image：这次冷启动装载的整片 Flash；缺省是构建产物的初始镜像（一次运行的第一次上电、无头运行），整机断电后再上电传入断电那一刻的 flash_state() */
   return (image = flash) => {
     const emu = emulatorFor(mod, chip, ctx.log);
@@ -193,7 +197,7 @@ async function loadEmulator(ctx, chip, flashImage, elfFile) {
 
 /* wifi_tx_drain：4 字节小端长度 + 以太网帧，可能一次多帧 */
 function splitWifiFrames(raw, onFrame) {
-  const buf = Buffer.from(raw);
+  const buf = ArrayBuffer.isView(raw) ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength) : Buffer.from(raw);
   for (let at = 0; at + 4 <= buf.length;) {
     const n = buf.readUInt32LE(at);
     onFrame(buf.subarray(at + 4, at + 4 + n));

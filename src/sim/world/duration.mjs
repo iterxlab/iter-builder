@@ -32,8 +32,11 @@ export class DurationMeter {
   longestUs = 0;
   lastStartUs = null;
   lastEndUs = null;
-  /** 已完成的区间 [startUs, endUs]，按开始顺序 */
-  history = [];
+  /** 已完成的区间环形缓冲（按开始顺序，避免每边沿 shift 与数组分配） */
+  _starts = new Float64Array(INTERVAL_HISTORY);
+  _ends = new Float64Array(INTERVAL_HISTORY);
+  _head = 0;
+  _len = 0;
   dropped = 0;
 
   get on() { return this.startUs !== null; }
@@ -45,12 +48,20 @@ export class DurationMeter {
       this.count++;
       this.lastStartUs = this.startUs = us;
     } else {
-      this.lastLengthUs = us - this.startUs;
-      this.totalUs += this.lastLengthUs;
-      this.longestUs = Math.max(this.longestUs, this.lastLengthUs);
+      const len = us - this.startUs;
+      this.lastLengthUs = len;
+      this.totalUs += len;
+      if (len > this.longestUs) this.longestUs = len;
       this.lastEndUs = us;
-      this.history.push([this.startUs, us]);
-      if (this.history.length > INTERVAL_HISTORY) { this.history.shift(); this.dropped++; }
+      const idx = (this._head + this._len) & (INTERVAL_HISTORY - 1);
+      this._starts[idx] = this.startUs;
+      this._ends[idx] = us;
+      if (this._len < INTERVAL_HISTORY) {
+        this._len++;
+      } else {
+        this._head = (this._head + 1) & (INTERVAL_HISTORY - 1);
+        this.dropped++;
+      }
       this.startUs = null;
     }
     return true;
@@ -63,8 +74,17 @@ export class DurationMeter {
 
   /** 按开始顺序的区间（毫秒）；正在进行的那段长度算到 untilUs，标 ongoing */
   intervals(untilUs) {
-    const done = this.history.map(([a, b]) => ({ atMs: ms(a), ms: ms(b - a) }));
-    return this.on ? [...done, { atMs: ms(this.startUs), ms: ms(this.currentUs(untilUs)), ongoing: true }] : done;
+    const n = this._len;
+    const out = new Array(this.on ? n + 1 : n);
+    const starts = this._starts;
+    const ends = this._ends;
+    for (let i = 0; i < n; i++) {
+      const idx = (this._head + i) & (INTERVAL_HISTORY - 1);
+      const a = starts[idx];
+      out[i] = { atMs: ms(a), ms: ms(ends[idx] - a) };
+    }
+    if (this.on) out[n] = { atMs: ms(this.startUs), ms: ms(this.currentUs(untilUs)), ongoing: true };
+    return out;
   }
 
   /** untilUs：正在进行的区间算到哪一刻（电平区间是读取时刻；扬声器的一段声音是它最近的边沿） */

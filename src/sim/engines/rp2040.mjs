@@ -114,10 +114,17 @@ const pinResolver = (aliases) => (name) => {
 const OUT_OF_STATE = [0, 1, null, null, null, null];
 const PULL_OF_STATE = [null, null, null, 1, 0, null];
 
+const SPI_DUPLEX_OPTS = [
+  { mode: 0, duplex: true },
+  { mode: 1, duplex: true },
+  { mode: 2, duplex: true },
+  { mode: 3, duplex: true },
+];
+
 /* PL022 的 Motorola 帧只有 MSB 先行（arduino-pico 的 LSBFIRST 在软件里倒序），帧就是线上顺序；SPO/SPH 给出模式。
    总线以字节为单位：16 位帧（SSPCR0.DSS = 16）按线上顺序拆成高、低两个字节，MISO 同样拼回；不是整字节的帧宽原样交给总线 */
 export function spiFrame(bus, spi, value) {
-  const facts = { mode: spi.spiMode, duplex: true };
+  const facts = SPI_DUPLEX_OPTS[spi.spiMode] ?? { mode: spi.spiMode, duplex: true };
   const bits = spi.dataBits;
   if (bits <= 8 || bits % 8) return bus.transfer(value, facts);
   let miso = 0;
@@ -127,7 +134,8 @@ export function spiFrame(bus, spi, value) {
 
 function bindMachine(lib, mcu, port) {
   for (let i = 0; i < 30; i++) {
-    mcu.gpio[i].addListener((state) => port.driver(`GP${i}`, OUT_OF_STATE[state], PULL_OF_STATE[state]));
+    const name = `GP${i}`;
+    mcu.gpio[i].addListener((state) => port.driver(name, OUT_OF_STATE[state], PULL_OF_STATE[state]));
   }
   mcu.i2c.forEach((i2c, n) => bindI2c(lib, i2c, port.i2c[n]));
   mcu.spi.forEach((spi, n) => { spi.onTransmit = (v) => spi.completeTransmit(spiFrame(port.spi[n], spi, v)); });
@@ -201,8 +209,15 @@ function pioTimeline(mcu) {
   });
   return {
     active: () => !mcu.pio[0].stopped || !mcu.pio[1].stopped,
-    run(now) { for (const slot of slots) runMachine(slot, now); },
-    nextDue: () => slots.reduce((min, s) => (s.m.enabled && s.due < min ? s.due : min), Infinity),
+    run(now) { for (let i = 0; i < slots.length; i++) runMachine(slots[i], now); },
+    nextDue() {
+      let min = Infinity;
+      for (let i = 0; i < slots.length; i++) {
+        const s = slots[i];
+        if (s.m.enabled && s.due < min) min = s.due;
+      }
+      return min;
+    },
   };
 }
 
@@ -271,11 +286,15 @@ function createRp2040Port({ lib, rom, firmware, ctx, onCdc, gdb, fCpu, aliases }
     i2cIndex, spiIndex, uartIndex,
     console: (bytes) => { for (const b of bytes) cdc?.sendSerialByte(b); port.uart[0].write(bytes); },
     step(targetUs) {
-      const { clock, rp2040: { core } } = sim;
+      const { clock, rp2040 } = sim;
+      const { core } = rp2040;
+      const pio0 = rp2040.pio[0];
+      const pio1 = rp2040.pio[1];
+      const invCycleNs = 1 / CYCLE_NS;
       endNanos = (targetUs - baseUs) * 1000;
       while (clock.nanos < endNanos) {
         clock.tick(core.waiting ? idleNanos(clock) : core.executeInstruction() * CYCLE_NS);
-        if (pio.active()) pio.run(clock.nanos / CYCLE_NS);
+        if (!pio0.stopped || !pio1.stopped) pio.run(clock.nanos * invCycleNs);
       }
     },
     retarget: (us) => { endNanos = Math.min(endNanos, (us - baseUs) * 1000); },
@@ -302,9 +321,11 @@ function createRp2040Port({ lib, rom, firmware, ctx, onCdc, gdb, fCpu, aliases }
 }
 
 export async function runRp2040({ ctx, binFile, fCpu = 125_000_000, aliases = new Map(), durationMs, onSerial, signal, gdb, attach, realtime, simtime = NO_SIMTIME }) {
-  const lib = await loadRp2040js();
-  const rom = romFromElf(await fs.readFile(await download(BOOTROM, ctx)));
-  const firmware = await fs.readFile(binFile);
+  const [lib, rom, firmware] = await Promise.all([
+    loadRp2040js(),
+    download(BOOTROM, ctx).then((p) => fs.readFile(p)).then(romFromElf),
+    fs.readFile(binFile),
+  ]);
   let serial = '';
   const emit = (s) => { serial += s; onSerial?.(s); };
   const { port, simulator } = createRp2040Port({ lib, rom, firmware, ctx, gdb, fCpu, aliases, onCdc: (buf) => emit(Buffer.from(buf).toString('latin1')) });
