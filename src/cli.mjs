@@ -5,8 +5,6 @@
  *        --json：stdout 只有一个 {ok, data|error} 信封，进度以 NDJSON 事件写 stderr；否则人读输出走 stderr、结果摘要走 stdout。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { createContext } from './context.mjs';
-import { ndjson } from './core/log.mjs';
 import { EXIT, IterError } from './core/errors.mjs';
 import { COMMANDS, usage } from './commands.mjs';
 
@@ -62,8 +60,15 @@ export async function main(argv) {
     const { flags, positional } = parseArgs(rest, cmd.args);
     json = Boolean(flags.json);
     if (flags.help) { process.stdout.write(`${cmd.usage}\n`); return EXIT.OK; }
-    /* --json：stdout 只有信封，进度以 NDJSON 事件走 stderr（--quiet 时连事件也不要） */
-    const ctx = cmd.context === false ? undefined : await createContext({ quiet: Boolean(flags.quiet), verbose: flags.verbose, onEvent: json && !flags.quiet ? ndjson() : undefined });
+    /* --json：stdout 只有信封，进度以 NDJSON 事件走 stderr（--quiet 时连事件也不要）；context:false 命令免加载 context/log 模块 */
+    let ctx;
+    if (cmd.context !== false) {
+      const [{ createContext }, logMod] = await Promise.all([
+        import('./context.mjs'),
+        json && !flags.quiet ? import('./core/log.mjs') : Promise.resolve(null),
+      ]);
+      ctx = await createContext({ quiet: Boolean(flags.quiet), verbose: flags.verbose, onEvent: logMod ? logMod.ndjson() : undefined });
+    }
     /* 长时间运行的命令（sim/monitor/debug/dev）：第一次 Ctrl+C 变成 abort('interrupt') 让它体面收尾，第二次按默认行为退出 */
     const ac = cmd.interruptible ? new AbortController() : null;
     const onInt = () => ac.abort('interrupt');

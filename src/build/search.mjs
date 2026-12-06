@@ -708,11 +708,17 @@ export async function searchPlan(cmd, opts = {}) {
     const pairs = [];
     while (ok && (work.length || fresh.length || pairs.length || absolutes.length)) {
       if (signal?.aborted) return identity(cmd);
-      for (const p of absolutes.splice(0)) {
-        const st = await statOf(p);
-        const r = st ? await real(p) : null;
-        if (!fixed(r)) watch(r ?? path.resolve(cwd, p), st);
-        if (st?.isFile()) work.push(p);
+      const absBatch = absolutes.splice(0);
+      if (absBatch.length) {
+        const checked = await Promise.all(absBatch.map(async (p) => {
+          const st = await statOf(p);
+          const r = st ? await real(p) : null;
+          return { p, st, r };
+        }));
+        for (const { p, st, r } of checked) {
+          if (!fixed(r)) watch(r ?? path.resolve(cwd, p), st);
+          if (st?.isFile()) work.push(p);
+        }
       }
       const batch = work; work = [];
       for (const found of await Promise.all(batch.map(visit))) {
@@ -733,7 +739,7 @@ export async function searchPlan(cmd, opts = {}) {
 
     /* 拿掉：命令里来自不可变目录、存在、没有任何闭包名字（含 .. 的按拼出的路径问）、也没有预编译头的目录 */
     const keys = [...names.keys()];
-    const needed = async (loc) => {
+    const needed = (loc) => {
       if (keys.some((k) => loc.list.has(k))) return true;
       for (const f of loc.list) if (f.endsWith('.gch') || f.includes('.gch/')) return true;
       return dottedHolders.has(loc.raw);
@@ -744,8 +750,9 @@ export async function searchPlan(cmd, opts = {}) {
     for (const d of info.dirs) {
       const loc = byRaw.get(fold(d.raw));
       if (!loc.fixed || !loc.exists) continue; // 可变目录不动；不存在的留给 GCC 照常忽略（-Wmissing-include-dirs 等诊断不变）
-      if (!needs.has(fold(loc.raw))) needs.set(fold(loc.raw), await needed(loc));
-      if (needs.get(fold(loc.raw))) continue;
+      const key = fold(loc.raw);
+      if (!needs.has(key)) needs.set(key, needed(loc));
+      if (needs.get(key)) continue;
       for (const it of d.items) it.dropped = true;
       dropped++;
     }
@@ -776,8 +783,15 @@ export async function searchPlan(cmd, opts = {}) {
     const mutable = [...usedLocations.values()];
     const before = presence(mutable.map((l) => l.list));
     const stale = async () => {
-      for (const [file, stamp] of watched) if (stampOf(await statOf(file)) !== stamp) return true;
-      return presence(await Promise.all(mutable.map((l) => (l.exists ? listDir(l.raw) : Promise.resolve(new Set()))))) !== before;
+      const watchedEntries = [...watched];
+      const [watchedStats, mutableLists] = await Promise.all([
+        Promise.all(watchedEntries.map(([file]) => statOf(file))),
+        Promise.all(mutable.map((l) => (l.exists ? listDir(l.raw) : Promise.resolve(new Set())))),
+      ]);
+      for (let i = 0; i < watchedEntries.length; i++) {
+        if (stampOf(watchedStats[i]) !== watchedEntries[i][1]) return true;
+      }
+      return presence(mutableLists) !== before;
     };
     return { argv: [cmd.argv[0], ...rendered], chain: chainLocs.length, dropped, stale };
   } finally {
