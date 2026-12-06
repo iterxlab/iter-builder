@@ -29,15 +29,23 @@ const SETTERS = {
 
 /* 数据进入模式：bit0 X 增、bit1 Y 增、bit2 先走 Y；到窗口边界回绕并进位到另一轴 */
 function step(r) {
-  const stepAxis = (axis, min, max, up) => {
-    r[axis] += up ? 1 : -1;
-    if (r[axis] >= min && r[axis] <= max) return false;
-    r[axis] = up ? min : max;
-    return true;
-  };
-  const xUp = Boolean(r.entry & 1); const yUp = Boolean(r.entry & 2);
-  if (r.entry & 4) { if (stepAxis('y', r.yMin, r.yMax, yUp)) stepAxis('x', r.xMin, r.xMax, xUp); return; }
-  if (stepAxis('x', r.xMin, r.xMax, xUp)) stepAxis('y', r.yMin, r.yMax, yUp);
+  const xUp = (r.entry & 1) !== 0;
+  const yUp = (r.entry & 2) !== 0;
+  if (r.entry & 4) {
+    r.y += yUp ? 1 : -1;
+    if (r.y < r.yMin || r.y > r.yMax) {
+      r.y = yUp ? r.yMin : r.yMax;
+      r.x += xUp ? 1 : -1;
+      if (r.x < r.xMin || r.x > r.xMax) r.x = xUp ? r.xMin : r.xMax;
+    }
+    return;
+  }
+  r.x += xUp ? 1 : -1;
+  if (r.x < r.xMin || r.x > r.xMax) {
+    r.x = xUp ? r.xMin : r.xMax;
+    r.y += yUp ? 1 : -1;
+    if (r.y < r.yMin || r.y > r.yMax) r.y = yUp ? r.yMin : r.yMax;
+  }
 }
 
 export const ssd1680 = {

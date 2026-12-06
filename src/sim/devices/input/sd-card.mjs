@@ -153,11 +153,17 @@ function crc7End(bytes) {
   return crc | 1;
 }
 
+const CRC16_TABLE = new Uint16Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i << 8;
+  for (let bit = 0; bit < 8; bit++) c = ((c << 1) ^ (c & 0x8000 ? 0x1021 : 0)) & 0xffff;
+  CRC16_TABLE[i] = c;
+}
+
 function crc16(bytes) {
   let crc = 0;
-  for (const b of bytes) {
-    crc ^= b << 8;
-    for (let bit = 0; bit < 8; bit++) crc = ((crc << 1) ^ (crc & 0x8000 ? 0x1021 : 0)) & 0xffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = ((crc << 8) ^ CRC16_TABLE[((crc >>> 8) ^ bytes[i]) & 0xff]) & 0xffff;
   }
   return crc;
 }
@@ -232,9 +238,29 @@ export const sdCard = {
       write = null;
       initialized = sdhc = appCmd = checkCrc = false;
     }
-    function dataPacket(data) {
+    const sectorPkt = new Uint8Array(SECTOR + 4);
+    function dataPacket(data, prefix = null) {
       const crc = crc16(data);
-      return [0xfe, ...data, crc >>> 8, crc & 0xff];
+      const len = data.length;
+      if (len === SECTOR) {
+        let off = 0;
+        if (prefix !== null) sectorPkt[off++] = prefix;
+        sectorPkt[off++] = 0xfe;
+        sectorPkt.set(data, off);
+        off += len;
+        sectorPkt[off++] = crc >>> 8;
+        sectorPkt[off++] = crc & 0xff;
+        return sectorPkt.subarray(0, off);
+      }
+      const out = new Uint8Array(len + 3 + (prefix !== null ? 1 : 0));
+      let off = 0;
+      if (prefix !== null) out[off++] = prefix;
+      out[off++] = 0xfe;
+      out.set(data, off);
+      off += len;
+      out[off++] = crc >>> 8;
+      out[off++] = crc & 0xff;
+      return out;
     }
     function illegal() { unmodeled++; queue([0x04]); }
     function command() {
@@ -264,13 +290,13 @@ export const sdCard = {
         case 12: readLba = null; queue([0xff, 0]); break;
         case 13: queue([0, 0]); break;
         case 16: queue([arg === SECTOR ? 0 : 0x40]); break;
-        case 9: case 10: queue([0, ...dataPacket(register(cmd, sdhc, total))]); break;
+        case 9: case 10: queue(dataPacket(register(cmd, sdhc, total), 0)); break;
         case 17: case 18: case 24: case 25: {
           const lba = sdhc ? arg : arg >>> 9;
           if (!initialized) { queue([1]); break; }
           if (lba >= total) { queue([0x40]); break; }
           if (cmd === 17) {
-            queue([0, ...dataPacket(disk.get(lba) ?? blank)]);
+            queue(dataPacket(disk.get(lba) ?? blank, 0));
             sectorsRead++;
           } else {
             queue([0]);

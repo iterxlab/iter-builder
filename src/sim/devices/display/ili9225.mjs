@@ -43,23 +43,26 @@ const freshRegs = () => ({
 });
 
 function advanceCursor(r) {
-  const hMin = Math.min(r.hsa, r.hea);
-  const hMax = Math.max(r.hsa, r.hea);
-  const vMin = Math.min(r.vsa, r.vea);
-  const vMax = Math.max(r.vsa, r.vea);
-  const hUp = Boolean(r.entryMode & 0x10);
-  const vUp = Boolean(r.entryMode & 0x20);
-  const vertical = Boolean(r.entryMode & 0x08);
-  const stepAxis = (key, min, max, up) => {
-    r[key] += up ? 1 : -1;
-    if (r[key] >= min && r[key] <= max) return false;
-    r[key] = up ? min : max;
-    return true;
-  };
-  if (vertical) {
-    if (stepAxis('acY', vMin, vMax, vUp)) stepAxis('acX', hMin, hMax, hUp);
-  } else if (stepAxis('acX', hMin, hMax, hUp)) {
-    stepAxis('acY', vMin, vMax, vUp);
+  const hMin = r.hsa < r.hea ? r.hsa : r.hea;
+  const hMax = r.hsa > r.hea ? r.hsa : r.hea;
+  const vMin = r.vsa < r.vea ? r.vsa : r.vea;
+  const vMax = r.vsa > r.vea ? r.vsa : r.vea;
+  const hUp = (r.entryMode & 0x10) !== 0;
+  const vUp = (r.entryMode & 0x20) !== 0;
+  if (r.entryMode & 0x08) {
+    r.acY += vUp ? 1 : -1;
+    if (r.acY < vMin || r.acY > vMax) {
+      r.acY = vUp ? vMin : vMax;
+      r.acX += hUp ? 1 : -1;
+      if (r.acX < hMin || r.acX > hMax) r.acX = hUp ? hMin : hMax;
+    }
+  } else {
+    r.acX += hUp ? 1 : -1;
+    if (r.acX < hMin || r.acX > hMax) {
+      r.acX = hUp ? hMin : hMax;
+      r.acY += vUp ? 1 : -1;
+      if (r.acY < vMin || r.acY > vMax) r.acY = vUp ? vMin : vMax;
+    }
   }
 }
 
@@ -165,12 +168,18 @@ export const ili9225 = {
           bytes = new Uint8Array(width * height * 2);
           for (let y = 0; y < height; y++) {
             const srcY = flipY ? RAM_H - 1 - (y + yOffset) : y + yOffset;
-            for (let x = 0; x < width; x++) {
-              const srcX = flipX ? RAM_W - 1 - (x + xOffset) : x + xOffset;
-              const from = (srcY * RAM_W + srcX) * 2;
-              const to = (y * width + x) * 2;
-              bytes[to] = ram[from];
-              bytes[to + 1] = ram[from + 1];
+            const toRow = y * width * 2;
+            if (!flipX) {
+              const fromRow = (srcY * RAM_W + xOffset) * 2;
+              bytes.set(ram.subarray(fromRow, fromRow + width * 2), toRow);
+            } else {
+              for (let x = 0; x < width; x++) {
+                const srcX = RAM_W - 1 - (x + xOffset);
+                const from = (srcY * RAM_W + srcX) * 2;
+                const to = toRow + x * 2;
+                bytes[to] = ram[from];
+                bytes[to + 1] = ram[from + 1];
+              }
             }
           }
         }
