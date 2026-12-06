@@ -1,160 +1,210 @@
 /**
- * [INPUT]: 依赖各设备定义（手写模型、./described 描述文件设备、./phase2-spi-companions、./display/phase2-displays、./input/touch、./net/{w5500,enc28j60,phase3-net}、./uart/described、./phase3-physical 与 ./phase3-ic-pack）。
- * [OUTPUT]: DEVICE_TYPES（260 种 type → 定义）、describeDevices({descriptor?, uartDescriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
- * [POS]: sim/devices 的注册表；设备增删只改这张表，世界层与 CLI 不感知具体类型。
+ * [INPUT]: 依赖 ../clocks 的 CLOCKS 与各设备定义模块（120 个模块、260 种设备按首次按需懒加载，不提前解析未用到的设备模型）。
+ * [OUTPUT]: DEVICE_TYPES（260 种 type → 定义的按需懒加载 Map）、describeDevices({descriptor?, uartDescriptor?})（带语义版本的机器可读目录）、deviceSetParams（解析动作规格）。
+ * [POS]: sim/devices 的注册表；按 type 查件（loadCircuit / createWorld）只加载电路实际用到的设备模块；全量枚举（describeDevices / simCapabilities）按固定顺序补齐并校验全部 260 种设备。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+import { createRequire } from 'node:module';
 import { CLOCKS } from '../clocks.mjs';
-import { audioAmp } from './audio/amp.mjs';
-import { i2sAmp, i2sMic } from './audio/i2s.mjs';
-import { speaker } from './audio/speaker.mjs';
-import { MORE_DESCRIBED, bh1750, i2cSensor, sht3x, tmp102 } from './described/index.mjs';
-import { PHASE2_SPI_COMPANIONS, spiSensor } from './phase2-spi-companions.mjs';
-import { PHASE2_DISPLAYS } from './display/phase2-displays.mjs';
-import { TOUCH_DEVICES } from './input/touch.mjs';
-import { enc28j60 } from './net/enc28j60.mjs';
-import { w5500 } from './net/w5500.mjs';
-import { PHASE2_UART_DEVICES } from './uart/described/index.mjs';
-import { PHASE3_PHYSICAL_DEVICES } from './phase3-physical.mjs';
-import { PHASE3_NET_DEVICES } from './net/phase3-net.mjs';
-import { PHASE3_IC_PACK_DEVICES } from './phase3-ic-pack.mjs';
-import { ads1118 } from './described/ads1118.mjs';
-import { ads1256 } from './described/ads1256.mjs';
-import { adxl362 } from './described/adxl362.mjs';
-import { bmp580Spi } from './described/bmp580.mjs';
-import { ccs811 } from './described/ccs811.mjs';
-import { l3g4200dSpi } from './described/l3g4200d.mjs';
-import { lps25hSpi } from './described/lps25h.mjs';
-import { max30100 } from './described/max30100.mjs';
-import { gc9a01, ili9341, ili9488, st7735, st7735s, st7789 } from './display/dcs.mjs';
-import { hd44780, hd44780I2c } from './display/hd44780.mjs';
-import { ht1621b } from './display/ht1621b.mjs';
-import { ili9486 } from './display/ili9486.mjs';
-import { max7219 } from './display/max7219.mjs';
-import { sh1106, sh1106Spi, ssd1306, ssd1306Spi, ssd1309, ssd1309Spi, ssd1315, ssd1315Spi } from './display/ssd1306.mjs';
-import { ssd1680 } from './display/ssd1680.mjs';
-import { tm1637 } from './display/tm1637.mjs';
-import { tm1650 } from './display/tm1650.mjs';
-import { aht } from './input/aht.mjs';
-import { am2320 } from './input/am2320.mjs';
-import { analog } from './input/analog.mjs';
-import { as5600 } from './input/as5600.mjs';
-import { at24cxx } from './input/at24cxx.mjs';
-import { bme680, bme680Spi, bme688, bme688Spi } from './input/bme680.mjs';
-import { bmp180 } from './input/bmp180.mjs';
-import { bmp388 } from './input/bmp388.mjs';
-import { bme280, bme280Spi, bmp280, bmp280Spi } from './input/bmx280.mjs';
-import { button } from './input/button.mjs';
-import { ds18b20 } from './input/ds18b20.mjs';
-import { ds3231 } from './input/ds3231.mjs';
-import { ens160 } from './input/ens160.mjs';
-import { rotaryEncoder } from './input/encoder.mjs';
-import { gnss } from './input/gnss.mjs';
-import { hmc5883l } from './input/hmc5883l.mjs';
-import { hx710a, hx710b, hx711 } from './input/hx711.mjs';
-import { i2cMonitor, i2cRegs } from './input/i2c.mjs';
-import { ina219, ina226, ina231 } from './input/ina2xx.mjs';
-import { keypad } from './input/keypad.mjs';
-import { lis3dh, sc7a20 } from './input/lis3dh.mjs';
-import { lm75, lm75a, lm75b, tmp75, tmp275 } from './input/lm75.mjs';
-import { max30102, max30105 } from './input/max30102.mjs';
-import { max31855 } from './input/max31855.mjs';
-import { max6675 } from './input/max6675.mjs';
-import { irReceiver } from './input/ir-receiver.mjs';
-import { rfReceiver } from './input/rf-receiver.mjs';
-import { irTransmitter, rfTransmitter } from './output/ook.mjs';
-import { ld2410 } from './input/ld2410.mjs';
-import { ld2450 } from './input/ld2450.mjs';
-import { mfrc522 } from './input/mfrc522.mjs';
-import { paj7620 } from './input/paj7620.mjs';
-import { pn532 } from './input/pn532.mjs';
-import { jqDyPlayer } from './audio/aa-player.mjs';
-import { dfplayerMini, yx5300 } from './audio/dfplayer.mjs';
-import { syn6288 } from './audio/syn6288.mjs';
-import { triggerPlayer } from './audio/trigger-player.mjs';
-import { wm8960 } from './audio/wm8960.mjs';
-import { mhz19 } from './input/mhz19.mjs';
-import { winsenGas } from './input/winsen.mjs';
-import { mpu6050, mpu6500, mpu9250, icm20689 } from './input/mpu6050.mjs';
-import { mt6701, mt6701Ssi } from './input/mt6701.mjs';
-import { pms3003, pms5003, pms5003st, pms7003 } from './input/pmsx003.mjs';
-import { qmc5883l } from './input/qmc5883l.mjs';
-import { ds1307 } from './input/rtc.mjs';
-import { scd30 } from './input/scd30.mjs';
-import { scd40, scd41 } from './input/scd4x.mjs';
-import { sdCard } from './input/sd-card.mjs';
-import { spiMonitor } from './input/spi.mjs';
-import { busGate } from './output/bus-gate.mjs';
-import { digitalSensor, pir, touchKey } from './input/digital-sensor.mjs';
-import { dht, hcsr04 } from './input/sensors.mjs';
-import { sgp30 } from './input/sgp30.mjs';
-import { tcs3200 } from './input/tcs3200.mjs';
-import { tcs34725 } from './input/tcs34725.mjs';
-import { tsl2561 } from './input/tsl2561.mjs';
-import { ap3216c } from './input/ap3216c.mjs';
-import { apds9900, apds9930 } from './input/apds99x0.mjs';
-import { tsl2591 } from './input/tsl2591.mjs';
-import { uartPeer } from './input/uart-peer.mjs';
-import { vc0706 } from './input/vc0706.mjs';
-import { vl53l0x } from './input/vl53l0x.mjs';
-import { vl53l1x } from './input/vl53l1x.mjs';
-import { vl6180x } from './input/vl6180x.mjs';
-import { w25qxx } from './input/w25qxx.mjs';
-import { atModem } from './uart/at-modem.mjs';
-import { espAt } from './uart/esp-at.mjs';
-import { serialHmi } from './uart/serial-hmi.mjs';
-import { rs232, rs485 } from './uart/transceiver.mjs';
-import { fingerprint } from './uart/fingerprint.mjs';
-import { uartBridge } from './uart/uart-bridge.mjs';
-import { uartEvent } from './uart/uart-event.mjs';
-import { bleCentral } from './net/ble.mjs';
-import { blePeripheral } from './net/ble-peripheral.mjs';
-import { mcp2515 } from './net/mcp2515.mjs';
-import { nrf24l01 } from './net/nrf24l01.mjs';
-import { wifiAp } from './net/wifi.mjs';
-import { wifiClient } from './net/wifi-client.mjs';
-import { ad9833 } from './output/ad9833.mjs';
-import { buffer } from './output/buffer.mjs';
-import { dcMotor } from './output/dc-motor.mjs';
-import { hc595 } from './output/hc595.mjs';
-import { led, servo } from './output/led.mjs';
-import { lowSideSwitch } from './output/low-side-switch.mjs';
-import { hBridge } from './output/motor.mjs';
-import { stepperDriver } from './output/stepper.mjs';
-import { switchActuator } from './output/switch-actuator.mjs';
-import { timingRelay } from './output/timing-relay.mjs';
-import { uln2003Stepper } from './output/uln2003.mjs';
-import { ws2812 } from './output/ws2812.mjs';
 
-const ALL = [
-  button, analog, digitalSensor, touchKey, pir, keypad, rotaryEncoder, ...TOUCH_DEVICES, dht, hcsr04, hx711, hx710a, hx710b, tcs3200, tcs34725, tsl2561, ap3216c, apds9900, apds9930, as5600, at24cxx, mt6701, mt6701Ssi, i2cRegs, i2cMonitor, spiMonitor, i2cSensor, spiSensor,
-  sht3x, aht, am2320, ds18b20, lm75, lm75a, lm75b, tmp75, tmp275, tmp102, bmp180, bmp388, bmp280, bme280, bmp280Spi, bme280Spi, bme680, bme680Spi, bme688, bme688Spi, bmp580Spi, lps25hSpi,
-  scd30, scd40, scd41, sgp30, ens160, ccs811, bh1750, tsl2591, vl53l0x, vl53l1x, vl6180x, ina219, ina226, ina231, ds1307, ds3231, max30100, max30102, max30105,
-  lis3dh, sc7a20, mpu6050, mpu6500, mpu9250, icm20689, adxl362, l3g4200dSpi, hmc5883l, qmc5883l,
-  ...MORE_DESCRIBED,
-  ...PHASE2_SPI_COMPANIONS,
-  ads1118, ads1256, vc0706, gnss, mhz19, winsenGas, pms5003, pms7003, pms3003, pms5003st, ld2410, ld2450, irReceiver, rfReceiver, uartPeer, mfrc522, pn532, paj7620, max6675, max31855, w25qxx, sdCard,
-  led, servo, ws2812, hc595, buffer, busGate, hBridge, dcMotor, lowSideSwitch, stepperDriver, uln2003Stepper, switchActuator, timingRelay, rfTransmitter, irTransmitter, ad9833,
-  ssd1306, ssd1306Spi, ssd1315, ssd1315Spi, ssd1309, ssd1309Spi, sh1106, sh1106Spi, st7789, ili9341, st7735, st7735s, gc9a01, ili9486, ili9488, max7219, tm1637, tm1650, ssd1680, hd44780, hd44780I2c, ht1621b,
-  ...PHASE2_DISPLAYS,
-  speaker, i2sAmp, i2sMic, audioAmp, wm8960, dfplayerMini, yx5300, jqDyPlayer, triggerPlayer, syn6288,
-  wifiAp, wifiClient, bleCentral, blePeripheral, mcp2515, nrf24l01, w5500, enc28j60,
-  atModem, espAt, serialHmi, rs485, rs232, uartBridge, uartEvent, fingerprint, ...PHASE2_UART_DEVICES,
-  ...PHASE3_PHYSICAL_DEVICES, ...PHASE3_NET_DEVICES, ...PHASE3_IC_PACK_DEVICES,
+const req = createRequire(import.meta.url);
+
+/** [moduleSpecifier, exportNames, deviceTypes] — 按需加载单个设备模块，避免电路仿真时一口气解析全部 120 个文件。 */
+const DEVICE_MODULES = [
+  ["./audio/amp.mjs", ["audioAmp"], ["audio-amp"]],
+  ["./audio/i2s.mjs", ["i2sAmp","i2sMic"], ["i2s-amp","i2s-mic"]],
+  ["./audio/speaker.mjs", ["speaker"], ["speaker"]],
+  ["./described/index.mjs", ["MORE_DESCRIBED","bh1750","i2cSensor","sht3x","tmp102"], ["pcf8574","mcp23017","pca9685","mcp4725","sht4x","sht2x","htu21d","hdc1080","ads1115","ads1015","ina3221","adxl345","adxl345-spi","sgp40","max31865","mcp9808","shtc3","max17043","max17044","ms5611","ms5803-01ba","ms5803-14ba","ms5837-30ba","ms5837-02ba","lsm6ds3","lsm6ds3-spi","lsm6dso","lsm6dso-spi","l3g4200d","mma8451","mma8452","veml7700","opt3001","opt3002","max31856","mcp9600","mpl3115a2","bmp580","lps25h","lps35hw","lps35hw-spi","xl9535","xl9555","htu31d","qmc5883p","ak09911","amg8833","bma400","itg3205","icm20602","icm20602-spi","adxl346","adxl346-spi","lsm303dlhc-accel","lsm303dlhc-mag","mt6816","ad7793","nsht30","icm20948","icm20948-spi","bh1750","i2c-sensor","sht3x","tmp102"]],
+  ["./phase2-spi-companions.mjs", ["PHASE2_SPI_COMPANIONS","spiSensor"], ["bmp388-spi","ens160-spi","lis3dh-spi","mpu6500-spi","ms5611-spi","spi-sensor"]],
+  ["./display/phase2-displays.mjs", ["PHASE2_DISPLAYS"], ["st7796s","ili9225","ssd1327","ssd1327-spi","ssd1331","ssd1322","ch1115","ch1115-spi","uc8151","jd79667","st7920","uc1701"]],
+  ["./input/touch.mjs", ["TOUCH_DEVICES"], ["xpt2046","ft6236","gt911"]],
+  ["./net/enc28j60.mjs", ["enc28j60"], ["enc28j60"]],
+  ["./net/w5500.mjs", ["w5500"], ["w5500"]],
+  ["./uart/described/index.mjs", ["PHASE2_UART_DEVICES"], ["uart-sensor","modbus-meter","ndir-gas","mmwave-radar","dy-player"]],
+  ["./phase3-physical.mjs", ["PHASE3_PHYSICAL_DEVICES"], ["opto-coupler","analog-conditioner"]],
+  ["./net/phase3-net.mjs", ["PHASE3_NET_DEVICES"], ["can-transceiver","sx127x"]],
+  ["./phase3-ic-pack.mjs", ["PHASE3_IC_PACK_DEVICES"], ["tca9548a","hc165","mcp3008","pcf8591","hlw8012","bl0942","ht16k33"]],
+  ["./described/ads1118.mjs", ["ads1118"], ["ads1118"]],
+  ["./described/ads1256.mjs", ["ads1256"], ["ads1256"]],
+  ["./described/adxl362.mjs", ["adxl362"], ["adxl362"]],
+  ["./described/bmp580.mjs", ["bmp580Spi"], ["bmp580-spi"]],
+  ["./described/ccs811.mjs", ["ccs811"], ["ccs811"]],
+  ["./described/l3g4200d.mjs", ["l3g4200dSpi"], ["l3g4200d-spi"]],
+  ["./described/lps25h.mjs", ["lps25hSpi"], ["lps25h-spi"]],
+  ["./described/max30100.mjs", ["max30100"], ["max30100"]],
+  ["./display/dcs.mjs", ["gc9a01","ili9341","ili9488","st7735","st7735s","st7789"], ["gc9a01","ili9341","ili9488","st7735","st7735s","st7789"]],
+  ["./display/hd44780.mjs", ["hd44780","hd44780I2c"], ["hd44780","hd44780-i2c"]],
+  ["./display/ht1621b.mjs", ["ht1621b"], ["ht1621b"]],
+  ["./display/ili9486.mjs", ["ili9486"], ["ili9486"]],
+  ["./display/max7219.mjs", ["max7219"], ["max7219"]],
+  ["./display/ssd1306.mjs", ["sh1106","sh1106Spi","ssd1306","ssd1306Spi","ssd1309","ssd1309Spi","ssd1315","ssd1315Spi"], ["sh1106","sh1106-spi","ssd1306","ssd1306-spi","ssd1309","ssd1309-spi","ssd1315","ssd1315-spi"]],
+  ["./display/ssd1680.mjs", ["ssd1680"], ["ssd1680"]],
+  ["./display/tm1637.mjs", ["tm1637"], ["tm1637"]],
+  ["./display/tm1650.mjs", ["tm1650"], ["tm1650"]],
+  ["./input/aht.mjs", ["aht"], ["aht"]],
+  ["./input/am2320.mjs", ["am2320"], ["am2320"]],
+  ["./input/analog.mjs", ["analog"], ["analog"]],
+  ["./input/as5600.mjs", ["as5600"], ["as5600"]],
+  ["./input/at24cxx.mjs", ["at24cxx"], ["at24cxx"]],
+  ["./input/bme680.mjs", ["bme680","bme680Spi","bme688","bme688Spi"], ["bme680","bme680-spi","bme688","bme688-spi"]],
+  ["./input/bmp180.mjs", ["bmp180"], ["bmp180"]],
+  ["./input/bmp388.mjs", ["bmp388"], ["bmp388"]],
+  ["./input/bmx280.mjs", ["bme280","bme280Spi","bmp280","bmp280Spi"], ["bme280","bme280-spi","bmp280","bmp280-spi"]],
+  ["./input/button.mjs", ["button"], ["button"]],
+  ["./input/ds18b20.mjs", ["ds18b20"], ["ds18b20"]],
+  ["./input/ds3231.mjs", ["ds3231"], ["ds3231"]],
+  ["./input/ens160.mjs", ["ens160"], ["ens160"]],
+  ["./input/encoder.mjs", ["rotaryEncoder"], ["rotary-encoder"]],
+  ["./input/gnss.mjs", ["gnss"], ["gnss"]],
+  ["./input/hmc5883l.mjs", ["hmc5883l"], ["hmc5883l"]],
+  ["./input/hx711.mjs", ["hx710a","hx710b","hx711"], ["hx710a","hx710b","hx711"]],
+  ["./input/i2c.mjs", ["i2cMonitor","i2cRegs"], ["i2c-monitor","i2c-regs"]],
+  ["./input/ina2xx.mjs", ["ina219","ina226","ina231"], ["ina219","ina226","ina231"]],
+  ["./input/keypad.mjs", ["keypad"], ["keypad"]],
+  ["./input/lis3dh.mjs", ["lis3dh","sc7a20"], ["lis3dh","sc7a20"]],
+  ["./input/lm75.mjs", ["lm75","lm75a","lm75b","tmp75","tmp275"], ["lm75","lm75a","lm75b","tmp75","tmp275"]],
+  ["./input/max30102.mjs", ["max30102","max30105"], ["max30102","max30105"]],
+  ["./input/max31855.mjs", ["max31855"], ["max31855"]],
+  ["./input/max6675.mjs", ["max6675"], ["max6675"]],
+  ["./input/ir-receiver.mjs", ["irReceiver"], ["ir-receiver"]],
+  ["./input/rf-receiver.mjs", ["rfReceiver"], ["rf-receiver"]],
+  ["./output/ook.mjs", ["irTransmitter","rfTransmitter"], ["ir-transmitter","rf-transmitter"]],
+  ["./input/ld2410.mjs", ["ld2410"], ["ld2410"]],
+  ["./input/ld2450.mjs", ["ld2450"], ["ld2450"]],
+  ["./input/mfrc522.mjs", ["mfrc522"], ["mfrc522"]],
+  ["./input/paj7620.mjs", ["paj7620"], ["paj7620"]],
+  ["./input/pn532.mjs", ["pn532"], ["pn532"]],
+  ["./audio/aa-player.mjs", ["jqDyPlayer"], ["jq-dy-player"]],
+  ["./audio/dfplayer.mjs", ["dfplayerMini","yx5300"], ["dfplayer-mini","yx5300"]],
+  ["./audio/syn6288.mjs", ["syn6288"], ["syn6288"]],
+  ["./audio/trigger-player.mjs", ["triggerPlayer"], ["trigger-player"]],
+  ["./audio/wm8960.mjs", ["wm8960"], ["wm8960"]],
+  ["./input/mhz19.mjs", ["mhz19"], ["mhz19"]],
+  ["./input/winsen.mjs", ["winsenGas"], ["winsen-gas"]],
+  ["./input/mpu6050.mjs", ["mpu6050","mpu6500","mpu9250","icm20689"], ["mpu6050","mpu6500","mpu9250","icm20689"]],
+  ["./input/mt6701.mjs", ["mt6701","mt6701Ssi"], ["mt6701","mt6701-ssi"]],
+  ["./input/pmsx003.mjs", ["pms3003","pms5003","pms5003st","pms7003"], ["pms3003","pms5003","pms5003st","pms7003"]],
+  ["./input/qmc5883l.mjs", ["qmc5883l"], ["qmc5883l"]],
+  ["./input/rtc.mjs", ["ds1307"], ["ds1307"]],
+  ["./input/scd30.mjs", ["scd30"], ["scd30"]],
+  ["./input/scd4x.mjs", ["scd40","scd41"], ["scd40","scd41"]],
+  ["./input/sd-card.mjs", ["sdCard"], ["sd-card"]],
+  ["./input/spi.mjs", ["spiMonitor"], ["spi-monitor"]],
+  ["./output/bus-gate.mjs", ["busGate"], ["bus-gate"]],
+  ["./input/digital-sensor.mjs", ["digitalSensor","pir","touchKey"], ["digital-sensor","pir","touch-key"]],
+  ["./input/sensors.mjs", ["dht","hcsr04"], ["dht","hcsr04"]],
+  ["./input/sgp30.mjs", ["sgp30"], ["sgp30"]],
+  ["./input/tcs3200.mjs", ["tcs3200"], ["tcs3200"]],
+  ["./input/tcs34725.mjs", ["tcs34725"], ["tcs34725"]],
+  ["./input/tsl2561.mjs", ["tsl2561"], ["tsl2561"]],
+  ["./input/ap3216c.mjs", ["ap3216c"], ["ap3216c"]],
+  ["./input/apds99x0.mjs", ["apds9900","apds9930"], ["apds9900","apds9930"]],
+  ["./input/tsl2591.mjs", ["tsl2591"], ["tsl2591"]],
+  ["./input/uart-peer.mjs", ["uartPeer"], ["uart-peer"]],
+  ["./input/vc0706.mjs", ["vc0706"], ["vc0706"]],
+  ["./input/vl53l0x.mjs", ["vl53l0x"], ["vl53l0x"]],
+  ["./input/vl53l1x.mjs", ["vl53l1x"], ["vl53l1x"]],
+  ["./input/vl6180x.mjs", ["vl6180x"], ["vl6180x"]],
+  ["./input/w25qxx.mjs", ["w25qxx"], ["w25qxx"]],
+  ["./uart/at-modem.mjs", ["atModem"], ["at-modem"]],
+  ["./uart/esp-at.mjs", ["espAt"], ["esp-at"]],
+  ["./uart/serial-hmi.mjs", ["serialHmi"], ["serial-hmi"]],
+  ["./uart/transceiver.mjs", ["rs232","rs485"], ["rs232","rs485"]],
+  ["./uart/fingerprint.mjs", ["fingerprint"], ["fingerprint"]],
+  ["./uart/uart-bridge.mjs", ["uartBridge"], ["uart-bridge"]],
+  ["./uart/uart-event.mjs", ["uartEvent"], ["uart-event"]],
+  ["./net/ble.mjs", ["bleCentral"], ["ble-central"]],
+  ["./net/ble-peripheral.mjs", ["blePeripheral"], ["ble-peripheral"]],
+  ["./net/mcp2515.mjs", ["mcp2515"], ["mcp2515"]],
+  ["./net/nrf24l01.mjs", ["nrf24l01"], ["nrf24l01"]],
+  ["./net/wifi.mjs", ["wifiAp"], ["wifi-ap"]],
+  ["./net/wifi-client.mjs", ["wifiClient"], ["wifi-client"]],
+  ["./output/ad9833.mjs", ["ad9833"], ["ad9833"]],
+  ["./output/buffer.mjs", ["buffer"], ["buffer"]],
+  ["./output/dc-motor.mjs", ["dcMotor"], ["dc-motor"]],
+  ["./output/hc595.mjs", ["hc595"], ["74hc595"]],
+  ["./output/led.mjs", ["led","servo"], ["led","servo"]],
+  ["./output/low-side-switch.mjs", ["lowSideSwitch"], ["low-side-switch"]],
+  ["./output/motor.mjs", ["hBridge"], ["h-bridge"]],
+  ["./output/stepper.mjs", ["stepperDriver"], ["stepper-driver"]],
+  ["./output/switch-actuator.mjs", ["switchActuator"], ["switch-actuator"]],
+  ["./output/timing-relay.mjs", ["timingRelay"], ["timing-relay"]],
+  ["./output/uln2003.mjs", ["uln2003Stepper"], ["uln2003-stepper"]],
+  ["./output/ws2812.mjs", ["ws2812"], ["ws2812"]],
 ];
+
+/** 保持 describeDevices / 全量遍历与原 ALL 声明次序完全一致。 */
+const DEVICE_ORDER = ["button","analog","digital-sensor","touch-key","pir","keypad","rotary-encoder","xpt2046","ft6236","gt911","dht","hcsr04","hx711","hx710a","hx710b","tcs3200","tcs34725","tsl2561","ap3216c","apds9900","apds9930","as5600","at24cxx","mt6701","mt6701-ssi","i2c-regs","i2c-monitor","spi-monitor","i2c-sensor","spi-sensor","sht3x","aht","am2320","ds18b20","lm75","lm75a","lm75b","tmp75","tmp275","tmp102","bmp180","bmp388","bmp280","bme280","bmp280-spi","bme280-spi","bme680","bme680-spi","bme688","bme688-spi","bmp580-spi","lps25h-spi","scd30","scd40","scd41","sgp30","ens160","ccs811","bh1750","tsl2591","vl53l0x","vl53l1x","vl6180x","ina219","ina226","ina231","ds1307","ds3231","max30100","max30102","max30105","lis3dh","sc7a20","mpu6050","mpu6500","mpu9250","icm20689","adxl362","l3g4200d-spi","hmc5883l","qmc5883l","pcf8574","mcp23017","pca9685","mcp4725","sht4x","sht2x","htu21d","hdc1080","ads1115","ads1015","ina3221","adxl345","adxl345-spi","sgp40","max31865","mcp9808","shtc3","max17043","max17044","ms5611","ms5803-01ba","ms5803-14ba","ms5837-30ba","ms5837-02ba","lsm6ds3","lsm6ds3-spi","lsm6dso","lsm6dso-spi","l3g4200d","mma8451","mma8452","veml7700","opt3001","opt3002","max31856","mcp9600","mpl3115a2","bmp580","lps25h","lps35hw","lps35hw-spi","xl9535","xl9555","htu31d","qmc5883p","ak09911","amg8833","bma400","itg3205","icm20602","icm20602-spi","adxl346","adxl346-spi","lsm303dlhc-accel","lsm303dlhc-mag","mt6816","ad7793","nsht30","icm20948","icm20948-spi","bmp388-spi","ens160-spi","lis3dh-spi","mpu6500-spi","ms5611-spi","ads1118","ads1256","vc0706","gnss","mhz19","winsen-gas","pms5003","pms7003","pms3003","pms5003st","ld2410","ld2450","ir-receiver","rf-receiver","uart-peer","mfrc522","pn532","paj7620","max6675","max31855","w25qxx","sd-card","led","servo","ws2812","74hc595","buffer","bus-gate","h-bridge","dc-motor","low-side-switch","stepper-driver","uln2003-stepper","switch-actuator","timing-relay","rf-transmitter","ir-transmitter","ad9833","ssd1306","ssd1306-spi","ssd1315","ssd1315-spi","ssd1309","ssd1309-spi","sh1106","sh1106-spi","st7789","ili9341","st7735","st7735s","gc9a01","ili9486","ili9488","max7219","tm1637","tm1650","ssd1680","hd44780","hd44780-i2c","ht1621b","st7796s","ili9225","ssd1327","ssd1327-spi","ssd1331","ssd1322","ch1115","ch1115-spi","uc8151","jd79667","st7920","uc1701","speaker","i2s-amp","i2s-mic","audio-amp","wm8960","dfplayer-mini","yx5300","jq-dy-player","trigger-player","syn6288","wifi-ap","wifi-client","ble-central","ble-peripheral","mcp2515","nrf24l01","w5500","enc28j60","at-modem","esp-at","serial-hmi","rs485","rs232","uart-bridge","uart-event","fingerprint","uart-sensor","modbus-meter","ndir-gas","mmwave-radar","dy-player","opto-coupler","analog-conditioner","can-transceiver","sx127x","tca9548a","hc165","mcp3008","pcf8591","hlw8012","bl0942","ht16k33"];
+
+const ENTRY_BY_TYPE = new Map();
+for (const entry of DEVICE_MODULES) {
+  for (const type of entry[2]) ENTRY_BY_TYPE.set(type, entry);
+}
+
+const loadedModules = new Set();
+let allLoaded = false;
 
 /* 动作参数合同：set 由 setParams 校验，其余每个动作必须在 validate 里声明参数校验（不读参数的写 noArgs），
    否则坏参数会一路进到设备模型里才出错；缺声明是定义错误，加载即失败 */
-for (const d of ALL) {
+function validateDevice(d) {
   for (const action of d.actions ?? []) {
-    if (action !== 'set' && typeof d.validate?.[action] !== 'function') throw new Error(`device type ${d.type}: action "${action}" declares no argument check (validate.${action}; use noArgs from define.mjs when it reads none)`);
+    if (action !== 'set' && typeof d.validate?.[action] !== 'function') {
+      throw new Error(`device type ${d.type}: action "${action}" declares no argument check (validate.${action}; use noArgs from define.mjs when it reads none)`);
+    }
   }
   for (const action of Object.keys(d.files ?? {})) {
-    if (!(d.actions ?? []).includes(action)) throw new Error(`device type ${d.type}: files names action "${action}" that the device does not declare`);
+    if (!(d.actions ?? []).includes(action)) {
+      throw new Error(`device type ${d.type}: files names action "${action}" that the device does not declare`);
+    }
   }
 }
 
-export const DEVICE_TYPES = new Map(ALL.map((d) => [d.type, d]));
+class LazyDeviceMap extends Map {
+  #loadModule(entry) {
+    const [spec, names] = entry;
+    if (loadedModules.has(spec)) return;
+    loadedModules.add(spec);
+    const mod = req(spec);
+    for (const name of names) {
+      const val = mod[name];
+      const list = Array.isArray(val) ? val : [val];
+      for (const d of list) {
+        validateDevice(d);
+        if (!super.has(d.type)) super.set(d.type, d);
+      }
+    }
+  }
+
+  #ensureType(type) {
+    if (super.has(type) || allLoaded) return;
+    const entry = ENTRY_BY_TYPE.get(type);
+    if (entry) this.#loadModule(entry);
+  }
+
+  #ensureAll() {
+    if (allLoaded) return;
+    for (const entry of DEVICE_MODULES) this.#loadModule(entry);
+    // Reorder builtin entries to match DEVICE_ORDER while preserving any custom test entries appended via .set()
+    const extras = [];
+    for (const [k, v] of super.entries()) if (!ENTRY_BY_TYPE.has(k)) extras.push([k, v]);
+    const snapshot = new Map(super.entries());
+    super.clear();
+    for (const type of DEVICE_ORDER) if (snapshot.has(type)) super.set(type, snapshot.get(type));
+    for (const [k, v] of extras) super.set(k, v);
+    allLoaded = true;
+  }
+
+  has(type) { this.#ensureType(type); return super.has(type); }
+  get(type) { this.#ensureType(type); return super.get(type); }
+  get size() { this.#ensureAll(); return super.size; }
+  keys() { this.#ensureAll(); return super.keys(); }
+  values() { this.#ensureAll(); return super.values(); }
+  entries() { this.#ensureAll(); return super.entries(); }
+  forEach(cb, thisArg) { this.#ensureAll(); return super.forEach(cb, thisArg); }
+  [Symbol.iterator]() { this.#ensureAll(); return super[Symbol.iterator](); }
+}
+
+export const DEVICE_TYPES = new LazyDeviceMap();
 
 const describeParam = (spec) => ({
   ...(spec.required ? { required: true } : { default: spec.default }),
@@ -182,7 +232,7 @@ function describeActionArgs(definition) {
   return entries.length ? { actionArgs: Object.fromEntries(entries) } : {};
 }
 
-export const describeDevices = (options) => structuredClone(ALL.map((d) => ({
+export const describeDevices = (options) => structuredClone([...DEVICE_TYPES.values()].map((d) => ({
   schema: 'iterb.device-description/1',
   type: d.type,
   chips: d.chips ?? [],

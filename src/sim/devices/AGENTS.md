@@ -19,7 +19,7 @@
 > L2 | 父级: ../AGENTS.md
 
 成员清单
-index.mjs: 注册表 DEVICE_TYPES（加载时检查 set 以外的每个动作都声明了 validate） 与带语义版本的机器可读目录 describeDevices({descriptor?})；设备增删只改这张表。条目的 chips 是逐条对照规格书后由该模型覆盖的芯片型号（宿主按型号映射），不按名字相似声明。
+index.mjs: 按需懒加载注册表 DEVICE_TYPES（120 个模块、260 种设备，按 type 查件仅加载单个对应模块并校验 set 以外动作的 validate，全量遍历与 describeDevices 按固定次序补齐全部 260 种设备）与带语义版本的机器可读目录 describeDevices({descriptor?})；设备增删只改这张表。条目的 chips 是逐条对照规格书后由该模型覆盖的芯片型号（宿主按型号映射），不按名字相似声明。
 define.mjs: 参数规格（int/num/oneOf/flag/address/any/text/orModel）、动作参数（actionArgs/actionValues/listOf/noArgs，JSON_TYPE 与 set 共用）、按参数覆盖多组型号的 chips + chipsBy（chipsByParam）、set 参数与状态观测声明（input/inputs/observe/observeInputs）、发布输出声明（publishes/publishedData，publisher 生成去重的 publish()），以及共用原语（dcSpi、playLevels）。
 phase2-spi-companions.mjs: Phase 2B 手写伴生 SPI 汇总出口；导出 PHASE2_SPI_COMPANIONS（bmp388Spi、ens160Spi、lis3dhSpi、mpu6500Spi、ms5611Spi）与 spiSensor，供 index.mjs 统一接入。
 reply.mjs: 请求-应答型 UART 器件共用的应答时刻规则 replyPort（端口安静一个字符时间后应答；io.uart(...).hostSending() 给出 MCU 正在发的字节），at-modem、esp-at、serial-hmi、uart-bridge、ld2410、ld2450、mhz19、winsen、pmsx003、dfplayer、aa-player、syn6288、vc0706 都经它应答；手册没给应答时延的器件不再各自取 1 ms 常数（HOST_CONTRACT §12.1）。

@@ -46,7 +46,6 @@ import { ensureReferencedTools, resolveBoard } from '../arduino/context.mjs';
 import { formatFqbn, parseFqbn } from '../arduino/platform.mjs';
 import { readBoardPins } from '../arduino/variant-pins.mjs';
 import { menuOptions, splitQuoted } from '../arduino/properties.mjs';
-import { buildCmake } from '../build/cmake/index.mjs';
 import { BUILD_IDENTITY_SCHEMA, build, buildIdentity } from '../build/index.mjs';
 import { buildProgress } from '../build/progress.mjs';
 import { loadSketch, sketchSourcesDigest } from '../arduino/sketch.mjs';
@@ -54,13 +53,7 @@ import { ensureTool } from '../store/install.mjs';
 import { useBuildDir } from '../store/gc.mjs';
 import { parseDuration } from '../device/monitor.mjs';
 import { simClock } from './simtime.mjs';
-import { AVR_MCUS, avrCaps, runAvr } from './engines/avr.mjs';
-import { ESPEMU_CHIPS, runEspEmu, runEspEmuPort } from './engines/espemu.mjs';
-import { QEMU_CHIPS, runClassicQemuPort, runQemu } from './engines/qemu.mjs';
-import { renodeProfile, runRenode } from './engines/renode.mjs';
-import { runStm32, stm32Caps } from './engines/renode/session.mjs';
 import { seriesOf } from './engines/renode/stm32.mjs';
-import { RP2040_CAPS, RP2040_CHIPS, runRp2040 } from './engines/rp2040.mjs';
 import { auditFirmware, classicBluetoothWarning, linkedRadios } from './esp/link-audit.mjs';
 import { provisionedStation, seedNvs } from './esp/provision.mjs';
 import { espCaps } from './esp/port.mjs';
@@ -73,10 +66,22 @@ import { mediaRootsOf } from './world/media.mjs';
 import { serialTimeline } from './world/serial-timeline.mjs';
 
 const req = createRequire(import.meta.url);
-let devicesModPromise;
-let circuitModPromise;
-const loadDevicesMod = () => (devicesModPromise ??= import('./devices/index.mjs'));
-const loadCircuitMod = () => (circuitModPromise ??= import('./world/circuit.mjs'));
+const lazyMod = (spec) => { let p; return () => (p ??= import(spec)); };
+const loadDevicesMod = lazyMod('./devices/index.mjs');
+const loadCircuitMod = lazyMod('./world/circuit.mjs');
+const loadAvrMod = lazyMod('./engines/avr.mjs');
+const loadEspEmuMod = lazyMod('./engines/espemu.mjs');
+const loadQemuMod = lazyMod('./engines/qemu.mjs');
+const loadRenodeMod = lazyMod('./engines/renode.mjs');
+const loadRenodeSessionMod = lazyMod('./engines/renode/session.mjs');
+const loadRp2040Mod = lazyMod('./engines/rp2040.mjs');
+const loadCmakeMod = lazyMod('../build/cmake/index.mjs');
+
+/* 引擎路由表（仅芯片名集合，免提前加载 5 个仿真引擎与 avr8js/rp2040js；实际能力与运行参数仍唯一来自各引擎模块）。 */
+const AVR_MCU_NAMES = new Set(['atmega328p', 'atmega328', 'atmega168', 'atmega2560', 'atmega1280', 'atmega32u4']);
+const ESPEMU_CHIP_NAMES = new Set(['esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
+const QEMU_CHIP_NAMES = new Set(['esp32', 'esp32s3', 'esp32c3']);
+const RP2040_CHIP_NAMES = new Set(['rp2040']);
 
 /* 仿真专用变体：只覆盖用户没指定、且板卡确有的菜单（engines 限定只对哪些引擎生效）——
  *  FlashMode=dio（仅 QEMU：它只模拟 DIO 读 Flash；esp-emu 直接跑 QIO 镜像，应用输出与 DIO 逐行一致，只有二级引导不同，
@@ -137,10 +142,10 @@ async function simFqbn(ctx, fqbn, version) {
 }
 
 function engineFor(arch, mcu, chip) {
-  if (arch === 'avr' && AVR_MCUS[mcu]) return 'avr8js';
-  if (arch === 'esp32' && ESPEMU_CHIPS.has(mcu)) return 'esp-emu';
-  if (arch === 'esp32' && QEMU_CHIPS[mcu]) return 'qemu';
-  if (arch === 'rp2040' && RP2040_CHIPS.has(chip)) return 'rp2040js';
+  if (arch === 'avr' && AVR_MCU_NAMES.has(mcu)) return 'avr8js';
+  if (arch === 'esp32' && ESPEMU_CHIP_NAMES.has(mcu)) return 'esp-emu';
+  if (arch === 'esp32' && QEMU_CHIP_NAMES.has(mcu)) return 'qemu';
+  if (arch === 'rp2040' && RP2040_CHIP_NAMES.has(chip)) return 'rp2040js';
   return null;
 }
 
@@ -219,21 +224,23 @@ async function runEngine(engine, c) {
     /* 熔丝决定上电后的复位时间（engines/avr/startup）；值来自板卡定义，与烧录 bootloader 时写进芯片的是同一组 */
     const fuse = (k) => board.props.resolve(`bootloader.${k}_fuses`) || null;
     const fuses = { low: fuse('low'), high: fuse('high'), extended: fuse('extended') };
+    const { runAvr } = await loadAvrMod();
     const out = await runAvr({ ...io, hexFile: file('hex'), mcu, variant: board.props.get('build.variant'), fCpu, eeprom: c.eeprom, fuses });
     return { mcu, ...out, startup: { ...out.startup, bootloader: avrBootloaderFact(board.props.resolve('bootloader.file') || null) } };
   }
-  if (engine === 'renode' && renode.series) return runStm32({ ...io, series: renode.series, elf: file('elf') });
+  if (engine === 'renode' && renode.series) return (await loadRenodeSessionMod()).runStm32({ ...io, series: renode.series, elf: file('elf') });
   if (engine === 'renode') {
+    const { runRenode } = await loadRenodeMod();
     const out = await runRenode({ ...io, profile: renode, elf: file('elf') });
     return { mcu: renode.id, ...out, pins: [], notes: [`Renode ${renode.id}; serial from ${out.uarts.join(', ') || 'no UART'}`, ...(renode.note ? [renode.note] : [])] };
   }
-  if (engine === 'rp2040js') return { mcu: chip, ...(await runRp2040({ ...io, binFile: file('bin'), fCpu: parseInt(board.props.resolve('build.f_cpu'), 10) || undefined })), notes: ['UART0 and USB CDC are both captured; all GPIO traced'] };
+  if (engine === 'rp2040js') return { mcu: chip, ...(await (await loadRp2040Mod()).runRp2040({ ...io, binFile: file('bin'), fCpu: parseInt(board.props.resolve('build.f_cpu'), 10) || undefined })), notes: ['UART0 and USB CDC are both captured; all GPIO traced'] };
   const flashImage = c.flashImage ?? file('merged.bin');
   if (!(await exists(flashImage))) throw fail('SIM_IMAGE_MISSING', `${flashImage} not produced by this platform version`, { exit: EXIT.ENV });
-  if (engine === 'esp-emu' && c.attach) return { mcu, ...(await runEspEmuPort({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, seed: c.seed })), notes: ['Espressif esp-emu + iterb firmware shim: peripherals arrive through the HAL shim'] };
-  if (engine === 'esp-emu') return { mcu, ...(await runEspEmu({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu })), notes: ['Espressif esp-emu: simulated time from CPU cycles; GPIO traced from output registers'] };
-  if (c.attach) return { mcu, ...(await runClassicQemuPort({ ...io, chip: mcu, flashImage, seed: c.seed })), notes: ['Espressif QEMU + iterb firmware shim: wall-clock time'] };
-  return { mcu, simulatedMs: durationMs, ...(await runQemu({ ...io, chip: mcu, flashImage })), pins: [], notes: ['wall-clock duration; GPIO is not traced under QEMU'] };
+  if (engine === 'esp-emu' && c.attach) return { mcu, ...(await (await loadEspEmuMod()).runEspEmuPort({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, seed: c.seed })), notes: ['Espressif esp-emu + iterb firmware shim: peripherals arrive through the HAL shim'] };
+  if (engine === 'esp-emu') return { mcu, ...(await (await loadEspEmuMod()).runEspEmu({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu })), notes: ['Espressif esp-emu: simulated time from CPU cycles; GPIO traced from output registers'] };
+  if (c.attach) return { mcu, ...(await (await loadQemuMod()).runClassicQemuPort({ ...io, chip: mcu, flashImage, seed: c.seed })), notes: ['Espressif QEMU + iterb firmware shim: wall-clock time'] };
+  return { mcu, simulatedMs: durationMs, ...(await (await loadQemuMod()).runQemu({ ...io, chip: mcu, flashImage })), pins: [], notes: ['wall-clock duration; GPIO is not traced under QEMU'] };
 }
 
 /**
@@ -578,11 +585,11 @@ async function simulateHeld(ctx, req, hold) {
   const board = await resolveBoard(ctx, fqbn, { buildPath: built.buildDir, version: built.platform.version });
   const mcu = board.props.resolve('build.mcu'); const arch = board.id.arch;
   const chip = board.props.resolve('build.chip');
-  const renode = engineFor(arch, mcu, chip) ? null : renodeProfile(board);
+  const renode = engineFor(arch, mcu, chip) ? null : (await loadRenodeMod()).renodeProfile(board);
   const engine = engineFor(arch, mcu, chip) ?? (renode ? 'renode' : null);
   if (!engine) {
     throw fail('SIM_UNSUPPORTED', `no simulator for ${mcu} (${board.fqbn}) yet`, {
-      exit: EXIT.ENV, details: { supported: { avr: Object.keys(AVR_MCUS), esp32: [...new Set([...ESPEMU_CHIPS, ...Object.keys(QEMU_CHIPS)])], rp2040: [...RP2040_CHIPS], renode: ['STM32F1', 'STM32F4', 'SAMD21 (Serial1)', 'UNO R4 WiFi', 'Due (SAM3X8E)', 'Wio Terminal (Serial1)'] } },
+      exit: EXIT.ENV, details: { supported: { avr: [...AVR_MCU_NAMES], esp32: [...new Set([...ESPEMU_CHIP_NAMES, ...QEMU_CHIP_NAMES])], rp2040: [...RP2040_CHIP_NAMES], renode: ['STM32F1', 'STM32F4', 'SAMD21 (Serial1)', 'UNO R4 WiFi', 'Due (SAM3X8E)', 'Wio Terminal (Serial1)'] } },
     });
   }
   const plan = planCircuit({ engine, circuit, gdb: req.gdb, renode, policy });
@@ -668,13 +675,16 @@ export function radioResult(radios, world, circuit, stored = null) {
 
 /* 每个能接电路的引擎的端口能力：数据来自各引擎自己导出的同一张表（建端口时用的也是它） */
 const ENGINE_CAPS = {
-  avr8js: ({ mcu }) => avrCaps(AVR_MCUS[mcu]), rp2040js: () => RP2040_CAPS, renode: ({ renode }) => stm32Caps(renode.series),
-  'esp-emu': ({ mcu }) => espCaps(mcu), qemu: ({ mcu }) => espCaps(mcu),
+  avr8js: async ({ mcu }) => { const { AVR_MCUS, avrCaps } = await loadAvrMod(); return avrCaps(AVR_MCUS[mcu]); },
+  rp2040js: async () => (await loadRp2040Mod()).RP2040_CAPS,
+  renode: async ({ renode }) => (await loadRenodeSessionMod()).stm32Caps(renode.series),
+  'esp-emu': ({ mcu }) => espCaps(mcu),
+  qemu: ({ mcu }) => espCaps(mcu),
 };
 
 /* 生命周期来自可接入的设备端口与引擎已建模的存储；宿主无需按引擎名称猜测。 */
-function lifecycleOf({ engine, mcu, circuit }) {
-  const eeprom = engine === 'avr8js' ? { size: AVR_MCUS[mcu].eeprom.bytes, preset: true, preservedOnPowerCycle: true } : null;
+async function lifecycleOf({ engine, mcu, circuit }) {
+  const eeprom = engine === 'avr8js' ? { size: (await loadAvrMod()).AVR_MCUS[mcu].eeprom.bytes, preset: true, preservedOnPowerCycle: true } : null;
   const power = circuit.supported ? { supported: true } : { supported: false, reason: circuit.reason ?? 'no simulator or device port for this board' };
   const shim = (engine === 'esp-emu' || engine === 'qemu') && circuit.supported;
   /* 接电路的 ESP32 系列在同一次运行里跨整机断电保留已提交的 Flash：QEMU 共用一份私有可写镜像，esp-emu 断电时取 flash_state() 再冷启动（engines/espemu.mjs） */
@@ -731,18 +741,18 @@ export async function simCapabilities(ctx, { fqbn, platformVersion, signal }) {
   const board = await resolveBoard(ctx, fqbn, { version: platformVersion });
   const mcu = board.props.resolve('build.mcu'); const chip = board.props.resolve('build.chip');
   const native = engineFor(board.id.arch, mcu, chip);
-  const renode = native ? null : renodeProfile(board);
+  const renode = native ? null : (await loadRenodeMod()).renodeProfile(board);
   const engine = native ?? (renode ? 'renode' : null);
   const base = { schema: 'iterb.sim-capabilities/1', fqbn: board.fqbn, mcu: mcu || chip || null };
   if (!engine) {
     const circuit = { supported: false, code: 'SIM_UNSUPPORTED' }; const reason = `no simulator for ${mcu || chip || board.id.board} (${board.fqbn}) yet`;
-    return { ...base, engine: null, reason, clock: null, circuit, capabilities: [], deviceTypes: [], eeprom: null, lifecycle: lifecycleOf({ engine, mcu, circuit }), random: randomCaps(engine, reason) };
+    return { ...base, engine: null, reason, clock: null, circuit, capabilities: [], deviceTypes: [], eeprom: null, lifecycle: await lifecycleOf({ engine, mcu, circuit }), random: randomCaps(engine, reason) };
   }
   const gap = circuitGap(engine, renode);
-  const capabilities = gap ? [] : ENGINE_CAPS[engine]({ mcu, renode });
+  const capabilities = gap ? [] : await ENGINE_CAPS[engine]({ mcu, renode });
   const deviceTypes = gap ? [] : [...(await loadDevicesMod()).DEVICE_TYPES.values()].filter((d) => d.needs.every((cap) => capabilities.includes(cap))).map((d) => d.type);
   const circuit = gap ? { supported: false, code: gap.code, reason: gap.reason } : { supported: true };
-  const lifecycle = lifecycleOf({ engine, mcu, circuit });
+  const lifecycle = await lifecycleOf({ engine, mcu, circuit });
   return {
     ...base, engine, clock: CLOCKS[engine], circuit,
     capabilities, deviceTypes, eeprom: lifecycle.storage.eeprom ? { size: lifecycle.storage.eeprom.size } : null, lifecycle, random: randomCaps(engine),
@@ -762,7 +772,7 @@ export async function simulateCmake(ctx, req) {
   /* STM32 全部走 Renode 桥，McuPort 总在；这里只剩 --gdb 与 --circuit 互斥 */
   const plan = planCircuit({ engine: 'renode', circuit, gdb: req.gdb, renode: { series: true }, policy });
   if (req.eeprom !== undefined) throw fail('SIM_EEPROM_UNSUPPORTED', 'renode has no EEPROM model; eeprom presets run on AVR boards (avr8js)', { exit: EXIT.ENV, details: { engine: 'renode' } });
-  const r = await buildCmake(ctx, { sketch: req.sketch, buildDir: req.buildDir, buildType: req.buildType, defines: req.defines, toolchainFile: req.toolchainFile, signal: req.signal });
+  const r = await (await loadCmakeMod()).buildCmake(ctx, { sketch: req.sketch, buildDir: req.buildDir, buildType: req.buildType, defines: req.defines, toolchainFile: req.toolchainFile, signal: req.signal });
   const chip = req.chip ?? r.chip; const series = seriesOf(chip);
   if (!series) {
     throw fail('SIM_UNSUPPORTED', chip ? `no simulator for ${chip} yet` : 'this CMake project does not say which chip it targets', {
@@ -778,7 +788,7 @@ export async function simulateCmake(ctx, req) {
   const s = session(req); const binder = worldBinder(ctx, plan.circuit, req, NO_AUDIT, policy, live, s.stop);
   s.clock(() => binder.world?.port.nowUs());
   let out; let stoppedBy;
-  try { out = await runStm32({ ctx, series, elf, durationMs, onSerial: s.onSerial, signal: s.signal, gdb: req.gdb, attach: binder.attach, realtime: req.realtime, simtime: simtimeFor(ctx, 'renode', durationMs) }); } finally { stoppedBy = s.end(); }
+  try { out = await (await loadRenodeSessionMod()).runStm32({ ctx, series, elf, durationMs, onSerial: s.onSerial, signal: s.signal, gdb: req.gdb, attach: binder.attach, realtime: req.realtime, simtime: simtimeFor(ctx, 'renode', durationMs) }); } finally { stoppedBy = s.end(); }
   if (stoppedBy === 'duration') stoppedBy = out.stoppedBy ?? binder.world?.port.stopped?.stoppedBy ?? stoppedBy;
   return verdict({ engine: 'renode', chip, ...out, stoppedBy, clock: CLOCKS.renode, firmware, ...(debug ? { gdb: debug } : {}), ...circuitResult(binder.world, plan), ...bootResult(binder.world, plan), ...noteSeed(ctx, req, randomResult(binder.world, 'renode')), ...warningsOf(ctx, NO_AUDIT, binder.world), ...s.timeline() }, req.expect);
 }
