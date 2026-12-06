@@ -178,7 +178,7 @@ export class McuPort {
 
   logEdge(pin, level, us) {
     if (this.timeline.length >= TIMELINE_CAP) { this.timelineTruncated = true; return; }
-    this.timeline.push({ ms: +(us / 1000).toFixed(3), pin, level });
+    this.timeline.push({ ms: Math.round(us) / 1000, pin, level });
   }
 
   analog(pin, volts) {
@@ -198,11 +198,23 @@ export class McuPort {
   at(dueUs, fn, phase = PHASE.input) {
     if (!PHASE_ORDER.has(phase)) throw new Error(`invalid timer phase: ${phase}`);
     const timer = { due: dueUs, phase, fn };
-    const at = this.timers.findIndex((t) => t.due > timer.due || (t.due === timer.due && t.phase > timer.phase));
-    if (at < 0) this.timers.push(timer); else this.timers.splice(at, 0, timer);
+    const timers = this.timers;
+    const len = timers.length;
+    if (!len || timers[len - 1].due < dueUs || (timers[len - 1].due === dueUs && timers[len - 1].phase <= phase)) {
+      timers.push(timer);
+    } else {
+      let lo = 0; let hi = len;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const t = timers[mid];
+        if (t.due < dueUs || (t.due === dueUs && t.phase <= phase)) lo = mid + 1;
+        else hi = mid;
+      }
+      timers.splice(lo, 0, timer);
+    }
     /* 固件运行途中排进来的定时器：立刻收紧引擎这一步的终点，否则会迟到一整个时间片（带阶段：observeAcross 的引擎只让输入阶段收紧） */
     this.hw.retarget?.(timer.due, timer.phase);
-    return () => { const i = this.timers.indexOf(timer); if (i >= 0) this.timers.splice(i, 1); };
+    return () => { const i = timers.indexOf(timer); if (i >= 0) timers.splice(i, 1); };
   }
 
   nextDueUs() { return this.stopped ? Infinity : this.timers[0]?.due ?? Infinity; }

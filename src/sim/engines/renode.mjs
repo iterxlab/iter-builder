@@ -87,7 +87,7 @@ const WIO_STUBS = [['osc32k_status', '0x4000140C', 'one'], ['dpll1_status', '0x4
   ['sercom4_gclk', '0x40001CE0', 'reg'], ['sercom_slow_gclk', '0x40001CDC', 'reg'], ['sercom4_slow_gclk', '0x40001C8C', 'reg']];
 
 async function renderWio(work) {
-  for (const [k, v] of Object.entries(PY)) await fs.writeFile(path.join(work, `${k}.py`), v);
+  await Promise.all(Object.entries(PY).map(([k, v]) => fs.writeFile(path.join(work, `${k}.py`), v)));
   const stubs = WIO_STUBS.map(([n, a, f]) => `${n}: Python.PythonPeripheral @ sysbus ${a}\n    size: 0x4\n    initable: true\n    filename: "${path.join(work, `${f}.py`).replace(/\\/g, '/')}"\n`);
   return ['using "platforms/cpus/atsamd51g19a.repl"', '', ...stubs,
     'sercom4: UART.SAMD5_UART @ sysbus 0x43000000\n    -> nvic@62\n', 'sercom2: UART.SAMD5_UART @ sysbus 0x41012000\n    -> nvic@54\n',
@@ -238,8 +238,8 @@ export async function uartsOf(root, rel, seen = new Set(), fromFile = null) {
   seen.add(key);
   const text = await fs.readFile(file, 'utf8').catch(() => '');
   const own = [...text.matchAll(/^([A-Za-z0-9_]+):\s*[A-Za-z0-9_.]*(UART|Uart|USART|SCI)/gm)].map((m) => m[1]);
-  const nested = [];
-  for (const m of text.matchAll(/^using\s+"([^"]+)"/gm)) nested.push(...(await uartsOf(root, m[1], seen, file)));
+  const includes = [...text.matchAll(/^using\s+"([^"]+)"/gm)].map((m) => m[1]);
+  const nested = (await Promise.all(includes.map((inc) => uartsOf(root, inc, seen, file)))).flat();
   return [...new Set([...nested, ...own])];
 }
 
@@ -271,10 +271,11 @@ export async function runRenode({ ctx, profile, elf, durationMs, onSerial, signa
     ctx.log.verbose(`${exe} --disable-gui --plain -e "include ${at(script)}"`);
     const r = await run(exe, ['--disable-gui', '--plain', '-e', `include ${at(script)}`], { cwd: dir, signal, timeoutMs: gdb ? undefined : 60_000 + durationMs * 120 });
     if (r.timedOut) throw fail('SIM_TIMEOUT', 'Renode did not finish in time', { exit: EXIT.ENV, details: { stderr: r.stderr.slice(-2000) } });
+    const texts = await Promise.all(uarts.map((u) => fs.readFile(path.join(work, `${u}.txt`), 'latin1').catch(() => '')));
     let serial = ''; const active = [];
-    for (const u of uarts) {
-      const text = await fs.readFile(path.join(work, `${u}.txt`), 'latin1').catch(() => '');
-      if (text) { serial += text; active.push(u); onSerial?.(text); }
+    for (let i = 0; i < uarts.length; i++) {
+      const text = texts[i];
+      if (text) { serial += text; active.push(uarts[i]); onSerial?.(text); }
     }
     return { serial, simulatedMs: durationMs, uarts: active };
   } finally { await rmrf(work); }
