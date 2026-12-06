@@ -42,48 +42,193 @@ export async function measureSize(props, opts) {
 }
 
 /* ------------------------------------------------------------------ *
- *  Intel HEX：解析为内存段 → 合并 → 规范化重写（扩展线性地址 + 16 字节/行）
+ *  Intel HEX：4 KB 分页稀疏内存图 → 合并 → 规范化重写（扩展线性地址 + 16 字节/行）
  * ------------------------------------------------------------------ */
-/* 逐文件写入同一张稀疏内存图：后写的覆盖先写的（bootloader 盖在 sketch 重叠处之上） */
-function loadHex(memory, text) {
+const PAGE_BITS = 12;
+const PAGE_SIZE = 1 << PAGE_BITS;
+const PAGE_MASK = PAGE_SIZE - 1;
+
+const HEX_VAL = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_VAL[48 + i] = i;
+for (let i = 0; i < 6; i++) { HEX_VAL[65 + i] = 10 + i; HEX_VAL[97 + i] = 10 + i; }
+
+const HEX_HI = new Uint8Array(256);
+const HEX_LO = new Uint8Array(256);
+const HEX_CHARS = '0123456789ABCDEF';
+for (let i = 0; i < 256; i++) {
+  HEX_HI[i] = HEX_CHARS.charCodeAt(i >> 4);
+  HEX_LO[i] = HEX_CHARS.charCodeAt(i & 0x0f);
+}
+
+function hexByte(text, i) {
+  const hi = text.charCodeAt(i);
+  const lo = text.charCodeAt(i + 1);
+  return (HEX_VAL[hi] << 4) | HEX_VAL[lo];
+}
+
+function getPage(pages, pageId) {
+  let page = pages.get(pageId);
+  if (!page) {
+    page = { data: new Uint8Array(PAGE_SIZE), present: new Uint8Array(PAGE_SIZE), count: 0 };
+    pages.set(pageId, page);
+  }
+  return page;
+}
+
+function writeBufferToPages(pages, startAddr, buf) {
+  let addr = startAddr;
+  let src = 0;
+  const end = buf.length;
+  while (src < end) {
+    const pageId = Math.floor(addr / PAGE_SIZE);
+    const off = addr & PAGE_MASK;
+    const take = Math.min(PAGE_SIZE - off, end - src);
+    const page = getPage(pages, pageId);
+    if (take === PAGE_SIZE) {
+      page.data.set(buf.subarray(src, src + PAGE_SIZE), 0);
+      page.present.fill(1);
+      page.count = PAGE_SIZE;
+    } else {
+      for (let i = 0; i < take; i++) {
+        const p = off + i;
+        page.data[p] = buf[src + i];
+        if (!page.present[p]) { page.present[p] = 1; page.count++; }
+      }
+    }
+    addr += take;
+    src += take;
+  }
+}
+
+/* 逐文件写入同一张分页稀疏内存图：后写的覆盖先写的（bootloader 盖在 sketch 重叠处之上） */
+function loadHex(pages, text) {
   let base = 0;
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.startsWith(':')) continue;
-    const b = Buffer.from(line.trim().slice(1), 'hex');
-    const [len, addr, type] = [b[0], b.readUInt16BE(1), b[3]];
-    if (type === 0) for (let i = 0; i < len; i++) memory.set(base + addr + i, b[4 + i]);
-    if (type === 2) base = b.readUInt16BE(4) << 4;
-    if (type === 4) base = b.readUInt16BE(4) << 16;
-  }
-  return memory;
-}
-
-function segments(memory) {
-  const segs = []; let run = null;
-  for (const at of [...memory.keys()].sort((a, b) => a - b)) {
-    if (run && run.at + run.bytes.length === at) run.bytes.push(memory.get(at));
-    else { run = { at, bytes: [memory.get(at)] }; segs.push(run); }
-  }
-  return segs.map((s) => ({ at: s.at, data: Buffer.from(s.bytes) }));
-}
-
-function record(type, addr, data) {
-  const b = Buffer.concat([Buffer.from([data.length, (addr >> 8) & 0xff, addr & 0xff, type]), data]);
-  const sum = (0x100 - (b.reduce((s, x) => s + x, 0) & 0xff)) & 0xff;
-  return `:${Buffer.concat([b, Buffer.from([sum])]).toString('hex').toUpperCase()}`;
-}
-
-function dumpHex(segs) {
-  const out = []; let upper = -1;
-  for (const { at, data } of segs) {
-    for (let off = 0; off < data.length; off += 16) {
-      const addr = at + off;
-      if (addr >>> 16 !== upper) { upper = addr >>> 16; out.push(record(4, 0, Buffer.from([upper >> 8, upper & 0xff]))); }
-      out.push(record(0, addr & 0xffff, data.subarray(off, off + 16)));
+  const textLen = text.length;
+  let pos = 0;
+  let curPageId = -1;
+  let curPage = null;
+  while (pos < textLen) {
+    let nl = text.indexOf('\n', pos);
+    if (nl === -1) nl = textLen;
+    let end = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const lineStart = pos;
+    pos = nl + 1;
+    if (lineStart >= end || text.charCodeAt(lineStart) !== 58 /* ':' */) continue;
+    while (end > lineStart + 1 && text.charCodeAt(end - 1) <= 32) end--;
+    if (end - (lineStart + 1) < 8) continue;
+    const len = hexByte(text, lineStart + 1);
+    const addr = (hexByte(text, lineStart + 3) << 8) | hexByte(text, lineStart + 5);
+    const type = hexByte(text, lineStart + 7);
+    if (type === 0) {
+      const startAddr = base + addr;
+      const dataStart = lineStart + 9;
+      for (let i = 0; i < len; i++) {
+        const a = startAddr + i;
+        const pageId = Math.floor(a / PAGE_SIZE);
+        if (pageId !== curPageId) { curPageId = pageId; curPage = getPage(pages, pageId); }
+        const off = a & PAGE_MASK;
+        curPage.data[off] = hexByte(text, dataStart + (i << 1));
+        if (!curPage.present[off]) { curPage.present[off] = 1; curPage.count++; }
+      }
+    } else if (type === 2) {
+      base = ((hexByte(text, lineStart + 9) << 8) | hexByte(text, lineStart + 11)) << 4;
+    } else if (type === 4) {
+      base = (((hexByte(text, lineStart + 9) << 8) | hexByte(text, lineStart + 11)) << 16) >>> 0;
     }
   }
-  out.push(':00000001FF');
-  return `${out.join('\n')}\n`;
+  return pages;
+}
+
+function segments(pages) {
+  const pageIds = [...pages.keys()].sort((a, b) => a - b);
+  const runs = [];
+  let run = null;
+  const pushRange = (at, slice) => {
+    if (run && run.at + run.len === at) {
+      run.chunks.push(slice);
+      run.len += slice.length;
+    } else {
+      run = { at, chunks: [slice], len: slice.length };
+      runs.push(run);
+    }
+  };
+  for (let p = 0; p < pageIds.length; p++) {
+    const pageId = pageIds[p];
+    const page = pages.get(pageId);
+    const base = pageId * PAGE_SIZE;
+    if (page.count === PAGE_SIZE) {
+      pushRange(base, page.data);
+      continue;
+    }
+    const { data, present } = page;
+    let i = 0;
+    while (i < PAGE_SIZE) {
+      while (i < PAGE_SIZE && !present[i]) i++;
+      if (i >= PAGE_SIZE) break;
+      const start = i;
+      while (i < PAGE_SIZE && present[i]) i++;
+      pushRange(base + start, data.subarray(start, i));
+    }
+  }
+  return runs.map((r) => ({
+    at: r.at,
+    data: r.chunks.length === 1
+      ? Buffer.from(r.chunks[0].buffer, r.chunks[0].byteOffset, r.chunks[0].byteLength)
+      : Buffer.concat(r.chunks, r.len),
+  }));
+}
+
+const EOF_LINE = Buffer.from(':00000001FF\n', 'ascii');
+
+function dumpHex(segs) {
+  let upper = -1;
+  let totalBytes = EOF_LINE.length;
+  for (let s = 0; s < segs.length; s++) {
+    const { at, data } = segs[s];
+    const dlen = data.length;
+    for (let off = 0; off < dlen; off += 16) {
+      const u = (at + off) >>> 16;
+      if (u !== upper) { upper = u; totalBytes += 16; /* :02000004XXXXCC\n */ }
+      totalBytes += 12 + (Math.min(16, dlen - off) << 1); /* :LLAAAATT<2*n>CC\n */
+    }
+  }
+  const out = Buffer.allocUnsafe(totalBytes);
+  let pos = 0;
+  upper = -1;
+  const putByte = (b) => { out[pos++] = HEX_HI[b]; out[pos++] = HEX_LO[b]; };
+  for (let s = 0; s < segs.length; s++) {
+    const { at, data } = segs[s];
+    const dlen = data.length;
+    for (let off = 0; off < dlen; off += 16) {
+      const addr = at + off;
+      const u = addr >>> 16;
+      if (u !== upper) {
+        upper = u;
+        const uhi = (u >> 8) & 0xff;
+        const ulo = u & 0xff;
+        out[pos++] = 58; /* ':' */
+        putByte(2); putByte(0); putByte(0); putByte(4); putByte(uhi); putByte(ulo);
+        putByte((0x100 - ((6 + uhi + ulo) & 0xff)) & 0xff);
+        out[pos++] = 10; /* '\n' */
+      }
+      const len = Math.min(16, dlen - off);
+      const hi = (addr >> 8) & 0xff;
+      const lo = addr & 0xff;
+      let sum = len + hi + lo;
+      out[pos++] = 58; /* ':' */
+      putByte(len); putByte(hi); putByte(lo); putByte(0);
+      for (let i = 0; i < len; i++) {
+        const b = data[off + i];
+        sum += b;
+        out[pos++] = HEX_HI[b];
+        out[pos++] = HEX_LO[b];
+      }
+      putByte((0x100 - (sum & 0xff)) & 0xff);
+      out[pos++] = 10; /* '\n' */
+    }
+  }
+  EOF_LINE.copy(out, pos);
+  return out;
 }
 
 function hexToBin(segs) {
@@ -108,7 +253,7 @@ export async function mergeBootloader(props) {
   ]);
   const memory = loadHex(new Map(), sketchText);
   /* bootloader 可以是 Intel HEX，也可以是从地址 0 起的原始 .bin（SAMD 系） */
-  if (isBinBoot) bootData.forEach((b, i) => memory.set(i, b));
+  if (isBinBoot) writeBufferToPages(memory, 0, bootData);
   else loadHex(memory, bootData);
   const segs = segments(memory);
   const out = path.join(buildPath, `${project}.with_bootloader.hex`);
