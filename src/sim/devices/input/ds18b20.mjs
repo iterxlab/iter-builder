@@ -44,15 +44,15 @@ const bitOf = (bytes, i) => (bytes[i >> 3] >> (i & 7)) & 1;
 const hex = (bytes) => bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
 
 /* CRC-8：X^8+X^5+X^4+1 的移位寄存器，LSB 先移入（反射写法即 8Ch） */
+const CRC8_DALLAS = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let b = 0; b < 8; b++) c = (c & 1) ? (c >> 1) ^ 0x8c : (c >> 1);
+  CRC8_DALLAS[i] = c;
+}
 function crc8(bytes) {
   let crc = 0;
-  for (const byte of bytes) {
-    for (let i = 0; i < 8; i++) {
-      const feedback = (crc ^ (byte >> i)) & 1;
-      crc >>= 1;
-      if (feedback) crc ^= 0x8c;
-    }
-  }
+  for (let i = 0; i < bytes.length; i++) crc = CRC8_DALLAS[crc ^ bytes[i]];
   return crc;
 }
 
@@ -71,16 +71,18 @@ function encode(celsius, bits) {
 
 /* ---------------- 每颗芯片的会话：生成器按时隙推进，产出 {tx: 位或求值函数} 或 RX，RX 收回主机写入的位 ---------------- */
 const RX = Object.freeze({});
+const TX_0 = Object.freeze({ tx: 0 });
+const TX_1 = Object.freeze({ tx: 1 });
 function* receive() { let v = 0; for (let i = 0; i < 8; i++) v |= (yield RX) << i; return v; }
-function* send(bytes) { for (const b of bytes) for (let i = 0; i < 8; i++) yield { tx: (b >> i) & 1 }; }
-function* repeat(tx) { for (;;) yield { tx }; }
+function* send(bytes) { for (let j = 0; j < bytes.length; j++) { const b = bytes[j]; for (let i = 0; i < 8; i++) yield ((b >> i) & 1) ? TX_1 : TX_0; } }
+function* repeat(tx) { const item = tx === 0 ? TX_0 : tx === 1 ? TX_1 : { tx }; for (;;) yield item; }
 
 /* 搜索：每位先发原码再发反码，再收主机选定的方向，不一致就退出等复位；64 位全中即被选中 */
 function* search(chip) {
   for (let i = 0; i < 64; i++) {
     const bit = bitOf(chip.rom, i);
-    yield { tx: bit };
-    yield { tx: bit ^ 1 };
+    yield bit ? TX_1 : TX_0;
+    yield bit ? TX_0 : TX_1;
     if ((yield RX) !== bit) return false;
   }
   return true;

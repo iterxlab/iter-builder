@@ -55,15 +55,13 @@ const COMMANDS = {
 };
 
 /* CRC-8（表 13）：多项式 0x31，初值 0xFF，不反射，无终值异或；覆盖前面两个数据字节 */
-function crc8(bytes) {
-  let crc = 0xff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ 0x31) & 0xff : (crc << 1) & 0xff;
-  }
-  return crc;
+const CRC8_31 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let b = 0; b < 8; b++) c = c & 0x80 ? ((c << 1) ^ 0x31) & 0xff : (c << 1) & 0xff;
+  CRC8_31[i] = c;
 }
-const word = (value) => [value >> 8, value & 0xff, crc8([value >> 8, value & 0xff])];
+const crc8Word = (hi, lo) => CRC8_31[CRC8_31[0xff ^ hi] ^ lo];
 const hint = (spec, text) => ({ ...spec, hint: text });
 
 /* 可由 set 改的量：算法输出（表 2 输出范围）与原始信号；电路参数与 set 共用同一份规格 */
@@ -112,9 +110,19 @@ export const sgp30 = {
       job = null;
       const words = entry.run(chip, params, at);
       if (!words) { answer = null; return; }
-      const values = entry.fields ? Object.fromEntries(entry.fields.map((f, i) => [f, words[i]])) : null;
-      if (values) { measurements++; last = values; }
-      answer = { name: entry.name, values, bytes: words.flatMap(word) };
+      let values = null;
+      if (entry.fields) {
+        values = {};
+        for (let i = 0; i < entry.fields.length; i++) values[entry.fields[i]] = words[i];
+        measurements++; last = values;
+      }
+      const bytes = new Uint8Array(words.length * 3);
+      for (let i = 0, p = 0; i < words.length; i++) {
+        const w = words[i];
+        const hi = (w >> 8) & 0xff; const lo = w & 0xff;
+        bytes[p++] = hi; bytes[p++] = lo; bytes[p++] = crc8Word(hi, lo);
+      }
+      answer = { name: entry.name, values, bytes };
     };
     const start = (entry, params) => {
       answer = null;
@@ -147,8 +155,9 @@ export const sgp30 = {
       }
       const got = b.length - 2;
       if (got > 0 && got % PARAM_BYTES === 0) {
-        const [hi, lo, crc] = b.slice(-PARAM_BYTES);
-        if (crc8([hi, lo]) !== crc) {
+        const len = b.length;
+        const hi = b[len - 3]; const lo = b[len - 2]; const crc = b[len - 1];
+        if (crc8Word(hi, lo) !== crc) {
           rx.done = true; crcErrors++;
           io.emit('crc-error', { command: rx.entry.name, word: got / PARAM_BYTES - 1 });
           return;

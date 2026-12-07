@@ -64,20 +64,27 @@ export const hc165 = {
     let clocks = 0;
     let ser = { now: 0, before: 0, at: null };
 
+    const hasClkinh = io.has('clkinh');
+    const hasQhn = io.has('qhn');
+    const hasSer = io.has('ser');
+    const wiredParallel = [];
+    for (let b = 0; b < 8; b++) {
+      const pin = PARALLEL_PINS[b];
+      if (io.has(pin)) wiredParallel.push({ bit: b, pin });
+    }
+
     const isLoading = () => io.level('shld') === 0;
-    const isInhibited = () => io.has('clkinh') && io.level('clkinh') === 1;
+    const isInhibited = () => hasClkinh && io.level('clkinh') === 1;
     const effectiveClk = () => io.level('clk') === 1 || isInhibited();
     let prevEffClk = effectiveClk();
 
     const effectiveByte = (index) => {
       let byte = configured[index] & 0xff;
-      if (index === 0) {
-        for (let b = 0; b < 8; b++) {
-          const pin = PARALLEL_PINS[b];
-          if (io.has(pin)) {
-            if (io.level(pin) === 1) byte |= 1 << b;
-            else byte &= ~(1 << b);
-          }
+      if (index === 0 && wiredParallel.length > 0) {
+        for (let i = 0; i < wiredParallel.length; i++) {
+          const { bit, pin } = wiredParallel[i];
+          if (io.level(pin) === 1) byte |= 1 << bit;
+          else byte &= ~(1 << bit);
         }
       }
       return byte & 0xff;
@@ -87,15 +94,15 @@ export const hc165 = {
     const driveOutputs = () => {
       const bit = qhLevel();
       io.drive('qh', on ? bit : null);
-      if (io.has('qhn')) io.drive('qhn', on ? 1 - bit : null);
+      if (hasQhn) io.drive('qhn', on ? 1 - bit : null);
     };
 
     const trackSer = () => {
-      const level = io.has('ser') && io.level('ser') === 1 ? 1 : 0;
+      const level = hasSer && io.level('ser') === 1 ? 1 : 0;
       ser = { now: level, before: level, at: null };
     };
     trackSer();
-    if (io.has('ser')) {
+    if (hasSer) {
       io.onPin('ser', (level, us) => {
         const bit = level === 1 ? 1 : 0;
         if (us !== ser.at) ser.before = ser.now;
@@ -142,18 +149,16 @@ export const hc165 = {
       else io.mark();
     });
     io.onPin('clk', onClockOrInhibit);
-    if (io.has('clkinh')) io.onPin('clkinh', onClockOrInhibit);
+    if (hasClkinh) io.onPin('clkinh', onClockOrInhibit);
 
-    for (const pin of PARALLEL_PINS) {
-      if (io.has(pin)) {
-        io.onPin(pin, () => {
-          if (isLoading()) {
-            shift[0] = effectiveByte(0);
-            driveOutputs();
-          }
-          io.mark();
-        });
-      }
+    for (let i = 0; i < wiredParallel.length; i++) {
+      io.onPin(wiredParallel[i].pin, () => {
+        if (isLoading()) {
+          shift[0] = effectiveByte(0);
+          driveOutputs();
+        }
+        io.mark();
+      });
     }
 
     if (isLoading()) loadAll(false);

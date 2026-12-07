@@ -56,12 +56,15 @@ const ACCEPTS = { idle: () => true, measure: (op) => op === 'reset', init: (op) 
 /* 可由 set 改的物理量：电路参数与 set 共用同一份规格（范围即公式的编码范围） */
 const SCENE = { temperature: num(-50, 150, 25), humidity: num(0, 100, 50) };
 
+const CRC8_31 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let b = 0; b < 8; b++) c = c & 0x80 ? ((c << 1) ^ 0x31) & 0xff : (c << 1) & 0xff;
+  CRC8_31[i] = c;
+}
 function crc8(bytes) {
   let crc = 0xff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ 0x31) & 0xff : (crc << 1) & 0xff;
-  }
+  for (let i = 0; i < bytes.length; i++) crc = CRC8_31[crc ^ bytes[i]];
   return crc;
 }
 
