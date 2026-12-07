@@ -6,6 +6,7 @@
  */
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -15,6 +16,10 @@ import { renameRetry, rmrf, stagingPath } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
 
 const WIN = process.platform === 'win32';
+const inflateRawAsync = promisify(zlib.inflateRaw);
+const SMALL_TAR_BYTES = 256 * 1024;
+const SMALL_ZIP_BYTES = 1024 * 1024;
+const EXTRACT_CONCURRENCY = 16;
 
 /* ------------------------------------------------------------------ *
  *  路径安全：条目必须落在 root 内；绝对路径、..、盘符一律拒绝
@@ -60,14 +65,29 @@ function parsePax(text) {
   return out;
 }
 
-async function writeEntry(reader, file, size, mode) {
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const fh = await fs.open(file, 'w', mode & 0o111 ? 0o755 : 0o644);
+async function ensureDir(dir, madeDirs) {
+  if (madeDirs.has(dir)) return;
+  await fs.mkdir(dir, { recursive: true });
+  madeDirs.add(dir);
+}
+
+async function writeEntry(reader, file, size, mode, madeDirs) {
+  if (madeDirs) await ensureDir(path.dirname(file), madeDirs);
+  else await fs.mkdir(path.dirname(file), { recursive: true });
+  const perm = mode & 0o111 ? 0o755 : 0o644;
+  if (size <= SMALL_TAR_BYTES) {
+    const data = size ? await reader.read(size) : Buffer.alloc(0);
+    if (data.length < size) throw new Error('truncated archive');
+    await fs.writeFile(file, data, { mode: perm });
+    return;
+  }
+  const fh = await fs.open(file, 'w', perm);
   try { await reader.drain(size, (c) => fh.write(c)); } finally { await fh.close(); }
 }
 
 async function untar(iterable, root, links, signal) {
   const reader = new Reader(iterable);
+  const madeDirs = new Set([root]);
   let pax = {}; let longName = null; let longLink = null;
   for (;;) {
     throwIfAborted(signal, 'extract');
@@ -89,10 +109,10 @@ async function untar(iterable, root, links, signal) {
     if (/^(\.\/?)?$/.test(name)) { await reader.drain(size + pad); continue; } /* "./" 根目录条目 */
     const full = safeJoin(root, name);
     if (!full) throw fail('ARCHIVE_UNSAFE', `archive entry escapes target: ${name}`, { exit: EXIT.VERIFY });
-    if (type === '0' || type === '7') await writeEntry(reader, full, size, oct(h, 100, 8));
+    if (type === '0' || type === '7') await writeEntry(reader, full, size, oct(h, 100, 8), madeDirs);
     else {
       await reader.drain(size);
-      if (type === '5') await fs.mkdir(full, { recursive: true });
+      if (type === '5') await ensureDir(full, madeDirs);
       if (type === '2') links.push({ kind: 'sym', full, target: linkName });
       if (type === '1') links.push({ kind: 'hard', full, target: safeJoin(root, linkName) });
     }
@@ -101,24 +121,37 @@ async function untar(iterable, root, links, signal) {
 }
 
 /* ------------------------------------------------------------------ *
- *  zip：读中央目录（含 zip64），逐条目流式 inflate
+ *  zip：单次读中央目录（含 zip64），小文件并发直读解压，大文件流式 inflate
  * ------------------------------------------------------------------ */
 async function readAt(fh, pos, len) {
-  const b = Buffer.alloc(len); await fh.read(b, 0, len, pos); return b;
+  const b = Buffer.allocUnsafe(len);
+  let got = 0;
+  while (got < len) {
+    const { bytesRead } = await fh.read(b, got, len - got, pos + got);
+    if (bytesRead === 0) break;
+    got += bytesRead;
+  }
+  return got === len ? b : b.subarray(0, got);
 }
+
+const EOCD_SIG = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
 
 async function zipDirectory(fh, fileSize) {
   const tailLen = Math.min(fileSize, 65_557);
   const tail = await readAt(fh, fileSize - tailLen, tailLen);
-  const e = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  const e = tail.lastIndexOf(EOCD_SIG);
   if (e < 0) throw fail('ARCHIVE_INVALID', 'zip end-of-central-directory not found', { exit: EXIT.VERIFY });
-  let count = tail.readUInt16LE(e + 10); let offset = tail.readUInt32LE(e + 16);
-  if (offset === 0xffffffff || count === 0xffff) {
+  let count = tail.readUInt16LE(e + 10);
+  let cdSize = tail.readUInt32LE(e + 12);
+  let offset = tail.readUInt32LE(e + 16);
+  if (offset === 0xffffffff || count === 0xffff || cdSize === 0xffffffff) {
     const loc = tail.readBigUInt64LE(e - 20 + 8);
     const rec = await readAt(fh, Number(loc), 56);
-    count = Number(rec.readBigUInt64LE(32)); offset = Number(rec.readBigUInt64LE(48));
+    count = Number(rec.readBigUInt64LE(32));
+    cdSize = Number(rec.readBigUInt64LE(40));
+    offset = Number(rec.readBigUInt64LE(48));
   }
-  return { count, offset };
+  return { count, offset, cdSize };
 }
 
 function zip64Extra(extra, entry) {
@@ -134,19 +167,27 @@ function zip64Extra(extra, entry) {
 }
 
 async function zipEntries(fh, fileSize) {
-  const { count, offset } = await zipDirectory(fh, fileSize);
-  const entries = []; let pos = offset;
+  const { count, offset, cdSize } = await zipDirectory(fh, fileSize);
+  const cd = await readAt(fh, offset, cdSize);
+  const entries = new Array(count);
+  let pos = 0;
   for (let i = 0; i < count; i++) {
-    const h = await readAt(fh, pos, 46);
-    const nameLen = h.readUInt16LE(28); const extraLen = h.readUInt16LE(30); const commentLen = h.readUInt16LE(32);
-    const tail = await readAt(fh, pos + 46, nameLen + extraLen);
+    const nameLen = cd.readUInt16LE(pos + 28);
+    const extraLen = cd.readUInt16LE(pos + 30);
+    const commentLen = cd.readUInt16LE(pos + 32);
+    const nameStart = pos + 46;
+    const extraStart = nameStart + nameLen;
     const entry = {
-      name: tail.subarray(0, nameLen).toString('utf8'), method: h.readUInt16LE(10),
-      csize: h.readUInt32LE(20), size: h.readUInt32LE(24), local: h.readUInt32LE(42),
-      mode: (h.readUInt16LE(4) >> 8) === 3 ? h.readUInt32LE(38) >>> 16 : 0,
+      name: cd.toString('utf8', nameStart, extraStart),
+      method: cd.readUInt16LE(pos + 10),
+      csize: cd.readUInt32LE(pos + 20),
+      size: cd.readUInt32LE(pos + 24),
+      local: cd.readUInt32LE(pos + 42),
+      mode: (cd.readUInt16LE(pos + 4) >> 8) === 3 ? cd.readUInt32LE(pos + 38) >>> 16 : 0,
     };
-    zip64Extra(tail.subarray(nameLen), entry);
-    entries.push(entry); pos += 46 + nameLen + extraLen + commentLen;
+    if (extraLen) zip64Extra(cd.subarray(extraStart, extraStart + extraLen), entry);
+    entries[i] = entry;
+    pos = extraStart + extraLen + commentLen;
   }
   return entries;
 }
@@ -154,10 +195,20 @@ async function zipEntries(fh, fileSize) {
 async function unzipEntry(archive, fh, entry, full, links) {
   const lh = await readAt(fh, entry.local, 30);
   const start = entry.local + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28);
-  /* 空文件（压缩长度 0）给一个空的异步流，读取器统一按 async iterable 消费 */
-  const raw = entry.csize ? createReadStream(archive, { start, end: start + entry.csize - 1 }) : Readable.from([]);
+  const isSymlink = (entry.mode & 0o170000) === 0o120000;
+  if (entry.csize <= SMALL_ZIP_BYTES) {
+    const compressed = entry.csize ? await readAt(fh, start, entry.csize) : Buffer.alloc(0);
+    const data = entry.csize && entry.method === 8 ? await inflateRawAsync(compressed) : compressed;
+    if (isSymlink) {
+      links.push({ kind: 'sym', full, target: data.toString('utf8') });
+      return;
+    }
+    await fs.writeFile(full, data, { mode: entry.mode & 0o111 ? 0o755 : 0o644 });
+    return;
+  }
+  const raw = createReadStream(archive, { start, end: start + entry.csize - 1 });
   const body = entry.method === 8 ? raw.pipe(zlib.createInflateRaw()) : raw;
-  if ((entry.mode & 0o170000) === 0o120000) {
+  if (isSymlink) {
     const chunks = []; for await (const c of body) chunks.push(c);
     links.push({ kind: 'sym', full, target: Buffer.concat(chunks).toString('utf8') });
     return;
@@ -168,13 +219,36 @@ async function unzipEntry(archive, fh, entry, full, links) {
 async function unzip(archive, root, links, signal) {
   const fh = await fs.open(archive, 'r');
   try {
-    for (const entry of await zipEntries(fh, (await fh.stat()).size)) {
+    const entries = await zipEntries(fh, (await fh.stat()).size);
+    const dirsToMake = new Set();
+    const files = [];
+    for (let i = 0; i < entries.length; i++) {
       throwIfAborted(signal, 'extract');
+      const entry = entries[i];
       const full = safeJoin(root, entry.name);
       if (!full) throw fail('ARCHIVE_UNSAFE', `archive entry escapes target: ${entry.name}`, { exit: EXIT.VERIFY });
-      if (entry.name.endsWith('/')) await fs.mkdir(full, { recursive: true });
-      else await unzipEntry(archive, fh, entry, full, links);
+      if (entry.name.endsWith('/')) dirsToMake.add(full);
+      else {
+        dirsToMake.add(path.dirname(full));
+        files.push({ entry, full });
+      }
     }
+    await Promise.all([...dirsToMake].map((d) => fs.mkdir(d, { recursive: true })));
+    let next = 0;
+    let firstErr = null;
+    const worker = async () => {
+      while (!firstErr && next < files.length) {
+        const idx = next++;
+        try {
+          throwIfAborted(signal, 'extract');
+          await unzipEntry(archive, fh, files[idx].entry, files[idx].full, links);
+        } catch (e) {
+          firstErr ??= e;
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(EXTRACT_CONCURRENCY, files.length) }, worker));
+    if (firstErr) throw firstErr;
   } finally { await fh.close(); }
 }
 
