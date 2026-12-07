@@ -54,7 +54,9 @@ function missingHeader(stderr) {
  * ------------------------------------------------------------------ */
 const PREPROC_FLAGS = '-w -x c++ -E -CC';
 
-function preprocessorOf(props, file) {
+const GCC_PREPROC_RE = /(?:^|-)(?:g\+\+|gcc)(?:-\d+(?:\.\d+)*)?(?:\.exe)?$/i;
+
+function preprocessorOf(props, file, relative) {
   const local = props.clone();
   local.set('build.library_discovery_phase', '1');
   if (!local.has('preproc.macros.flags')) local.set('preproc.macros.flags', PREPROC_FLAGS);
@@ -64,17 +66,31 @@ function preprocessorOf(props, file) {
       .replace('{compiler.cpp.flags}', () => '{compiler.cpp.flags} {preproc.macros.flags}')
       .replace('{object_file}', () => '{preprocessed_file_path}'));
   }
-  return (src, includes) => {
+  let scopeBase = null;
+  const incMemo = new Map();
+  const quoteInc = (includes) => {
+    if (includes.length === 0) return '';
+    let q = incMemo.get(includes);
+    if (q === undefined) {
+      q = quoteList(relative ? includes.map(file) : includes, '-I');
+      incMemo.set(includes, q);
+    }
+    return q;
+  };
+  return (src, includes, withSearch = true) => {
+    const srcFile = file(src);
     const cmd = recipeCommand(local, 'recipe.preproc.macros', {
-      source_file: file(src), preprocessed_file_path: os.devNull, includes: quoteList(includes.map(file), '-I'),
+      source_file: srcFile, preprocessed_file_path: os.devNull, includes: quoteInc(includes),
     });
-    let argv = cmd.argv.filter((a) => a !== '-MMD');
+    let argv = cmd.argv.includes('-MMD') ? cmd.argv.filter((a) => a !== '-MMD') : cmd.argv;
     // Only GCC recipes: custom compilers/wrappers retain their original flags.
-    const gcc = /(?:^|-)(?:g\+\+|gcc)(?:-\d+(?:\.\d+)*)?(?:\.exe)?$/i.test(path.basename(argv[0]));
+    const gcc = GCC_PREPROC_RE.test(path.basename(argv[0]));
     if (gcc && argv.includes('-E') && !argv.includes('-traditional-cpp')) {
       argv = [...argv.filter((a) => a !== '-CC' && a !== '-C'), '-P'];
     }
-    return { ...cmd, argv, ...(gcc ? { search: searchScope(local, file(src)) } : {}) };
+    if (!withSearch || !gcc) return { ...cmd, argv };
+    scopeBase ??= searchScope(local, '');
+    return { ...cmd, argv, search: { ...scopeBase, source: srcFile } };
   };
 }
 
@@ -82,14 +98,14 @@ function preprocessorOf(props, file) {
  * 相对写法是“绝对写法 + cwd = 构建目录”的确定函数，按绝对写法键控，同一输入在任何构建目录、任何项目路径下键都相同 */
 function createPreprocessor(props) {
   const context = buildRecipeContext(props);
-  const run = preprocessorOf(context.props, context.file);
-  const canonical = context.relative ? preprocessorOf(props, (v) => v) : null;
+  const run = preprocessorOf(context.props, context.file, context.relative);
+  const canonical = context.relative ? preprocessorOf(props, (v) => v, false) : null;
   /* 固定工作目录（recipe 的 RECIPE_CWD）：预处理与编译单元同一个 cwd（提前编译的 samePreprocessing 要求 cwd 相同） */
   const at = context.opts.cwd ? { cwd: context.opts.cwd } : {};
   /* keyCmd 另带 includeDirs（本次的 include 集，随项目导入的库而变）与 shared（{includes} 为空的同一命令）：
    * 键不含这份列表，它对结论的影响由条目里的 include 解析事实核对（与目标文件缓存同一套，objcache 的 resolution） */
   const keyed = (cmd, render, file, includes) => {
-    const { line, argv } = render(file, []);
+    const { line, argv } = includes.length === 0 ? cmd : render(file, [], false);
     return { ...cmd, includeDirs: includes, shared: { line, argv } };
   };
   return (file, includes) => {
@@ -115,19 +131,35 @@ export function preprocCommand(props, file, includes) {
  * ------------------------------------------------------------------ */
 const unfinished = (r) => Boolean(r.timedOut || r.spawnError || r.signal) || r.code < 0 || r.code > 255;
 
-/* 源文件是否被（直接或间接）再次包含：-H 的每行是“若干个点 + 空格 + 路径”。按文件名比较，宁多不漏；没有 -H 时一律当作是 */
-function reentered(stderr, file, traced) {
-  if (!traced) return true;
+/* 单遍解析 GCC -H 输出：同时得出“源文件是否被再次包含”与打开过的头文件绝对路径列表；没有 -H 时 reentrant: true, opened: null */
+function parseHTrace(stderr, cwd, file, traced) {
+  if (!traced) return { reentrant: true, opened: null };
   const base = path.basename(file).toLowerCase();
-  return stderr.split(/\r?\n/).some((l) => /^\.+ /.test(l) && l.replace(/^\.+ /, '').trim().split(/[\\/]/).pop().toLowerCase() === base);
-}
-
-/* -H 列出的、预处理器打开过的头文件（绝对路径，相对写法按 cmd.cwd 解析）；没有 -H 时为 null（不知道读了什么） */
-function openedFiles(stderr, cwd, traced) {
-  if (!traced) return null;
-  const out = new Set();
-  for (const l of stderr.split(/\r?\n/)) if (/^\.+ /.test(l)) out.add(path.resolve(cwd ?? process.cwd(), l.replace(/^\.+ /, '').trim()));
-  return [...out];
+  const baseCwd = cwd ?? process.cwd();
+  const seen = new Set();
+  let reentrant = false;
+  let pos = 0;
+  const len = stderr.length;
+  while (pos < len) {
+    let nl = stderr.indexOf('\n', pos);
+    if (nl < 0) nl = len;
+    let end = nl > pos && stderr.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    let i = pos;
+    if (i < end && stderr.charCodeAt(i) === 46) { /* '.' */
+      while (i < end && stderr.charCodeAt(i) === 46) i++;
+      if (i < end && stderr.charCodeAt(i) === 32) { /* ' ' */
+        const raw = stderr.slice(i + 1, end).trim();
+        if (!reentrant) {
+          const slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+          const name = slash >= 0 ? raw.slice(slash + 1) : raw;
+          if (name.toLowerCase() === base) reentrant = true;
+        }
+        seen.add(path.resolve(baseCwd, raw));
+      }
+    }
+    pos = nl + 1;
+  }
+  return { reentrant, opened: [...seen] };
 }
 
 /* limit：进程唯一的子进程并发上限（与编译、链接共用），只在预处理器运行期间占槽 */
@@ -146,9 +178,9 @@ async function preprocMissing(cmd, file, signal, limit) {
   } finally {
     release?.();
   }
-  if (r.code === 0) return { header: null, conclusive: true, reentrant: reentered(r.stderr, file, traced), opened: openedFiles(r.stderr, cmd.cwd, traced) };
+  if (r.code === 0) return { header: null, conclusive: true, ...parseHTrace(r.stderr, cmd.cwd, file, traced) };
   const header = missingHeader(r.stderr);
-  if (header) return { header, conclusive: true, reentrant: reentered(r.stderr, file, traced), opened: openedFiles(r.stderr, cmd.cwd, traced), stderr: r.stderr, line: cmd.line };
+  if (header) return { header, conclusive: true, ...parseHTrace(r.stderr, cmd.cwd, file, traced), stderr: r.stderr, line: cmd.line };
   if (signal?.aborted) return { header: null, conclusive: false, error: abortError(signal, 'library discovery') };
   if (unfinished(r)) return { header: null, conclusive: false, error: commandError(cmd, r, `discover ${path.basename(file)}`) };
   return { header: null, conclusive: false, stderr: r.stderr, line: cmd.line };
@@ -259,8 +291,12 @@ function createResultCache({ root, keyer }) {
       const dir = dirOf(key);
       /* 最近使用（容量上限按它淘汰，store/gc 的 trimCaches）：读之前记下；键目录不存在 = 未命中 */
       if (!(await touch(dir))) return null;
-      for (const name of (await fs.readdir(dir).catch(() => [])).filter((n) => n.endsWith('.json')).sort()) {
-        const entry = await readJson(path.join(dir, name), null).catch(() => null);
+      const names = (await fs.readdir(dir).catch(() => [])).filter((n) => n.endsWith('.json')).sort();
+      if (!names.length) return null;
+      /* 并发读全部候选 JSON（上限 MAX_ENTRIES=64），仍按排序顺序校验，保持确定性 */
+      const entries = await Promise.all(names.map((name) => readJson(path.join(dir, name), null).catch(() => null)));
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
         if (await valid(entry, src, cmd, file)) return entry;
       }
       return null;
@@ -383,7 +419,9 @@ function createProbe({ props, cache, memo, record, results, keyer, jobs, limit, 
   const command = createPreprocessor(props);
   const slots = createSlots(jobs);
   const digests = new Map();
+  const cmds = new Map();
   const keys = new Map();
+  const foundHits = new Map();
   const runs = new Map(); // file → [{includes, result: Promise}]，按发起顺序
   const all = [];
   const publications = [];
@@ -391,11 +429,17 @@ function createProbe({ props, cache, memo, record, results, keyer, jobs, limit, 
   const lookup = async (file, includes) => {
     if (!digests.has(file)) digests.set(file, sourceDigests(file, memo.known[file], since).then((d) => { if (d.stamp) memo.next[file] = d; return d; }));
     const src = await digests.get(file);
-    const cmd = command(file, includes);
     const id = `${file}\n${includes.join('\n')}`;
+    let cmd = cmds.get(id);
+    if (!cmd) { cmd = command(file, includes); cmds.set(id, cmd); }
     if (!keys.has(id)) keys.set(id, keyer.key(cmd.keyCmd, file).then((base) => base && sha256(`${CACHE_VERSION}\n${base}\n${src.head}`)));
     const key = await keys.get(id); // null：include 搜索里有无法核对的可变目录，不缓存
-    return { src, cmd, key, hit: key ? await results.find(key, src, cache[key], cmd.keyCmd, file) : null };
+    let hit = null;
+    if (key) {
+      hit = foundHits.get(id) ?? await results.find(key, src, cache[key], cmd.keyCmd, file);
+      if (hit) foundHits.set(id, hit);
+    }
+    return { src, cmd, key, hit };
   };
   /* 一次预处理（键与源文件摘要取自 lookup 的结果）；结论发布进全局缓存后才返回：等它的其他构建随后 lookup 就能查到。
    * 库源文件（unitOf 给出编译单元）先试真编译（compileConclusion），编译代表不了预处理时照常预处理；trace（排序用）只预处理 */
@@ -522,11 +566,10 @@ function createProbe({ props, cache, memo, record, results, keyer, jobs, limit, 
   };
 }
 
-/* p 是否在目录 d 之下（Windows 不分大小写） */
-function within(d, p) {
-  const fold = (x) => (process.platform === 'win32' ? x.toLowerCase() : x);
-  const rel = path.relative(fold(path.resolve(d)), fold(path.resolve(p)));
-  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+const foldPath = (x) => (process.platform === 'win32' ? x.toLowerCase() : x);
+function dirPrefix(d) {
+  const abs = foldPath(path.resolve(d));
+  return abs.endsWith(path.sep) ? abs : abs + path.sep;
 }
 
 /**
@@ -551,14 +594,24 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
   const units = new Map();
   const built = new Set();
   const onCompiled = (file) => { if (!built.has(file)) { built.add(file); progress.compiled(); } };
-  const probe = createProbe({ props, cache, memo, record: (k, v) => { const list = (next[k] ??= []); if (!list.some((x) => JSON.stringify(x) === JSON.stringify(v))) list.push(v); }, results, keyer, jobs, limit: slots, signal: spec.signal,
+  const recorded = new Map();
+  const record = (k, v) => {
+    const s = JSON.stringify(v);
+    let set = recorded.get(k);
+    if (!set) { set = new Set(); recorded.set(k, set); }
+    if (set.has(s)) return;
+    set.add(s);
+    (next[k] ??= []).push(v);
+  };
+  const probe = createProbe({ props, cache, memo, record, results, keyer, jobs, limit: slots, signal: spec.signal,
     compiler, unitOf: (file) => units.get(file) ?? null, previous, onCompiled });
   const known = new Map();
   const sourcesOf = (lib) => {
     if (!known.has(lib)) known.set(lib, librarySources(lib));
     return known.get(lib);
   };
-  const imported = (lib) => libraries.some((l) => l.ref === lib);
+  const importedSet = new Set();
+  const imported = (lib) => importedSet.has(lib);
   const skip = new Set();
   const predictChain = createPredictor({ resolver, sourcesOf, skip });
   /* 缺失链的提前起跑：先沿缓存走（缓存答得上的步不起进程），从第一个缓存未命中的步起按静态推测把后续各步一起起跑 */
@@ -610,13 +663,17 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
     for (const tried = new Set(libs); ;) {
       const owners = []; const dirs = [...cur];
       const libSrcs = await Promise.all(libs.map((lib) => sourcesOf(lib)));
-      for (let i = 0; i < libs.length; i++) for (const d of libSrcs[i].includes) { dirs.push(d); owners.push([d, libs[i]]); }
+      for (let i = 0; i < libs.length; i++) for (const d of libSrcs[i].includes) { dirs.push(d); owners.push([d, libs[i], dirPrefix(d)]); }
       const r = await probe.trace(file, dirs);
       if (!r) return null;
       const out = [];
       const add = (lib, header) => { if (lib && !taken(lib) && !out.some((c) => c.lib === lib)) out.push({ lib, header }); };
       for (const p of r.opened) {
-        const owner = owners.find(([d]) => within(d, p));
+        const fp = foldPath(path.resolve(p));
+        let owner = null;
+        for (let i = 0; i < owners.length; i++) {
+          if (fp.startsWith(owners[i][2])) { owner = owners[i]; break; }
+        }
         if (!owner) continue; // 在已导入的目录里（或平台目录）：串行算法这里不缺
         const header = path.relative(owner[0], p).split(path.sep).join('/');
         const named = resolver.resolve(header);
@@ -660,6 +717,7 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
         log.verbose(`discovery: ${res.header} → ${lib.name} (${lib.location})`);
         const { sources: libSrc, includes: libInc } = await sourcesOf(lib);
         libraries.push({ ...lib, ref: lib, sources: libSrc, includeDirs: libInc });
+        importedSet.add(lib);
         includes.push(...libInc);
         if (compiler) for (const f of libSrc) units.set(f, compiler.unit(lib, f));
         queue.push(...libSrc);
