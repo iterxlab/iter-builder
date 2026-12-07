@@ -74,10 +74,12 @@ function attachBitstream(port, bus, sck) {
   };
   port.onPin(sck, (level) => {
     if (level !== 0 && level !== 1) return;
-    for (const peer of bus.peers) {
+    const peers = bus.peers;
+    for (let i = 0; i < peers.length; i++) {
+      const peer = peers[i];
       if (!peer.selected()) continue;
-      if (!state.has(peer)) state.set(peer, fresh());
-      const s = state.get(peer);
+      let s = state.get(peer);
+      if (!s) { s = fresh(); state.set(peer, s); }
       const clock = peer.bits.clock;
       if (!clock) { if (level === 1) sample(peer, s); continue; }
       /* 没有片选的外设：第一个边沿之前的电平就是空闲电平 */
@@ -131,24 +133,52 @@ function softUart(port, tx, rx) {
   return link;
 }
 
+/* 仅在电平实际跳变时排期（跳过连续同电平位，单闭包链式排期，保持完全一致的波形与时间戳） */
 function sendFrame(port, rx, byte, bitUs) {
   const base = port.nowUs();
-  port.at(base, () => port.drive(rx, 0));
-  for (let i = 0; i < 8; i++) {
-    const bit = (byte >> i) & 1;
-    port.at(base + (i + 1) * bitUs, () => port.drive(rx, bit));
-  }
-  port.at(base + 9 * bitUs, () => port.drive(rx, 1));
+  let curLevel = 0;
+  let nextBit = 0;
+  const step = () => {
+    port.drive(rx, curLevel);
+    while (nextBit < 8) {
+      const b = (byte >> nextBit) & 1;
+      const slot = nextBit + 1;
+      nextBit++;
+      if (b !== curLevel) {
+        curLevel = b;
+        port.at(base + slot * bitUs, step);
+        return;
+      }
+    }
+    if (nextBit === 8) {
+      nextBit = 9;
+      if (curLevel !== 1) {
+        curLevel = 1;
+        port.at(base + 9 * bitUs, step);
+      }
+    }
+  };
+  port.at(base, step);
 }
 
-/* 位中点采样（起始位 + 1.5 … 8.5 位），停止位中点（9.5 位）采样完 sampled()，停止位结束（10 位）delivered(byte)；全部按起始位的绝对时刻排 */
+/* 位中点采样（起始位 + 1.5 … 8.5 位），停止位中点（9.5 位）采样完 sampled()，停止位结束（10 位）delivered(byte)；单闭包链式按起始位绝对时刻排 */
 function sampleFrame(port, tx, startUs, bitUs, sampled, delivered) {
   let byte = 0;
-  for (let i = 0; i < 8; i++) {
-    port.at(startUs + bitUs * (1.5 + i), () => { byte |= (port.level(tx) === 1 ? 1 : 0) << i; });
-  }
-  port.at(startUs + bitUs * 9.5, sampled);
-  port.at(startUs + bitUs * 10, () => delivered(byte));
+  let idx = 0;
+  const step = () => {
+    if (idx < 8) {
+      if (port.level(tx) === 1) byte |= 1 << idx;
+      idx++;
+      port.at(startUs + bitUs * (idx < 8 ? 1.5 + idx : 9.5), step);
+    } else if (idx === 8) {
+      idx = 9;
+      sampled();
+      port.at(startUs + bitUs * 10, step);
+    } else {
+      delivered(byte);
+    }
+  };
+  port.at(startUs + bitUs * 1.5, step);
 }
 
 export function uartFor(port, tx, rx) {
