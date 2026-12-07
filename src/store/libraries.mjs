@@ -96,7 +96,48 @@ async function libraryIndex(ctx) {
   return ctx._libraryIndex;
 }
 
-const latest = (versions) => versions.reduce((a, b) => (compareVersions(b.version, a.version) > 0 ? b : a));
+const latest = (versions) => {
+  let best = versions[0];
+  for (let i = 1; i < versions.length; i++) {
+    if (compareVersions(versions[i].version, best.version) > 0) best = versions[i];
+  }
+  return best;
+};
+
+const searchIndexCache = new WeakMap();
+function searchIndexOf(index) {
+  let rows = searchIndexCache.get(index);
+  if (rows) return rows;
+  rows = [];
+  for (const [name, versions] of Object.entries(index)) {
+    const l = latest(versions);
+    const sentence = l.sentence ?? '';
+    rows.push({
+      name,
+      nameLower: name.toLowerCase(),
+      version: l.version,
+      sentence: l.sentence,
+      sentenceLower: sentence.toLowerCase(),
+    });
+  }
+  rows.sort((a, b) => a.name.localeCompare(b.name));
+  searchIndexCache.set(index, rows);
+  return rows;
+}
+
+const nameMapCache = new WeakMap();
+function lookupLibraryName(index, name) {
+  let map = nameMapCache.get(index);
+  if (!map) {
+    map = new Map();
+    for (const k of Object.keys(index)) {
+      const folded = folderName(k).toLowerCase();
+      if (!map.has(folded)) map.set(folded, k);
+    }
+    nameMapCache.set(index, map);
+  }
+  return map.get(folderName(String(name)).toLowerCase());
+}
 
 /* ------------------------------------------------------------------ *
  *  版本约束（library.properties depends= 与索引 dependencies 的写法）：
@@ -124,18 +165,26 @@ function pickVersion(versions, constraint) {
 
 export async function searchLibraries(ctx, q) {
   const needle = q.toLowerCase();
-  const out = [];
-  for (const [name, versions] of Object.entries(await libraryIndex(ctx))) {
-    const l = latest(versions);
-    const nameLower = name.toLowerCase();
-    const sent = l.sentence ?? '';
-    if (nameLower.includes(needle) || sent.toLowerCase().includes(needle)) {
-      const r = nameLower === needle ? 0 : nameLower.startsWith(needle) ? 1 : nameLower.includes(needle) ? 2 : 3;
-      out.push({ name, version: l.version, sentence: l.sentence, _r: r });
+  const rows = searchIndexOf(await libraryIndex(ctx));
+  const buckets = [[], [], [], []];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const inName = row.nameLower.includes(needle);
+    if (inName || row.sentenceLower.includes(needle)) {
+      const r = !inName ? 3 : row.nameLower === needle ? 0 : row.nameLower.startsWith(needle) ? 1 : 2;
+      if (buckets[r].length < 50) buckets[r].push(row);
     }
   }
-  out.sort((a, b) => a._r - b._r || a.name.localeCompare(b.name));
-  return out.slice(0, 50).map(({ name, version, sentence }) => ({ name, version, sentence }));
+  const result = [];
+  for (let r = 0; r < 4 && result.length < 50; r++) {
+    const b = buckets[r];
+    const need = Math.min(b.length, 50 - result.length);
+    for (let i = 0; i < need; i++) {
+      const { name, version, sentence } = b[i];
+      result.push({ name, version, sentence });
+    }
+  }
+  return result;
 }
 
 /* "Name@version" → {name, version}；版本取最后一个 @ 之后（库名本身不含 @），没有 @ 时 version 为 undefined */
@@ -190,7 +239,7 @@ export async function installLibrary(ctx, spec, seen = new Set(), { dependencies
   let realName = name;
   let versions = index[name];
   if (!versions) {
-    realName = Object.keys(index).find((n) => sameName(n, name));
+    realName = lookupLibraryName(index, name);
     versions = realName ? index[realName] : undefined;
   }
   if (!versions) throw fail('LIBRARY_UNKNOWN', `library "${name}" not in the Arduino library index`, { exit: EXIT.USAGE, fix: `iterb lib search ${name}` });
@@ -269,8 +318,14 @@ export async function storeLibraries(ctx) {
   const folders = [...new Set(names.map((n) => n.replace(/\.(migrate|extract)-\d+$/, '')))].sort();
   const perFolder = await Promise.all(folders.map(async (folder) => {
     const nameDir = path.join(root, folder);
-    await migrateName(nameDir, ctx.signal, migrateFolders.has(folder));
-    const versions = (await fs.readdir(nameDir, { withFileTypes: true }).catch(() => []))
+    const hasLeftover = migrateFolders.has(folder);
+    let dirents = await fs.readdir(nameDir, { withFileTypes: true }).catch(() => []);
+    const hasFlatProps = dirents.some((e) => e.name === 'library.properties');
+    if (hasLeftover || hasFlatProps) {
+      await migrateName(nameDir, ctx.signal, hasLeftover);
+      dirents = await fs.readdir(nameDir, { withFileTypes: true }).catch(() => []);
+    }
+    const versions = dirents
       .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !AUX.test(e.name)).map((e) => e.name)
       .sort((a, b) => compareVersions(a, b) || (a < b ? -1 : a > b ? 1 : 0));
     const libs = await Promise.all(versions.map((v) => readInstalled(path.join(nameDir, v))));
@@ -299,12 +354,34 @@ export function storeView(entries, pins) {
     }
     return { libraries: [...best.values()].sort(byFolder), missing: [] };
   }
-  const libraries = []; const missing = [];
+  const byKey = new Map();
+  const addKey = (k, rec) => {
+    const list = byKey.get(k);
+    if (list) list.push(rec);
+    else byKey.set(k, [rec]);
+  };
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const rec = { entry: e, base: path.basename(e.dir), normVer: libraryIndexVersion(e.version) };
+    const kName = folderName(String(e.name)).toLowerCase();
+    const kFolder = folderName(String(e.folder)).toLowerCase();
+    addKey(kName, rec);
+    if (kFolder !== kName) addKey(kFolder, rec);
+  }
+  const libraries = []; const seen = new Set(); const missing = [];
   for (const pin of pins) {
-    const hit = entries.find((e) => (sameName(e.name, pin.name) || sameName(e.folder, pin.name))
-      && path.basename(e.dir) === versionFolder(pin.version) && libraryIndexVersion(e.version) === libraryIndexVersion(pin.version));
+    const cands = byKey.get(folderName(String(pin.name)).toLowerCase());
+    const wantFolder = versionFolder(pin.version);
+    const wantVer = libraryIndexVersion(pin.version);
+    let hit = null;
+    if (cands) {
+      for (let i = 0; i < cands.length; i++) {
+        const c = cands[i];
+        if (c.base === wantFolder && c.normVer === wantVer) { hit = c.entry; break; }
+      }
+    }
     if (!hit) missing.push(pin);
-    else if (!libraries.includes(hit)) libraries.push(hit);
+    else if (!seen.has(hit)) { seen.add(hit); libraries.push(hit); }
   }
   return { libraries: libraries.sort(byFolder), missing };
 }
