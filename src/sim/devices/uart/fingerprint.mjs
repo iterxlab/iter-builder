@@ -124,7 +124,7 @@ export const fingerprint = {
     const library = parseTemplates(io.params.templates);
     let imageBuffer = null; const charBuffer = { 1: null, 2: null };
     let lastSearch = null; let commands = 0; let badPackets = 0; let unmodeled = 0; let ignored = 0; let booting = false;
-    let rx = []; let pending = null;
+    let rx = []; let rxHead = 0; let pending = null;
     const timers = new Set();
     const later = (us, fn) => {
       const cancel = () => { stop(); timers.delete(cancel); };
@@ -255,27 +255,49 @@ export const fingerprint = {
     };
 
     /* 以 EF 01 对齐；包长度取自包头，凑满再判地址与校验和 */
+    const sum16Range = (buf, start, end) => {
+      let s = 0;
+      for (let i = start; i < end; i++) s += buf[i];
+      return s & 0xffff;
+    };
     const receive = (byte) => {
       rx.push(byte);
       for (;;) {
-        const at = rx.findIndex((b, i) => b === 0xef && (i + 1 >= rx.length || rx[i + 1] === 0x01));
-        if (at < 0) { rx = []; return; }
-        rx = rx.slice(at);
-        if (rx.length < 9) return;
-        const length = (rx[7] << 8) | rx[8];
-        if (length < 2 || length > 258) { badPackets++; rx = rx.slice(1); continue; }
-        if (rx.length < 9 + length) return;
-        const packet = rx.slice(0, 9 + length); rx = rx.slice(9 + length);
-        const target = ((packet[2] << 24) | (packet[3] << 16) | (packet[4] << 8) | packet[5]) >>> 0;
+        const len = rx.length;
+        let at = -1;
+        for (let i = rxHead; i < len; i++) {
+          if (rx[i] === 0xef && (i + 1 >= len || rx[i + 1] === 0x01)) { at = i; break; }
+        }
+        if (at < 0) { rx.length = 0; rxHead = 0; return; }
+        rxHead = at;
+        const avail = len - rxHead;
+        if (avail < 9) break;
+        const length = (rx[rxHead + 7] << 8) | rx[rxHead + 8];
+        if (length < 2 || length > 258) { badPackets++; rxHead++; continue; }
+        const pktLen = 9 + length;
+        if (avail < pktLen) break;
+        const base = rxHead;
+        const target = ((rx[base + 2] << 24) | (rx[base + 3] << 16) | (rx[base + 4] << 8) | rx[base + 5]) >>> 0;
+        const sumEnd = base + pktLen - 2;
+        const sum = (rx[sumEnd] << 8) | rx[sumEnd + 1];
+        const pid = rx[base + 6];
+        const cmd = rx[base + 9];
+        const okSum = sum16Range(rx, base + 6, sumEnd) === sum;
+        let packet = null;
+        if (!okSum) packet = rx.slice(base, base + pktLen);
+        const args = okSum && target === address && !booting && !pending && pid === P.command
+          ? rx.slice(base + 10, sumEnd)
+          : null;
+        rxHead += pktLen;
+        if (rxHead === rx.length) { rx.length = 0; rxHead = 0; }
         if (target !== address) { ignored++; io.emit('ignored', { reason: 'address', address: target }); continue; }
         if (booting) { ignored++; io.emit('ignored', { reason: 'initializing after power-up' }); continue; }
-        const body = packet.slice(6, 9 + length - 2);
-        const sum = (packet[9 + length - 2] << 8) | packet[9 + length - 1];
         if (pending) { ignored++; io.emit('ignored', { reason: 'busy' }); continue; }
-        if (sum16(body) !== sum) { badPackets++; io.emit('bad-packet', { bytes: packet }); ack(0, [E.packetError]); continue; }
-        if (packet[6] !== P.command) { unmodeled++; io.emit('unmodeled', { reason: 'data packet outside an upload/download', pid: packet[6] }); continue; }
-        execute(packet[9], packet.slice(10, 9 + length - 2));
+        if (!okSum) { badPackets++; io.emit('bad-packet', { bytes: packet }); ack(0, [E.packetError]); continue; }
+        if (pid !== P.command) { unmodeled++; io.emit('unmodeled', { reason: 'data packet outside an upload/download', pid }); continue; }
+        execute(cmd, args);
       }
+      if (rxHead > 64) { rx = rx.slice(rxHead); rxHead = 0; }
     };
 
     const state = () => ({
@@ -290,7 +312,7 @@ export const fingerprint = {
       /* 断电：缓冲区与口令验证状态丢失，指纹库、口令、地址与寄存器掉电保存 */
       power: (on) => {
         for (const cancel of [...timers]) cancel();
-        rx = []; pending = null; imageBuffer = null; charBuffer[1] = null; charBuffer[2] = null; booting = false;
+        rx = []; rxHead = 0; pending = null; imageBuffer = null; charBuffer[1] = null; charBuffer[2] = null; booting = false;
         if (on) { passwordOk = password === 0; boot(); }
       },
       actions: {

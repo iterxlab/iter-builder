@@ -104,7 +104,19 @@ export const serialHmi = {
     const show = (s) => (decoder ? decoder.decode(Buffer.from(s, 'latin1')) : s);
     let page = 0; let bkcmd = 2; let sleeping = 0; let baud = io.params.baud; let system = { ...SYSTEM };
     let commands = 0; let unmodeled = 0;
-    const log = []; const touches = [];
+    const LOG_CAP = 200;
+    const log = new Array(LOG_CAP); let logHead = 0; let logLen = 0;
+    const pushLog = (line) => {
+      if (logLen < LOG_CAP) log[(logHead + logLen++) % LOG_CAP] = line;
+      else { log[logHead] = line; logHead = (logHead + 1) % LOG_CAP; }
+    };
+    const readLog = () => {
+      const out = new Array(logLen);
+      for (let i = 0; i < logLen; i++) out[i] = log[(logHead + i) % LOG_CAP];
+      return out;
+    };
+    const touches = [];
+    const pageByName = new Map(project.map((p, i) => [p.name, i]));
     /* 每页控件的当前属性；全局控件跨页保留 */
     const fresh = (p) => Object.fromEntries((project[p].components ?? []).map((c, j) => [c.name, { id: c.id ?? j + 1, def: c, attrs: { vis: 1, tsw: 1, ...structuredClone(c.attrs ?? {}) } }]));
     let comps = project.map((_, p) => fresh(p));
@@ -117,15 +129,19 @@ export const serialHmi = {
       rx.push(byte);
       ffs = byte === 0xff ? ffs + 1 : 0;
       if (ffs < 3) return;
-      const line = Buffer.from(rx.slice(0, -3)).toString('latin1'); rx = []; ffs = 0;
+      rx.length -= 3;
+      const line = Buffer.from(rx).toString('latin1'); rx.length = 0; ffs = 0;
       onInstruction(line);
     }, later);
     const send = (bytes) => wire([...bytes, ...END]);
 
     /* ---------------- 名字与表达式 ---------------- */
+    const DIGITS_RE = /^\d+$/;
+    const INT_RE = /^-?\d+$/;
+    const TOKEN_RE = /-?\d+|[A-Za-z_][A-Za-z0-9_.[\]]*/y;
     const pageIndex = (token) => {
-      if (/^\d+$/.test(token)) { const n = Number(token); return n < project.length ? n : -1; }
-      return project.findIndex((p) => p.name === token);
+      if (DIGITS_RE.test(token)) { const n = Number(token); return n < project.length ? n : -1; }
+      return pageByName.get(token) ?? -1;
     };
     /* 引用 → {get(), set(v), kind: 'text' | 'number'} | {error: 返回码} */
     const ref = (name) => {
@@ -165,12 +181,14 @@ export const serialHmi = {
           }
           out.push({ kind: 'text', value: s }); continue;
         }
-        if ('+-*/'.includes(ch) && out.length && out.at(-1).op === undefined) { out.push({ op: ch }); i++; continue; }
-        const m = /^-?\d+|^[A-Za-z_][A-Za-z0-9_.[\]]*/.exec(expr.slice(i));
+        if ((ch === '+' || ch === '-' || ch === '*' || ch === '/') && out.length && out[out.length - 1].op === undefined) { out.push({ op: ch }); i++; continue; }
+        TOKEN_RE.lastIndex = i;
+        const m = TOKEN_RE.exec(expr);
         if (!m) return { error: CODE.operation };
-        i += m[0].length;
-        if (/^-?\d+$/.test(m[0])) { out.push({ kind: 'number', value: Number(m[0]) }); continue; }
-        const r = ref(m[0]);
+        const tok = m[0];
+        i += tok.length;
+        if (INT_RE.test(tok)) { out.push({ kind: 'number', value: Number(tok) }); continue; }
+        const r = ref(tok);
         if (r.error !== undefined) return { error: r.error };
         out.push({ kind: r.kind, value: r.get() });
       }
@@ -294,7 +312,7 @@ export const serialHmi = {
     };
     function onInstruction(line) {
       commands++;
-      log.push(line); if (log.length > 200) log.shift();
+      pushLog(line);
       io.emit('instruction', { line });
       const r = execute(line, 'serial');
       io.mark();
@@ -316,7 +334,7 @@ export const serialHmi = {
       model: io.params.model, baud, bkcmd, sleep: sleeping, page, pageName: project[page].name,
       attributes: Object.fromEntries(Object.entries(comps[page]).map(([n, c]) => [n, Object.fromEntries(Object.entries(c.attrs).map(([k, v]) => [k, typeof v === 'string' ? show(v) : v]))])),
       pages: Object.fromEntries(project.map((p, i) => [p.name, Object.fromEntries(Object.entries(comps[i]).filter(([, c]) => i === page || c.def.global).map(([n, c]) => [n, Object.fromEntries(Object.entries(c.attrs).map(([k, v]) => [k, typeof v === 'string' ? show(v) : v]))]))])),
-      system: { ...system }, log: [...log], touches: touches.map((t) => ({ ...t })), commands, unmodeled,
+      system: { ...system }, log: readLog(), touches: touches.map((t) => ({ ...t })), commands, unmodeled,
     });
     return {
       state,

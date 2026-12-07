@@ -159,8 +159,26 @@ export const wm8960 = {
     let index = 0; let first = 0;
     let reportedCapture = new Set();
     const audio = { received: 0, rateHz: null, left: { samples: 0, peak: 0 }, right: { samples: 0, peak: 0 } };
+    let cachedCaptureProblem = null;
+    let cachedSwap = false;
+    let cachedDacLive0 = false;
+    let cachedDacLive1 = false;
+    let cachedBits = WORD_LENGTH[field(regs[0x07], 2, 3)];
+    const syncAudioCache = () => {
+      cachedCaptureProblem = bit(regs[0x07], 6)
+        ? 'master mode (WM8960 generating BCLK/LRCLK) is not modeled for audio capture'
+        : field(regs[0x07], 0, 3) !== FORMAT_I2S
+          ? `audio interface format ${FORMATS[field(regs[0x07], 0, 3)]} is not modeled for audio capture`
+          : null;
+      cachedSwap = bit(regs[0x07], 5);
+      const commonLive = bit(regs[0x19], 6) && !bit(regs[0x05], 3);
+      cachedDacLive0 = commonLive && bit(regs[0x1a], 8) && (applied[0x0a] & 0xff) !== 0;
+      cachedDacLive1 = commonLive && bit(regs[0x1a], 7) && (applied[0x0b] & 0xff) !== 0;
+      cachedBits = WORD_LENGTH[field(regs[0x07], 2, 3)];
+    };
+    syncAudioCache();
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
-    const reset = () => { for (let i = 0; i < DEFAULTS.length; i++) { regs[i] = DEFAULTS[i]; applied[i] = DEFAULTS[i]; } reportedCapture = new Set(); };
+    const reset = () => { for (let i = 0; i < DEFAULTS.length; i++) { regs[i] = DEFAULTS[i]; applied[i] = DEFAULTS[i]; } reportedCapture = new Set(); syncAudioCache(); };
 
     const write = (reg, value) => {
       if (reg === RESET_REGISTER) { reset(); return; }
@@ -176,6 +194,7 @@ export const wm8960 = {
       }
       if (reg === 0x34 && (field(value, 0, 15) <= 5 || field(value, 0, 15) >= 13)) report('PLLN outside the datasheet range 6..12', { register: reg, field: 'PLLN', value: field(value, 0, 15) });
       reportedCapture = new Set();
+      syncAudioCache();
     };
 
     io.i2c(ADDRESS, {
@@ -192,31 +211,28 @@ export const wm8960 = {
       end: () => { if (index === 1) ignored++; },
     });
 
-    /* DAC 一路能出声：VREF、该路 DAC 上电、没有软静音、数字音量不是静音 */
-    const dacLive = (slot) => bit(regs[0x19], 6) && bit(regs[0x1a], slot ? 7 : 8) && !bit(regs[0x05], 3) && field(applied[slot ? 0x0b : 0x0a], 0, 0xff) !== 0;
-    const captureProblem = () => {
-      if (bit(regs[0x07], 6)) return 'master mode (WM8960 generating BCLK/LRCLK) is not modeled for audio capture';
-      if (field(regs[0x07], 0, 3) !== FORMAT_I2S) return `audio interface format ${FORMATS[field(regs[0x07], 0, 3)]} is not modeled for audio capture`;
-      return null;
-    };
-    const play = (slot, value) => {
-      if (!dacLive(slot)) return;
-      const ch = slot ? audio.right : audio.left;
-      ch.samples++; ch.peak = Math.max(ch.peak, Math.abs(value));
-    };
+    /* DAC 一路能出声：VREF、该路 DAC 上电、没有软静音、数字音量不是静音（由 syncAudioCache 在寄存器写入时刷新） */
     const rx = listenI2s(io, {
-      bits: () => WORD_LENGTH[field(regs[0x07], 2, 3)],
+      bits: () => cachedBits,
       onRate: (hz) => { audio.rateHz = hz; },
       onSample: (value, slot, channels) => {
         audio.received++;
-        const problem = captureProblem();
-        if (problem) {
-          if (!reportedCapture.has(problem)) { reportedCapture.add(problem); report(problem); }
+        if (cachedCaptureProblem !== null) {
+          if (!reportedCapture.has(cachedCaptureProblem)) { reportedCapture.add(cachedCaptureProblem); report(cachedCaptureProblem); }
           return;
         }
-        if (channels === 1) { play(0, value); play(1, value); return; }
-        const swapped = bit(regs[0x07], 5) ? 1 - slot : slot;
-        if (swapped <= 1) play(swapped, value);
+        const abs = value < 0 ? -value : value;
+        if (channels === 1) {
+          if (cachedDacLive0) { audio.left.samples++; if (abs > audio.left.peak) audio.left.peak = abs; }
+          if (cachedDacLive1) { audio.right.samples++; if (abs > audio.right.peak) audio.right.peak = abs; }
+          return;
+        }
+        const swapped = cachedSwap ? 1 - slot : slot;
+        if (swapped === 0) {
+          if (cachedDacLive0) { audio.left.samples++; if (abs > audio.left.peak) audio.left.peak = abs; }
+        } else if (swapped === 1) {
+          if (cachedDacLive1) { audio.right.samples++; if (abs > audio.right.peak) audio.right.peak = abs; }
+        }
       },
     });
 
