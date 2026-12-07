@@ -12,24 +12,38 @@ const IP_HEADER = 20;
 const TCP_HEADER = 20;
 const UDP_HEADER = 8;
 
-export const ipText = (b) => [...b].join('.');
+const EMPTY_BUF = Buffer.alloc(0);
+
+export const ipText = (b) => `${b[0]}.${b[1]}.${b[2]}.${b[3]}`;
 export const ipBytes = (text) => Buffer.from(text.split('.').map(Number));
 
-function checksum(...buffers) {
-  let sum = 0;
-  for (const buf of buffers) {
-    for (let i = 0; i + 1 < buf.length; i += 2) sum += buf.readUInt16BE(i);
-    if (buf.length % 2) sum += buf[buf.length - 1] << 8;
-  }
-  while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+function sumRange(buf, start, end, init = 0) {
+  let sum = init;
+  let i = start;
+  const limit = end - 1;
+  for (; i < limit; i += 2) sum += (buf[i] << 8) | buf[i + 1];
+  if (i < end) sum += buf[i] << 8;
+  return sum;
+}
+
+function foldChecksum(sum) {
+  while (sum >>> 16) sum = (sum & 0xffff) + (sum >>> 16);
   return ~sum & 0xffff;
 }
 
-/* 校验和要按整段字节算：奇数长度只能出现在最后一段，所以先拼起来 */
+function checksum(buf) {
+  return foldChecksum(sumRange(buf, 0, buf.length, 0));
+}
+
+/* 伪首部固定 12 字节（偶数长度），直接累加进校验和，免分配 pseudo 与 Buffer.concat 整段拷贝 */
 const transportChecksum = (src, dst, proto, segment) => {
-  const pseudo = Buffer.alloc(12);
-  src.copy(pseudo, 0); dst.copy(pseudo, 4); pseudo[9] = proto; pseudo.writeUInt16BE(segment.length, 10);
-  return checksum(Buffer.concat([pseudo, segment]));
+  const pseudoSum = ((src[0] << 8) | src[1])
+    + ((src[2] << 8) | src[3])
+    + ((dst[0] << 8) | dst[1])
+    + ((dst[2] << 8) | dst[3])
+    + proto
+    + segment.length;
+  return foldChecksum(sumRange(segment, 0, segment.length, pseudoSum));
 };
 
 export function parseFrame(frame) {
@@ -74,33 +88,57 @@ export function arpReply(request, requestFrame, hostMac) {
 }
 
 export function ipv4Frame({ dstMac, srcMac, src, dst, proto, payload }) {
-  const header = Buffer.alloc(IP_HEADER);
-  header[0] = 0x45; header.writeUInt16BE(IP_HEADER + payload.length, 2); header[8] = 64; header[9] = proto;
-  src.copy(header, 12); dst.copy(header, 16);
-  header.writeUInt16BE(checksum(header), 10);
-  const eth = Buffer.alloc(ETH_HEADER);
-  dstMac.copy(eth, 0); srcMac.copy(eth, 6); eth.writeUInt16BE(ETH.IP, 12);
-  return Buffer.concat([eth, header, payload]);
+  const out = Buffer.allocUnsafe(ETH_HEADER + IP_HEADER + payload.length);
+  dstMac.copy(out, 0, 0, 6);
+  srcMac.copy(out, 6, 0, 6);
+  out[12] = ETH.IP >> 8;
+  out[13] = ETH.IP & 0xff;
+  /* IPv4 20 字节首部（偏移 14..33） */
+  out[14] = 0x45;
+  out[15] = 0;
+  const totalLen = IP_HEADER + payload.length;
+  out[16] = totalLen >> 8;
+  out[17] = totalLen & 0xff;
+  out[18] = 0; out[19] = 0; out[20] = 0; out[21] = 0;
+  out[22] = 64;
+  out[23] = proto;
+  out[24] = 0; out[25] = 0;
+  src.copy(out, 26, 0, 4);
+  dst.copy(out, 30, 0, 4);
+  const ipSum = foldChecksum(sumRange(out, ETH_HEADER, ETH_HEADER + IP_HEADER, 0));
+  out[24] = ipSum >> 8;
+  out[25] = ipSum & 0xff;
+  payload.copy(out, ETH_HEADER + IP_HEADER);
+  return out;
 }
 
 export function udpPayload({ src, dst, srcPort, dstPort, data }) {
-  const segment = Buffer.alloc(UDP_HEADER + data.length);
-  segment.writeUInt16BE(srcPort, 0); segment.writeUInt16BE(dstPort, 2); segment.writeUInt16BE(segment.length, 4);
+  const segment = Buffer.allocUnsafe(UDP_HEADER + data.length);
+  segment[0] = srcPort >> 8; segment[1] = srcPort & 0xff;
+  segment[2] = dstPort >> 8; segment[3] = dstPort & 0xff;
+  const len = segment.length;
+  segment[4] = len >> 8; segment[5] = len & 0xff;
+  segment[6] = 0; segment[7] = 0;
   data.copy(segment, UDP_HEADER);
-  segment.writeUInt16BE(transportChecksum(src, dst, PROTO.UDP, segment), 6);
+  const sum = transportChecksum(src, dst, PROTO.UDP, segment);
+  segment[6] = sum >> 8; segment[7] = sum & 0xff;
   return segment;
 }
 
 /* window 是本端通告的接收窗口（缺省 8192，虚拟主机一直用这个值）；mss 给出时在头里带 MSS 选项（kind 2，长度 4，RFC 9293 §3.2；只在 SYN 上有意义） */
-export function tcpPayload({ src, dst, srcPort, dstPort, seq, ack, flags, data = Buffer.alloc(0), window = 8192, mss = null }) {
+export function tcpPayload({ src, dst, srcPort, dstPort, seq, ack, flags, data = EMPTY_BUF, window = 8192, mss = null }) {
   const header = TCP_HEADER + (mss === null ? 0 : 4);
-  const segment = Buffer.alloc(header + data.length);
-  segment.writeUInt16BE(srcPort, 0); segment.writeUInt16BE(dstPort, 2);
+  const segment = Buffer.allocUnsafe(header + data.length);
+  segment[0] = srcPort >> 8; segment[1] = srcPort & 0xff;
+  segment[2] = dstPort >> 8; segment[3] = dstPort & 0xff;
   segment.writeUInt32BE(seq >>> 0, 4); segment.writeUInt32BE(ack >>> 0, 8);
-  segment[12] = (header / 4) << 4; segment[13] = flags; segment.writeUInt16BE(window, 14);
-  if (mss !== null) { segment[20] = 2; segment[21] = 4; segment.writeUInt16BE(mss, 22); }
-  data.copy(segment, header);
-  segment.writeUInt16BE(transportChecksum(src, dst, PROTO.TCP, segment), 16);
+  segment[12] = (header / 4) << 4; segment[13] = flags;
+  segment[14] = window >> 8; segment[15] = window & 0xff;
+  segment[16] = 0; segment[17] = 0; segment[18] = 0; segment[19] = 0;
+  if (mss !== null) { segment[20] = 2; segment[21] = 4; segment[22] = mss >> 8; segment[23] = mss & 0xff; }
+  if (data.length) data.copy(segment, header);
+  const sum = transportChecksum(src, dst, PROTO.TCP, segment);
+  segment[16] = sum >> 8; segment[17] = sum & 0xff;
   return segment;
 }
 
