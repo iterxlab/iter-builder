@@ -299,8 +299,10 @@ const STAMP = 'link.stamp.json';
 const OWN = new Set([STAMP, 'build.options.json', 'includes.cache.json', 'compile_commands.json']);
 
 async function linkKey(buildDir, recipeText, objects) {
-  const stats = await Promise.all(objects.map(async (f) => { const st = await fs.stat(f).catch(() => null); return `${f}:${st?.mtimeMs}:${st?.size}`; }));
-  const top = (await fs.readdir(buildDir, { withFileTypes: true })).filter((d) => d.isFile() && !OWN.has(d.name)).map((d) => d.name).sort();
+  const [stats, top] = await Promise.all([
+    Promise.all(objects.map(async (f) => { const st = await fs.stat(f).catch(() => null); return `${f}:${st?.mtimeMs}:${st?.size}`; })),
+    fs.readdir(buildDir, { withFileTypes: true }).then((entries) => entries.filter((d) => d.isFile() && !OWN.has(d.name)).map((d) => d.name).sort()),
+  ]);
   const hashes = await Promise.all(top.map(async (n) => `${n}:${await sha256File(path.join(buildDir, n))}`));
   return sha256([recipeText, ...stats, ...hashes].join('\n'));
 }
@@ -340,9 +342,9 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
   /* 这把锁也是容量淘汰与 gc 的互斥（store/gc 的 buildDirLock）：持有期间目录不会被移走；开始与结束各 touch 一次，修改时间 = 最近使用 */
   return withLock(buildDirLock(buildDir), async () => {
     await prepareBuildDir(buildDir, board, req.clean);
-    await touch(buildDir);
     /* 全部配方在固定工作目录里执行：调用方的 cwd 不进目标文件与 ELF（GCC -g 的 DW_AT_comp_dir），全局缓存跨工作树、跨宿主进程命中 */
-    board.props.set(RECIPE_CWD, await recipeCwd(dirs(ctx.env).cache));
+    const [, cwd] = await Promise.all([touch(buildDir), recipeCwd(dirs(ctx.env).cache)]);
+    board.props.set(RECIPE_CWD, cwd);
     await useNativeTools(ctx, board.props); // 配方里的 esptool 换成进程内实现的替身（recipeText/工具闭包已按真工具记录）
     let t = lap('resolve', t0);
     /* jobs：显式的 ITERB_JOBS / config.json 优先，否则这时读一次空闲内存（core/jobs 的 buildJobs：min(核数, 空闲内存 / 编译器峰值)，至少 1）；
@@ -355,8 +357,10 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
     await pruneSketchDir(sketch, path.join(buildDir, 'sketch'));
     await runHooks(board.props, 'prebuild', opts);
     t = lap('prebuild', t);
-    const staged = await stageSketch(sketch, path.join(buildDir, 'sketch'));
-    const libs = await libraryCandidates(ctx, board, sketch, req, pins);
+    const [staged, libs] = await Promise.all([
+      stageSketch(sketch, path.join(buildDir, 'sketch')),
+      libraryCandidates(ctx, board, sketch, req, pins),
+    ]);
     const identity = await identityOf({ ...inputs, extraSources: req.extraSources, onDemandSources: req.onDemandSources, libs });
     /* 全局缓存（目标文件、依赖发现）的作用域：键里的构建目录、sketch 目录换占位符；平台、工具与库存储的版本目录发布后不可变（路径即身份） */
     const cacheScope = {

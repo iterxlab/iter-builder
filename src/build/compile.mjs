@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 ./recipe 的 recipeCommand/runCommand/pool/quoteList/responseFileDigests/buildRecipeContext，./search 的 searchScope，core/fsx 的 sha256/writeFileAtomic，./progress 的 NO_UNITS；
  *          opts.cache 为 ./objcache 的全局目标文件缓存，opts.units 为 ./progress 的单元进度。
- * [OUTPUT]: 对外提供 objectPath、unitCommand、unitUpToDate(props, unit)、compileUnits(units, props, opts) → {objects, commands, compiled, restored, shared}、parseDepfile、CPP_SOURCE。
+ * [OUTPUT]: 对外提供 objectPath、unitCommand、unitCommands(units, props)、unitUpToDate(props, unit)、compileUnits(units, props, opts) → {objects, commands, compiled, restored, shared}、parseDepfile、CPP_SOURCE。
  * [POS]: build 的编译单元层；按语言选配方，增量判定 = 命令指纹（含 @file 内容）+ gcc .d 依赖时间戳，并行执行；构建目录内不是最新的单元先查全局目标文件缓存（restored），
  *        未命中才编译（compiled）并入缓存；同一进程里并行的构建同时缺同一单元时只有一个编译，其余等它入缓存后复制（objcache 的 share，结局 shared，等待期间报 units.wait）；
  *        编译器子进程经 opts.slots（build 传进程唯一的 processJobLimit）限流，等领头者、查缓存、复制时不占槽；Windows 非 ASCII 项目输入输出相对 cwd，响应文件与依赖同基准解析，
@@ -291,11 +291,16 @@ export async function unitUpToDate(props, u) {
  * @returns {{objects: string[], commands: object[], compiled: number, restored: number, shared: number}}
  *   restored：从全局缓存复制、缓存里本来就有的；shared：等同一进程里并行构建编完同一单元后复制的（不计入 restored）。
  */
+/** 批量生成多个编译单元的配方命令（共享 recipeContext、searchScope 与 includes 引用缓存）。 */
+export function unitCommands(units, props) {
+  const batch = createUnitCommandBatch(props);
+  return units.map((u) => buildUnitCommand(props, u, batch));
+}
+
 export async function compileUnits(units, props, opts) {
   let compiled = 0; let restored = 0; let shared = 0;
   const { cache, units: progress = NO_UNITS } = opts;
-  const batch = createUnitCommandBatch(props);
-  const commands = units.map((u) => buildUnitCommand(props, u, batch));
+  const commands = opts.commands ?? unitCommands(units, props);
   const defaultCwd = commands[0]?.cwd ?? process.cwd();
   const digests = await responseFileDigests(commands.map((c) => c.line), commands[0]?.cwd);
   const fpTail = fingerprintTail(digests, defaultCwd);

@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ./compile 的 compileUnits/objectPath，./recipe 的 runHooks/runCommand/recipeCommand/buildRecipeContext（Windows Unicode 归档路径），core/fsx，core/config 的 dirs。
+ * [INPUT]: 依赖 ./compile 的 compileUnits/objectPath/unitCommands，./recipe 的 runHooks/runCommand/recipeCommand/buildRecipeContext（Windows Unicode 归档路径），core/fsx，core/config 的 dirs。
  * [OUTPUT]: 对外提供 buildCore({board, buildDir, env, log, jobs, slots?, signal, objectCache?, progress}) → {archive, variantObjects, cacheHit, compiled, restored, shared, commands, key}、archive(props, archivePath, objects, opts, label?)（按 recipe.ar.pattern 重建归档）。
  *           progress：./progress 的 buildProgress；core 要编译（缓存未命中）时报 'core' 阶段的单元进度，命中时不报。
  * [POS]: build 的 core 层；core 源码编译 + 归档成 core.a，variant 目标单独链接（Arduino 语义）。
@@ -14,7 +14,7 @@ import path from 'node:path';
 import { dirs } from '../core/config.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
 import { exists, renameRetry, rmrf, sha256, walkFiles } from '../core/fsx.mjs';
-import { compileUnits, objectPath, unitCommand } from './compile.mjs';
+import { compileUnits, objectPath, unitCommands } from './compile.mjs';
 import { buildRecipeContext, recipeCommand, responseFileDigests, runCommand, runHooks } from './recipe.mjs';
 
 const SRC = /\.(c|cpp|cc|cxx|S)$/;
@@ -25,8 +25,12 @@ async function coreUnits(props, buildDir) {
   const variantPath = props.get('build.variant.path');
   const includes = [corePath, ...(variantPath ? [variantPath] : [])];
   const unit = (root) => (source) => ({ source, object: objectPath(buildDir, 'core', root, source), includes });
-  const core = (await walkFiles(corePath)).filter((f) => SRC.test(f)).map(unit(corePath));
-  const variant = variantPath ? (await walkFiles(variantPath)).filter((f) => SRC.test(f)).map(unit(variantPath)) : [];
+  const [coreFiles, variantFiles] = await Promise.all([
+    walkFiles(corePath),
+    variantPath ? walkFiles(variantPath) : [],
+  ]);
+  const core = coreFiles.filter((f) => SRC.test(f)).map(unit(corePath));
+  const variant = variantPath ? variantFiles.filter((f) => SRC.test(f)).map(unit(variantPath)) : [];
   return { core, variant };
 }
 
@@ -48,21 +52,49 @@ async function sketchHeaderDigest(dir) {
   return sha256(parts.join('\n'));
 }
 
-/* 只替换完整的路径记号（后面紧跟引号、空白或行尾），不误伤以它为前缀的其他路径 */
-const replacePath = (line, target, token) => (target
-  ? line.split(target).reduce((out, rest, i) => (i === 0 ? rest : out + (/^(["\s]|$)/.test(rest) ? token : target) + rest), '')
-  : line);
+/* 只替换完整的路径记号（后面紧跟引号、空白或行尾），不误伤以它为前缀的其他路径（indexOf 单遍扫描免 split/regex） */
+function replacePath(line, target, token) {
+  if (!target) return line;
+  const tlen = target.length;
+  let pos = line.indexOf(target);
+  if (pos < 0) return line;
+  let out = '';
+  let last = 0;
+  while (pos >= 0) {
+    const after = pos + tlen;
+    const endBoundary = after >= line.length
+      || line.charCodeAt(after) === 34
+      || line.charCodeAt(after) <= 32
+      || (line.charCodeAt(after) >= 160 && /\s/.test(line[after]));
+    if (endBoundary) {
+      out += line.slice(last, pos) + token;
+      last = after;
+      pos = line.indexOf(target, after);
+    } else {
+      pos = line.indexOf(target, pos + 1);
+    }
+  }
+  return out + line.slice(last);
+}
 
 export async function cacheKey(commands, buildDir, { sketchForms = [], sketchDir = null } = {}) {
   const lines = commands.map((c) => c.line);
   const forms = [...new Set(sketchForms.filter((f) => f && f !== '.'))].sort((a, b) => b.length - a.length);
-  const normalize = (l) => forms.reduce((s, f) => replacePath(s, f, '<SKETCH>'), l.split(buildDir).join('<BUILD>'));
+  const normalize = (l) => {
+    let s = l.includes(buildDir) ? l.split(buildDir).join('<BUILD>') : l;
+    for (let i = 0; i < forms.length; i++) s = replacePath(s, forms[i], '<SKETCH>');
+    return s;
+  };
   const norm = lines.map(normalize);
-  const contents = (await responseFileDigests(lines, commands[0]?.cwd)).map(([file, digest]) => `${file.split(buildDir).join('<BUILD>')}=${digest}`);
+  const [rspDigests, sketchDigest] = await Promise.all([
+    responseFileDigests(lines, commands[0]?.cwd),
+    sketchHeaderDigest(sketchDir),
+  ]);
+  const contents = rspDigests.map(([file, digest]) => `${file.split(buildDir).join('<BUILD>')}=${digest}`);
   /* v3：编译的工作目录入键——GCC -g 把它写进每个目标文件的 DW_AT_comp_dir（构建目录作 cwd 时换占位符，与命令同样处理） */
   const at = path.resolve(commands[0]?.cwd ?? process.cwd());
   const cwd = at === path.resolve(buildDir) ? '<BUILD>' : at;
-  return sha256(['iterb-core-v3', ...norm, ...contents.sort(), `cwd=${cwd}`, `sketch-headers=${await sketchHeaderDigest(sketchDir)}`].join('\n'));
+  return sha256(['iterb-core-v3', ...norm, ...contents.sort(), `cwd=${cwd}`, `sketch-headers=${sketchDigest}`].join('\n'));
 }
 
 /* 只有直接调用 GNU/LLVM 风格 ar 时才能一次塞多个目标文件；包装脚本（如 CH55x 的 sdar.sh）只认单个 */
@@ -90,12 +122,13 @@ export async function archive(props, archivePath, objects, opts, label = 'archiv
 
 async function restore(entry, archivePath, variantObjects) {
   if (!(await exists(path.join(entry, 'core.a')))) return false;
-  await fs.mkdir(path.dirname(archivePath), { recursive: true });
-  await fs.copyFile(path.join(entry, 'core.a'), archivePath);
-  await Promise.all(variantObjects.map(async (obj, i) => {
-    await fs.mkdir(path.dirname(obj), { recursive: true });
-    await fs.copyFile(path.join(entry, `variant-${i}.o`), obj);
-  }));
+  const dirsToCreate = new Set([path.dirname(archivePath)]);
+  for (let i = 0; i < variantObjects.length; i++) dirsToCreate.add(path.dirname(variantObjects[i]));
+  await Promise.all([...dirsToCreate].map((d) => fs.mkdir(d, { recursive: true })));
+  await Promise.all([
+    fs.copyFile(path.join(entry, 'core.a'), archivePath),
+    ...variantObjects.map((obj, i) => fs.copyFile(path.join(entry, `variant-${i}.o`), obj)),
+  ]);
   return true;
 }
 
@@ -107,8 +140,10 @@ async function store(entry, archivePath, variantObjects) {
   if (await exists(path.join(entry, 'core.a'))) return;
   const tmp = `${entry}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
   await fs.mkdir(tmp, { recursive: true });
-  await fs.copyFile(archivePath, path.join(tmp, 'core.a'));
-  await Promise.all(variantObjects.map((obj, i) => fs.copyFile(obj, path.join(tmp, `variant-${i}.o`))));
+  await Promise.all([
+    fs.copyFile(archivePath, path.join(tmp, 'core.a')),
+    ...variantObjects.map((obj, i) => fs.copyFile(obj, path.join(tmp, `variant-${i}.o`))),
+  ]);
   if (await exists(path.join(entry, 'core.a'))) { await rmrf(tmp); return; }
   await rmrf(entry);
   try { await renameRetry(tmp, entry); } catch (e) {
@@ -124,23 +159,28 @@ export async function buildCore({ board, buildDir, env, log, jobs, slots, signal
   const { core, variant } = await coreUnits(props, buildDir);
   const archivePath = path.join(buildDir, 'core', 'core.a');
   const units = [...core, ...variant];
-  const commands = units.map((u) => ({ ...unitCommand(props, u), file: u.source }));
+  const rawCommands = unitCommands(units, props);
+  const commands = rawCommands.map((c, i) => ({ ...c, file: units[i].source }));
   const sketchDir = props.has('build.source.path') ? props.resolve('build.source.path') : null;
   const sketchForms = sketchDir ? [sketchDir, buildRecipeContext(props).file(sketchDir)] : [];
   const key = await cacheKey(commands, buildDir, { sketchForms, sketchDir });
   const entry = path.join(dirs(env).cache, 'core', key);
   const variantObjects = variant.map((u) => u.object);
-  let cacheHit = false; let compiled = 0; let restored = 0; let shared = 0;
-  if (await exists(archivePath) && (await fs.readFile(`${archivePath}.key`, 'utf8').catch(() => '')) === key) cacheHit = true;
+  let cacheHit = false; let localHit = false; let compiled = 0; let restored = 0; let shared = 0;
+  const [hasArchive, savedKey] = await Promise.all([
+    exists(archivePath),
+    fs.readFile(`${archivePath}.key`, 'utf8').catch(() => ''),
+  ]);
+  if (hasArchive && savedKey === key) { cacheHit = true; localHit = true; }
   else if (await restore(entry, archivePath, variantObjects)) cacheHit = true;
   if (!cacheHit) {
     const tracker = progress.units('core', units.length);
-    ({ compiled, restored, shared } = await compileUnits(units, props, { jobs, slots, log, signal, cache: objectCache?.(), units: tracker }));
+    ({ compiled, restored, shared } = await compileUnits(units, props, { jobs, slots, log, signal, cache: objectCache?.(), units: tracker, commands: rawCommands }));
     tracker.finish();
     await archive(props, archivePath, core.map((u) => u.object), opts);
     await store(entry, archivePath, variantObjects);
   }
-  await fs.writeFile(`${archivePath}.key`, key);
+  if (!localHit) await fs.writeFile(`${archivePath}.key`, key);
   await runHooks(props, 'core.postbuild', opts);
   return { archive: archivePath, variantObjects, cacheHit, compiled, restored, shared, commands, key };
 }
