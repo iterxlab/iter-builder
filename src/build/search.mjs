@@ -487,10 +487,40 @@ async function listDir(root) {
 const fixedListings = new Map(); // 目录（原样写法）→ Promise<Set|null>：递归清单
 const fixedEntries = new Map(); // 目录 → Promise<Set|null>：只列一层（含 .. 的名字逐段走）
 const fixedNames = new Map(); // 文件（实际路径）→ Promise<string[]|null>
+const fixedNamesResolved = new Map(); // 文件（实际路径）→ string[]|null（已解析同步快路径）
 const fixedReals = new Map(); // 路径 → 实际路径
-const fixedFiles = new Map(); // 原样路径 → {file, dir, size, mtimeMs}（文件与所在目录的实际路径及 stat）
+const fixedFiles = new Map(); // 原样路径 → {file, dir, dirRaw, id, size, mtimeMs}（文件与所在目录的实际路径及 stat）
 const fixedDirStats = new Map(); // 原样路径 → Promise<fs.Stats|null>：目录 stat（存在性 + mtimeMs）
 const fixedDotted = new Map(); // 不可变锚点下拼出的路径 → Promise<boolean>：是不是文件
+const fixedChainIndexes = new Map(); // 不可变搜索链键 → {locs, index: Map<key, Loc[]>}（O(1) 反查哪些不可变目录含该头文件）
+const MAX_CHAIN_INDEXES = 16;
+
+function getFixedChainIndex(fixedChain) {
+  if (!fixedChain.length) return null;
+  const key = fixedChain.map((l) => l.folded).join('\n');
+  const cached = fixedChainIndexes.get(key);
+  if (cached && cached.locs.length === fixedChain.length) {
+    let same = true;
+    for (let i = 0; i < fixedChain.length; i++) {
+      if (cached.locs[i] !== fixedChain[i]) { same = false; break; }
+    }
+    if (same) return cached.index;
+  }
+  const index = new Map();
+  for (let i = 0; i < fixedChain.length; i++) {
+    const loc = fixedChain[i];
+    for (const k of loc.list) {
+      const arr = index.get(k);
+      if (arr) arr.push(loc);
+      else index.set(k, [loc]);
+    }
+  }
+  if (fixedChainIndexes.size >= MAX_CHAIN_INDEXES) {
+    fixedChainIndexes.delete(fixedChainIndexes.keys().next().value);
+  }
+  fixedChainIndexes.set(key, { locs: fixedChain.slice(), index });
+  return index;
+}
 
 const readNames = (file) => fs.readFile(file).then((b) => ({ ok: true, names: includeLookups(b.toString('utf8')) }), () => ({ ok: false, names: null }));
 const namesIn = (file) => readNames(file).then((r) => r.names);
@@ -667,7 +697,16 @@ export async function searchPlan(cmd, opts = {}) {
     for (let i = 0; i < info.dirs.length; i++) addChainDir(info.dirs[i].raw);
     for (let i = 0; i < builtin.length; i++) addChainDir(builtin[i]);
     const chainLocs = hasPendingLoc ? await Promise.all(chain) : chain;
-    for (let i = 0; i < chainLocs.length; i++) if (chainLocs[i].list === null) return identity(cmd);
+    const fixedChain = [];
+    const mutableChain = [];
+    for (let i = 0; i < chainLocs.length; i++) {
+      const loc = chainLocs[i];
+      if (loc.list === null) return identity(cmd);
+      if (loc.fixed) fixedChain.push(loc);
+      else mutableChain.push(loc);
+    }
+    const fixedIndex = getFixedChainIndex(fixedChain);
+    const matchedLocs = new Set();
 
     /* 含 .. 的名字：Windows 按字面规范化路径（Win32 的语义），POSIX 从目录的实际路径往上；之后逐段在一层清单里找，不逐个目录试打开 */
     /* 锚点 = 位置往上 up 层（同一位置、同一层数本计划内只算一次）；不可变锚点下的结论进程级记忆 */
@@ -740,23 +779,46 @@ export async function searchPlan(cmd, opts = {}) {
       else if (!dotted.has(n)) { dotted.set(n, shape); fresh.push(n); }
       return shape;
     };
-    const probeAt = async (loc, n, shape) => {
-      if (shape.key !== undefined ? loc.list.has(shape.key) : await dottedAt(loc, n, shape)) work.push(`${loc.raw}/${n}`);
+    const dottedPairs = [];
+    const enqueueFound = (found, loc) => {
+      for (let i = 0; i < found.length; i++) {
+        const n = found[i];
+        const shape = addName(n);
+        if (!shape) continue;
+        if (shape.key !== undefined) {
+          if (loc.list.has(shape.key)) work.push(`${loc.raw}/${n}`);
+        } else {
+          dottedPairs.push({ n, loc, shape });
+        }
+      }
+    };
+    const visitSync = (p) => {
+      const known = fixedFiles.get(p);
+      if (!known || !ownerRoot(known.file) || !ownerRoot(known.dir)) return false;
+      if (visited.has(known.id)) return true;
+      const found = fixedNamesResolved.get(known.file);
+      if (found === undefined) return false;
+      const loc = fixedLocs.get(known.dirRaw);
+      if (!loc || !ownerRoot(loc.real)) return false;
+      visited.add(known.id);
+      if (found === null || loc.list === null) { ok = false; return true; }
+      enqueueFound(found, loc);
+      return true;
     };
     const visit = async (p) => {
       let known = fixedFiles.get(p);
       if (!known || !fixed(known.file) || !fixed(known.dir)) {
         const st = await statOf(p);
-        if (!st?.isFile()) return [];
-        const [file, dir] = await Promise.all([real(p), real(path.dirname(p))]);
-        if (!file || !dir) { ok = false; return []; }
-        known = { file, dir, size: st.size, mtimeMs: st.mtimeMs };
+        if (!st?.isFile()) return null;
+        const dirRaw = path.dirname(p);
+        const [file, dir] = await Promise.all([real(p), real(dirRaw)]);
+        if (!file || !dir) { ok = false; return null; }
+        known = { file, dir, dirRaw, id: `${fold(file)}\n${fold(dir)}`, size: st.size, mtimeMs: st.mtimeMs };
         if (fixed(file) && fixed(dir)) fixedFiles.set(p, known);
         else if (!fixed(file)) watch(file, st);
       }
-      const id = `${fold(known.file)}\n${fold(known.dir)}`;
-      if (visited.has(id)) return [];
-      visited.add(id);
+      if (visited.has(known.id)) return null;
+      visited.add(known.id);
       if (!scanned.has(known.file)) {
         const owner = ownerRoot(known.file);
         if (owner) {
@@ -765,10 +827,14 @@ export async function searchPlan(cmd, opts = {}) {
               const store = await owner.store();
               const fileKey = relKey(owner.real, known.file);
               const cached = store && fileKey !== null ? store.getNames(fileKey, known.size, known.mtimeMs) : undefined;
-              if (cached !== undefined) return cached;
+              if (cached !== undefined) {
+                fixedNamesResolved.set(known.file, cached);
+                return cached;
+              }
               const res = await readNames(p);
               if (!res.ok) { fixedNames.delete(known.file); return null; }
               if (store && fileKey !== null) store.setNames(fileKey, known.size, known.mtimeMs, res.names);
+              fixedNamesResolved.set(known.file, res.names);
               return res.names;
             })();
             fixedNames.set(known.file, pending);
@@ -779,23 +845,22 @@ export async function searchPlan(cmd, opts = {}) {
         }
       }
       const found = await scanned.get(known.file);
-      if (found === null) { ok = false; return []; }
-      const loc = await location(path.dirname(p));
-      if (loc.list === null) { ok = false; return []; }
+      if (found === null) { ok = false; return null; }
+      const loc = await location(known.dirRaw);
+      if (loc.list === null) { ok = false; return null; }
       if (!loc.fixed) usedLocations.set(loc.raw, loc);
-      return found.map((n) => ({ n, loc }));
+      return { found, loc };
     };
 
     /* 起点：源文件；-include / -imacros 的相对名字先找 cwd（再走搜索链）；GCC 在 glibc 目标上隐式预包含的 stdc-predef.h 只走搜索链 */
     absolutes.push(path.resolve(cwd, scope.source));
     for (const n of info.forced) if (!absolute(n)) absolutes.push(path.resolve(cwd, n));
     for (const n of [...info.forced, 'stdc-predef.h']) addName(n);
-    for (const loc of chainLocs) if (!loc.fixed) usedLocations.set(loc.raw, loc);
-    const pairs = [];
-    while (ok && (work.length || fresh.length || pairs.length || absolutes.length)) {
+    for (const loc of mutableChain) usedLocations.set(loc.raw, loc);
+    while (ok && (work.length || fresh.length || dottedPairs.length || absolutes.length)) {
       if (signal?.aborted) return identity(cmd);
-      const absBatch = absolutes.splice(0);
-      if (absBatch.length) {
+      if (absolutes.length) {
+        const absBatch = absolutes.splice(0);
         const checked = await Promise.all(absBatch.map(async (p) => {
           const st = await statOf(p);
           const r = st ? await real(p) : null;
@@ -806,33 +871,66 @@ export async function searchPlan(cmd, opts = {}) {
           if (st?.isFile()) work.push(p);
         }
       }
-      const batch = work; work = [];
-      for (const found of await Promise.all(batch.map(visit))) {
-        for (const { n, loc } of found) { const shape = addName(n); if (shape) pairs.push({ n, loc, shape }); }
-      }
-      if (!ok) break;
-      for (const n of fresh.splice(0)) {
-        const shape = shapeOf(n);
-        if (shape.key !== undefined) { for (const loc of chainLocs) if (loc.list.has(shape.key)) work.push(`${loc.raw}/${n}`); continue; }
-        for (const { a, locs } of await groupsFor(shape.up)) {
-          if (!(await dottedIn(a, shape))) continue;
-          for (const loc of locs) { dottedHolders.add(loc.raw); work.push(`${loc.raw}/${n}`); }
+      if (work.length) {
+        const batch = work; work = [];
+        let asyncWork = null;
+        for (let i = 0; i < batch.length; i++) {
+          const p = batch[i];
+          if (!visitSync(p)) {
+            if (!asyncWork) asyncWork = [p];
+            else asyncWork.push(p);
+          }
+        }
+        if (asyncWork) {
+          const results = await Promise.all(asyncWork.map(visit));
+          for (let i = 0; i < results.length; i++) {
+            const r = results[i];
+            if (r) enqueueFound(r.found, r.loc);
+          }
         }
       }
-      await Promise.all(pairs.splice(0).map(({ n, loc, shape }) => probeAt(loc, n, shape)));
+      if (!ok) break;
+      if (fresh.length) {
+        const freshBatch = fresh.splice(0);
+        for (let i = 0; i < freshBatch.length; i++) {
+          const n = freshBatch[i];
+          const shape = shapeOf(n);
+          if (shape.key !== undefined) {
+            if (fixedIndex) {
+              const hits = fixedIndex.get(shape.key);
+              if (hits) {
+                for (let j = 0; j < hits.length; j++) {
+                  const loc = hits[j];
+                  matchedLocs.add(loc);
+                  work.push(`${loc.raw}/${n}`);
+                }
+              }
+            }
+            for (let j = 0; j < mutableChain.length; j++) {
+              const loc = mutableChain[j];
+              if (loc.list.has(shape.key)) {
+                matchedLocs.add(loc);
+                work.push(`${loc.raw}/${n}`);
+              }
+            }
+            continue;
+          }
+          for (const { a, locs } of await groupsFor(shape.up)) {
+            if (!(await dottedIn(a, shape))) continue;
+            for (const loc of locs) { dottedHolders.add(loc.raw); work.push(`${loc.raw}/${n}`); }
+          }
+        }
+      }
+      if (dottedPairs.length) {
+        await Promise.all(dottedPairs.splice(0).map(async ({ n, loc, shape }) => {
+          if (await dottedAt(loc, n, shape)) work.push(`${loc.raw}/${n}`);
+        }));
+      }
     }
     if (!ok) return identity(cmd);
 
     /* 拿掉：命令里来自不可变目录、存在、没有任何闭包名字（含 .. 的按拼出的路径问）、也没有预编译头的目录 */
-    const keys = [...names.keys()];
-    const needed = (loc) => {
-      const list = loc.list;
-      if (list.size > 0) {
-        for (let i = 0; i < keys.length; i++) if (list.has(keys[i])) return true;
-        if (hasGch(list)) return true;
-      }
-      return dottedHolders.has(loc.raw);
-    };
+    const needed = (loc) => matchedLocs.has(loc) || (loc.list.size > 0 && hasGch(loc.list)) || dottedHolders.has(loc.raw);
     const needs = new Map();
     let dropped = 0;
     const byRaw = new Map();
@@ -872,8 +970,9 @@ export async function searchPlan(cmd, opts = {}) {
     if (!rendered) return identity(cmd);
 
     /* 运行后核对：可变文件的 stat、可变目录里闭包名字的存在性（重新列目录） */
-    const presence = (lists) => JSON.stringify(lists.map((l) => (l === null ? null : keys.filter((k) => l.has(k)))));
     const mutable = [...usedLocations.values()];
+    const keys = mutable.length ? [...names.keys()] : [];
+    const presence = (lists) => JSON.stringify(lists.map((l) => (l === null ? null : keys.filter((k) => l.has(k)))));
     const before = presence(mutable.map((l) => l.list));
     const stale = async () => {
       const watchedEntries = [...watched];
