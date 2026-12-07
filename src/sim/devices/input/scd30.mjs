@@ -62,23 +62,29 @@ const OUTPUTS = publishes('status', {
 const firmwareWord = { ...int(0, 0xffff, 0x0342), parse: (v) => (typeof v === 'string' ? parseInt(v, 16) : Number(v)), hint: '16-bit word major << 8 | minor, e.g. "0x0342" = 3.66' };
 
 /* CRC-8（1.1.3 节）：多项式 0x31，初值 0xFF，不反射，无终值异或 */
-function crc8(bytes) {
-  let crc = 0xff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ 0x31) & 0xff : (crc << 1) & 0xff;
-  }
-  return crc;
+const CRC8_31 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let b = 0; b < 8; b++) c = c & 0x80 ? ((c << 1) ^ 0x31) & 0xff : (c << 1) & 0xff;
+  CRC8_31[i] = c;
 }
+const crc8Word = (hi, lo) => CRC8_31[CRC8_31[0xff ^ hi] ^ lo];
 
-const word = (value) => [value >> 8, value & 0xff, crc8([value >> 8, value & 0xff])];
+const word = (value) => {
+  const hi = (value >> 8) & 0xff; const lo = value & 0xff;
+  return [hi, lo, crc8Word(hi, lo)];
+};
 const hex = (code) => `0x${code.toString(16).padStart(4, '0')}`;
 
 /* 大端单精度浮点拆成高、低两个字，各带 CRC（表 2） */
-function float(value) {
-  const view = new DataView(new ArrayBuffer(4));
-  view.setFloat32(0, value);
-  return [...word(view.getUint16(0)), ...word(view.getUint16(2))];
+const FLOAT_BUF = new Uint8Array(4);
+const FLOAT_VIEW = new DataView(FLOAT_BUF.buffer);
+function writeFloat(out, offset, value) {
+  FLOAT_VIEW.setFloat32(0, value);
+  const b0 = FLOAT_BUF[0]; const b1 = FLOAT_BUF[1];
+  const b2 = FLOAT_BUF[2]; const b3 = FLOAT_BUF[3];
+  out[offset] = b0; out[offset + 1] = b1; out[offset + 2] = crc8Word(b0, b1);
+  out[offset + 3] = b2; out[offset + 4] = b3; out[offset + 5] = crc8Word(b2, b3);
 }
 
 export const scd30 = {
@@ -95,7 +101,8 @@ export const scd30 = {
     let frame = []; let op = null; let answer = null; let out = []; let sent = 0;
     let measurements = 0; let reads = 0; let ignored = 0; let unmodeled = 0;
 
-    const showReady = () => { if (io.has('rdy')) io.drive('rdy', ready ? 1 : 0); };
+    const hasRdy = io.has('rdy');
+    const showReady = () => { if (hasRdy) io.drive('rdy', ready ? 1 : 0); };
     const ignore = (code, reason) => { ignored++; io.emit('ignored', { command: hex(code), reason }); };
     const cancel = () => { timer?.(); timer = null; };
 
@@ -153,7 +160,7 @@ export const scd30 = {
       if (!op) return;
       if (!op.set) { ignore(code(), 'command takes no argument'); return; }
       const [, , msb, lsb, crc] = frame;
-      if (crc8([msb, lsb]) !== crc) { ignore(code(), 'argument CRC mismatch'); return; }
+      if (crc8Word(msb, lsb) !== crc) { ignore(code(), 'argument CRC mismatch'); return; }
       const value = (msb << 8) | lsb;
       if (!op.ok(value)) { ignore(code(), `argument ${value} out of range`); return; }
       op.set(value); io.mark();
@@ -161,7 +168,11 @@ export const scd30 = {
     const readout = () => {
       ready = false; showReady(); reads++; io.mark();
       io.emit('read', { ...buffer, reads });
-      return [buffer.co2, buffer.temperature, buffer.humidity].flatMap(float);
+      const bytes = new Uint8Array(18);
+      writeFloat(bytes, 0, buffer.co2);
+      writeFloat(bytes, 6, buffer.temperature);
+      writeFloat(bytes, 12, buffer.humidity);
+      return bytes;
     };
 
     io.i2c(ADDRESS, {

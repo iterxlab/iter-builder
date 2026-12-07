@@ -107,18 +107,21 @@ function createBmp388(io, typeName) {
   let intActive = false; let intTimer = null; let driven;
   const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
 
+  const hasInt = io.has('int');
+  let invMemo = null; let compMemo = null;
   const mode = () => (regs[REG.pwrCtrl] >> 4) & 3;
   const osr = () => ({ p: regs[REG.osr] & 7, t: (regs[REG.osr] >> 3) & 7 });
   const enabled = () => ({ p: Boolean(regs[REG.pwrCtrl] & 1), t: Boolean(regs[REG.pwrCtrl] & 2) });
   const durationUs = () => {
-    const o = osr(); const e = enabled();
-    return 234 + (e.p ? 392 + 2 ** Math.min(o.p, 5) * 2000 : 0) + (e.t ? 313 + 2 ** Math.min(o.t, 5) * 2000 : 0);
+    const osrReg = regs[REG.osr]; const pwr = regs[REG.pwrCtrl];
+    const op = osrReg & 7; const ot = (osrReg >> 3) & 7;
+    return 234 + ((pwr & 1) ? 392 + (1 << (op < 5 ? op : 5)) * 2000 : 0) + ((pwr & 2) ? 313 + (1 << (ot < 5 ? ot : 5)) * 2000 : 0);
   };
   const periodUs = () => 5000 * 2 ** Math.min(regs[REG.odr] & 0x1f, 17);
   const coef = () => IIR[(regs[REG.config] >> 1) & 7];
 
   const updateInt = () => {
-    if (!io.has('int')) return;
+    if (!hasInt) return;
     const ctrl = regs[REG.intCtrl]; const high = Boolean(ctrl & 2); const od = Boolean(ctrl & 1);
     const level = intActive === high ? 1 : 0;
     const next = od && level === 1 ? null : level;
@@ -127,26 +130,45 @@ function createBmp388(io, typeName) {
   const setData = (base, code) => { regs[base] = code & 0xff; regs[base + 1] = (code >> 8) & 0xff; regs[base + 2] = (code >> 16) & 0xff; };
   const finish = () => {
     conversion = null;
-    const o = osr(); const e = enabled(); const c = coef();
+    const osrReg = regs[REG.osr]; const pwr = regs[REG.pwrCtrl];
+    const op = osrReg & 7; const ot = (osrReg >> 3) & 7;
+    const ep = (pwr & 1) !== 0; const et = (pwr & 2) !== 0;
+    const c = IIR[(regs[REG.config] >> 1) & 7];
     /* 码格：不开 IIR 时分辨率 16 + osr 位；开 IIR 时滤波输出全 24 位（§3.4.1 表 6/7 与注 8） */
-    const steps = c ? { p: 1, t: 1 } : { p: 2 ** (8 - Math.min(o.p, 5)), t: 2 ** (8 - Math.min(o.t, 5)) };
-    const adc = inverse(calib, scene.temperature, scene.pressure * 100, steps);
+    const sp = c ? 1 : 1 << (8 - (op < 5 ? op : 5));
+    const st = c ? 1 : 1 << (8 - (ot < 5 ? ot : 5));
+    const tScene = scene.temperature; const pScene = scene.pressure;
+    let adc;
+    if (invMemo && invMemo.t === tScene && invMemo.p === pScene && invMemo.sp === sp && invMemo.st === st) {
+      adc = invMemo.adc;
+    } else {
+      adc = inverse(calib, tScene, pScene * 100, { p: sp, t: st });
+      invMemo = { t: tScene, p: pScene, sp, st, adc };
+    }
     /* IIR 作用于 ADC 码：第一个值原样通过并成为滤波器初值 */
-    const filtered = (key, value) => {
-      filter[key] = filter[key] === null || c === 0 ? value : (filter[key] * c + value) / (c + 1);
-      return Math.round(filter[key]);
-    };
-    if (e.t) raw.t = filtered('t', adc.ut);
-    if (e.p) raw.p = filtered('p', adc.up);
-    if (e.p) setData(0x04, raw.p);
-    if (e.t) setData(0x07, raw.t);
-    regs[REG.status] |= (e.p ? DRDY_PRESS : 0) | (e.t ? DRDY_TEMP : 0);
+    if (et) {
+      filter.t = filter.t === null || c === 0 ? adc.ut : (filter.t * c + adc.ut) / (c + 1);
+      raw.t = Math.round(filter.t);
+      setData(0x07, raw.t);
+    }
+    if (ep) {
+      filter.p = filter.p === null || c === 0 ? adc.up : (filter.p * c + adc.up) / (c + 1);
+      raw.p = Math.round(filter.p);
+      setData(0x04, raw.p);
+    }
+    regs[REG.status] |= (ep ? DRDY_PRESS : 0) | (et ? DRDY_TEMP : 0);
     conversions++;
     if (regs[REG.intCtrl] & 0x40) {
       regs[REG.intStatus] |= 0x08; intActive = true; updateInt();
       intTimer?.(); intTimer = regs[REG.intCtrl] & 0x04 ? null : io.after(2500, () => { intTimer = null; intActive = false; updateInt(); });
     }
-    const result = bmp388Compensate(calib, raw.t, raw.p);
+    let result;
+    if (compMemo && compMemo.rt === raw.t && compMemo.rp === raw.p) {
+      result = compMemo.res;
+    } else {
+      result = bmp388Compensate(calib, raw.t, raw.p);
+      compMemo = { rt: raw.t, rp: raw.p, res: result };
+    }
     io.emit('measure', { temperature: result.temperature, pressure: result.pressure / 100, rawTemperature: raw.t, rawPressure: raw.p, conversions });
     io.mark();
     if (mode() === 1 || mode() === 2) regs[REG.pwrCtrl] &= ~0x30;

@@ -106,7 +106,10 @@ export const pn532 = {
     let unmodeled = 0; let commands = 0; let errors = 0;
     const picc = iso14443aCard(io, io.params, (detail) => markUnmodeled(detail));
     let field = false; let samMode = 'lowVbat'; let irqDriven = true; let mxRtyPassive = RETRY_FOREVER;
-    let out = []; // 待主机取走的帧（队首就是 RDY 对应的那一帧）
+    let out = []; let outHead = 0; // 待主机取走的帧（队首就是 RDY 对应的那一帧）
+    const clearOut = () => { out.length = 0; outHead = 0; };
+    const hasIrq = io.has('irq');
+    const hasRst = io.has('rst');
     let lastResponse = null;
     let process = null; // 进行中的命令 { code, cancels: Set }
     let txn = null; // 当前 I2C 事务 { write, bytes } 或 { write: false, index, frame }
@@ -116,8 +119,8 @@ export const pn532 = {
     function markUnmodeled(detail) { unmodeled++; io.emit('unmodeled', detail); io.mark(); }
 
     const updateIrq = () => {
-      if (!io.has('irq')) return;
-      io.drive('irq', hardPowerDown ? null : irqDriven && out.length ? 0 : 1);
+      if (!hasIrq) return;
+      io.drive('irq', hardPowerDown ? null : irqDriven && outHead < out.length ? 0 : 1);
     };
     const offer = (frame) => { out.push(frame); updateIrq(); io.mark(); };
     const setField = (on) => { if (field !== on) { field = on; io.mark(); } picc.power(field && !hardPowerDown); };
@@ -281,10 +284,10 @@ export const pn532 = {
       if (frame.kind === 'nack') { if (lastResponse) offer(lastResponse); return; }
       // ACK 中止当前命令（6.2.2.1 d）；新命令中止旧命令、只应答新命令（6.2.2.2 b）
       abort();
-      out = []; updateIrq();
+      clearOut(); updateIrq();
       if (frame.kind === 'ack') { io.mark(); return; }
       commands++;
-      offer([...PN532.ack]);
+      offer(PN532.ack);
       const [tfi, code, ...params] = frame.data;
       process = { code, cancels: new Set() };
       io.emit('command', { command: code, params });
@@ -298,14 +301,19 @@ export const pn532 = {
       accept: () => !hardPowerDown,
       begin(write) {
         finishWrite(); // 重复起始结束上一笔写
-        txn = write ? { write: true, bytes: [] } : { write: false, index: 0, frame: out[0] ?? null };
+        txn = write ? { write: true, bytes: [] } : { write: false, index: 0, frame: outHead < out.length ? out[outHead] : null };
       },
       write(byte) { txn.bytes.push(byte); return true; },
       read() {
         const index = txn.index++;
         if (index === 0) return txn.frame ? 0x01 : 0x00;
         if (!txn.frame || index > txn.frame.length) return undefined;
-        if (index === 1) { out.shift(); updateIrq(); io.mark(); }
+        if (index === 1) {
+          out[outHead++] = undefined;
+          if (outHead === out.length) { out.length = 0; outHead = 0; }
+          else if (outHead >= 32 && outHead * 2 >= out.length) { out = out.slice(outHead); outHead = 0; }
+          updateIrq(); io.mark();
+        }
         return txn.frame[index - 1];
       },
       end() { finishWrite(); txn = null; },
@@ -313,30 +321,30 @@ export const pn532 = {
 
     function reset() {
       abort();
-      out = []; lastResponse = null; txn = null;
+      clearOut(); lastResponse = null; txn = null;
       samMode = 'lowVbat'; irqDriven = true; mxRtyPassive = RETRY_FOREVER; listed = false; crypto1 = false;
       setField(false);
       updateIrq();
     }
-    if (io.has('rst')) {
+    if (hasRst) {
       io.onPin('rst', (level) => {
         if (level === 0 && !hardPowerDown) { hardPowerDown = true; reset(); io.mark(); }
         else if (level === 1 && hardPowerDown) { hardPowerDown = false; reset(); io.emit('reset', { hard: true }); io.mark(); }
       });
     }
-    hardPowerDown = io.has('rst') && io.level('rst') === 0;
+    hardPowerDown = hasRst && io.level('rst') === 0;
     reset();
 
     const snapshot = () => ({
-      ...picc.card, antenna: field, ready: out.length > 0, poweredDown: hardPowerDown, cardState: picc.state(), samMode, crypto1,
+      ...picc.card, antenna: field, ready: outHead < out.length, poweredDown: hardPowerDown, cardState: picc.state(), samMode, crypto1,
       commands, ...picc.counts(), mifare: picc.classic(), errors, unmodeled,
     });
     return {
       state: snapshot,
       publish: () => ({ kind: 'rfid', data: publishedData(RFID_OUTPUTS, snapshot()) }),
       power(on) {
-        if (on) { hardPowerDown = io.has('rst') && io.level('rst') === 0; reset(); }
-        else { abort(); out = []; txn = null; field = false; listed = false; crypto1 = false; picc.off(); if (io.has('irq')) io.drive('irq', null); }
+        if (on) { hardPowerDown = hasRst && io.level('rst') === 0; reset(); }
+        else { abort(); clearOut(); txn = null; field = false; listed = false; crypto1 = false; picc.off(); if (hasIrq) io.drive('irq', null); }
         io.mark();
       },
       actions: { set(args) {

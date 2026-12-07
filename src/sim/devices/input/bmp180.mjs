@@ -91,18 +91,27 @@ const split = (ut) => {
 };
 
 /* 例题读法下 T 正好等于设定值的码段，从中点往外取分歧最少的码（15.0 °C 得例题的 UT 27898） */
+let tempMemo = null;
 function rawTemperature(celsius) {
+  if (tempMemo && tempMemo.celsius === celsius) return tempMemo.ut;
   const codes = codesFor(UT_MIN, 0xffff, (ut) => compensateTemperature(ut, EXAMPLE).t, Math.round(celsius * 10));
-  return codes.reduce((best, ut) => (split(ut) < split(best) ? ut : best));
+  const ut = codes.reduce((best, cur) => (split(cur) < split(best) ? cur : best));
+  tempMemo = { celsius, ut };
+  return ut;
 }
 
 /* 主读法补偿后正好等于设定值的码段里，取例题读法也最接近设定值的码，再取靠中点的；取不到时取主读法最近的码 */
+let pressMemo = null;
 function rawPressure(pa, celsius, oss) {
+  if (pressMemo && pressMemo.pa === pa && pressMemo.celsius === celsius && pressMemo.oss === oss) return pressMemo.up;
   const ut = rawTemperature(celsius); const target = Math.round(pa);
-  const [host, example] = [HOST, EXAMPLE].map((div) => pressureTerms(compensateTemperature(ut, div).b5, oss));
+  const host = pressureTerms(compensateTemperature(ut, HOST).b5, oss);
+  const example = pressureTerms(compensateTemperature(ut, EXAMPLE).b5, oss);
   const codes = codesFor(Math.max(0, host.b3), 2 ** (16 + oss) - 1, (up) => compensatePressure(host, up, oss), target);
   const miss = (up) => Math.abs(compensatePressure(example, up, oss) - target);
-  return codes.reduce((best, up) => (miss(up) < miss(best) ? up : best));
+  const up = codes.reduce((best, cur) => (miss(cur) < miss(best) ? cur : best));
+  pressMemo = { pa, celsius, oss, up };
+  return up;
 }
 
 /* 表 8：测量码 → 按 oss 索引的最大转换时间（µs）与结果位数；结果左对齐放进 0xF6–0xF8 的 24 位 */
