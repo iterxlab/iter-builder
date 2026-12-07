@@ -93,16 +93,24 @@ const CHIPS = {
 const SCENE = { co2: num(0, CO2_MAX, 400), temperature: num(-10, 60, 25), humidity: num(0, 100, 50), selfHeating: num(0, 20, 4) };
 
 /* CRC-8（表 40）：多项式 0x31，初值 0xFF，不反射，无终值异或；覆盖前面两个数据字节 */
+const CRC8_31 = new Uint8Array(256);
+for (let b = 0; b < 256; b++) {
+  let c = b;
+  for (let i = 0; i < 8; i++) c = c & 0x80 ? ((c << 1) ^ 0x31) & 0xff : (c << 1) & 0xff;
+  CRC8_31[b] = c;
+}
+
 function crc8(bytes) {
   let crc = 0xff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ 0x31) & 0xff : (crc << 1) & 0xff;
-  }
+  for (let i = 0; i < bytes.length; i++) crc = CRC8_31[crc ^ bytes[i]];
   return crc;
 }
 
-const word = (value) => [value >> 8, value & 0xff, crc8([value >> 8, value & 0xff])];
+const word = (value) => {
+  const hi = (value >> 8) & 0xff;
+  const lo = value & 0xff;
+  return [hi, lo, CRC8_31[CRC8_31[0xff ^ hi] ^ lo]];
+};
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const encode = (value, low, span) => clamp(Math.round(((value - low) / span) * 0xffff), 0, 0xffff);
 const hex = (code) => `0x${code.toString(16).padStart(4, '0')}`;

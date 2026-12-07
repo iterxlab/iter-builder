@@ -109,7 +109,12 @@ function angle(value, degWidth, decimals) {
   return `${pad(deg, degWidth)}${pad(Math.floor(minutes / scale), 2)}.${pad(minutes % scale, decimals)}`;
 }
 
-const checksum = (body) => [...body].reduce((x, c) => x ^ c.charCodeAt(0), 0).toString(16).toUpperCase().padStart(2, '0');
+const HEX_UPPER = Array.from({ length: 256 }, (_, i) => i.toString(16).toUpperCase().padStart(2, '0'));
+const checksum = (body) => {
+  let x = 0;
+  for (let i = 0; i < body.length; i++) x ^= body.charCodeAt(i);
+  return HEX_UPPER[x & 0xff];
+};
 const nmeaLine = (talker, type, fields) => { const body = `${talker}${type},${fields.join(',')}`; return `$${body}*${checksum(body)}`; };
 
 const pdopOf = (scene) => Math.hypot(scene.hdop, scene.vdop);

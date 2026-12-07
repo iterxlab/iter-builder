@@ -45,7 +45,8 @@ const ARP_RETRY_US = 1_000_000;
 const ARP_TRIES = 3;
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 
-const macText = (b) => [...b.subarray(0, 6)].map((x) => x.toString(16).padStart(2, '0')).join(':');
+const HEX_LOWER = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const macText = (b) => `${HEX_LOWER[b[0]]}:${HEX_LOWER[b[1]]}:${HEX_LOWER[b[2]]}:${HEX_LOWER[b[3]]}:${HEX_LOWER[b[4]]}:${HEX_LOWER[b[5]]}`;
 const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const isPortList = (v) => Array.isArray(v) && v.every((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
 
@@ -198,9 +199,16 @@ export function createEthernetLan({ io, toDevice, getLink }) {
 
   /* 非重入帧投递队列：tcp-sender 先发出再推进 nxt，同步回环必须排在当前调用栈之后 */
   const queue = [];
+  let qHead = 0;
   let draining = false;
   function drain() {
-    while (queue.length) queue.shift()();
+    while (qHead < queue.length) {
+      const fn = queue[qHead];
+      queue[qHead++] = undefined;
+      fn();
+    }
+    queue.length = 0;
+    qHead = 0;
   }
   function batch(fn) {
     if (draining) { fn(); return; }

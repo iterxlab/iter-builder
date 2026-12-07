@@ -142,14 +142,18 @@ function createMpuCore(io, type, baseType) {
   /* 一个采样时刻：只写活动的传感器；EXT_SYNC_SET 选中的字最低位换成 FSYNC（接地 = 0） */
   const sample = () => {
     const p1 = regs[PWR_MGMT_1]; const p2 = regs[PWR_MGMT_2];
-    const afs = (regs[ACCEL_CONFIG] >> 3) & 3; const gfs = (regs[GYRO_CONFIG] >> 3) & 3;
+    const alsb = ACCEL_LSB[(regs[ACCEL_CONFIG] >> 3) & 3];
+    const glsb = GYRO_LSB[(regs[GYRO_CONFIG] >> 3) & 3];
     const fsync = FSYNC_WORD[(regs[CONFIG] >> 3) & 7];
-    const put = (i, value) => { internal[i] = fsync === i ? code(value) & ~1 : code(value); };
-    AXES.forEach((axis, i) => {
-      if (!(p2 & (0x20 >> i))) put(i, scene[`a${axis}`] * ACCEL_LSB[afs]);
-      if (!(p2 & (0x04 >> i)) && !(p1 & chip.gyroStandby)) put(4 + i, scene[`g${axis}`] * GYRO_LSB[gfs]);
-    });
-    if (!(p1 & TEMP_OFF)) put(3, (scene.temperature - chip.tempZeroC) * chip.tempLsbPerC);
+    if (!(p2 & 0x20)) { const v = code(scene.ax * alsb); internal[0] = fsync === 0 ? v & ~1 : v; }
+    if (!(p2 & 0x10)) { const v = code(scene.ay * alsb); internal[1] = fsync === 1 ? v & ~1 : v; }
+    if (!(p2 & 0x08)) { const v = code(scene.az * alsb); internal[2] = fsync === 2 ? v & ~1 : v; }
+    if (!(p1 & TEMP_OFF)) { const v = code((scene.temperature - chip.tempZeroC) * chip.tempLsbPerC); internal[3] = fsync === 3 ? v & ~1 : v; }
+    if (!(p1 & chip.gyroStandby)) {
+      if (!(p2 & 0x04)) { const v = code(scene.gx * glsb); internal[4] = fsync === 4 ? v & ~1 : v; }
+      if (!(p2 & 0x02)) { const v = code(scene.gy * glsb); internal[5] = fsync === 5 ? v & ~1 : v; }
+      if (!(p2 & 0x01)) { const v = code(scene.gz * glsb); internal[6] = fsync === 6 ? v & ~1 : v; }
+    }
   };
 
   /* 惰性结算：自上次结算以来落在网格上的采样时刻只取最后一个；物理量与配置在两次结算之间不变（每次改动前先结算） */
@@ -163,8 +167,9 @@ function createMpuCore(io, type, baseType) {
   };
 
   /* ---------------- INT 脚 ---------------- */
+  const hasInt = io.has('int');
   const driveInt = () => {
-    if (!io.has('int')) return;
+    if (!hasInt) return;
     const cfg = regs[INT_PIN_CFG];
     const level = intActive !== Boolean(cfg & 0x80) ? 1 : 0;
     const out = cfg & 0x40 ? (level ? null : 0) : level;
@@ -181,7 +186,7 @@ function createMpuCore(io, type, baseType) {
   /* 只有接了 int 且使能数据就绪时才按网格排下一个采样时刻 */
   const armInt = () => {
     intTimer?.(); intTimer = null;
-    if (!io.has('int') || !run || !(regs[INT_ENABLE] & DATA_RDY)) return;
+    if (!hasInt || !run || !(regs[INT_ENABLE] & DATA_RDY)) return;
     const due = run.anchor + (taken + 1) * run.period;
     intTimer = io.after(Math.max(0, due - io.nowUs()), () => { intTimer = null; sync(); fire(); armInt(); });
   };
@@ -241,9 +246,12 @@ function createMpuCore(io, type, baseType) {
     if (reg === WHO_AM_I) return chip.whoAmI;
     return chip.writable[reg] ? regs[reg] : 0;
   };
-  const words = (list) => Object.fromEntries(WORDS.map((w, i) => [w, list[i]]));
+  const words = (list) => ({ ax: list[0], ay: list[1], az: list[2], temp: list[3], gx: list[4], gy: list[5], gz: list[6] });
   const beginTxn = (refresh) => {
-    if (refresh || !busy) { sync(); user = internal.slice(); }
+    if (refresh || !busy) {
+      sync();
+      for (let i = 0; i < 7; i++) user[i] = internal[i];
+    }
     busy = true; readData = false;
   };
   const afterRead = () => { if (regs[INT_PIN_CFG] & 0x10) { sync(); clearStatus(); } };
