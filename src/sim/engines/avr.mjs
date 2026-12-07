@@ -19,15 +19,59 @@ import { avrStartup } from './avr/startup.mjs';
 
 export { AVR_MCUS };
 
+const HEX_NIBBLE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i;
+for (let i = 0; i < 6; i++) { HEX_NIBBLE[65 + i] = 10 + i; HEX_NIBBLE[97 + i] = 10 + i; }
+
+function hexByte(text, pos) {
+  const c0 = text.charCodeAt(pos);
+  const c1 = text.charCodeAt(pos + 1);
+  if (c0 >= 128 || c1 >= 128) return -1;
+  const hi = HEX_NIBBLE[c0];
+  const lo = HEX_NIBBLE[c1];
+  return (hi | lo) < 0 ? -1 : (hi << 4) | lo;
+}
+
 export function parseIntelHex(text, flashBytes) {
-  const flash = new Uint8Array(flashBytes); let base = 0;
-  for (const line of text.split(/\r?\n/)) {
-    if (!line.startsWith(':')) continue;
-    const b = Buffer.from(line.slice(1).trim(), 'hex');
-    const type = b[3];
-    if (type === 0) flash.set(b.subarray(4, 4 + b[0]), base + b.readUInt16BE(1));
-    if (type === 2) base = b.readUInt16BE(4) << 4;
-    if (type === 4) base = b.readUInt16BE(4) << 16;
+  const flash = new Uint8Array(flashBytes);
+  const n = text.length;
+  let base = 0;
+  let pos = 0;
+  while (pos < n) {
+    let end = text.indexOf('\n', pos);
+    if (end < 0) end = n;
+    let lineEnd = end;
+    if (lineEnd > pos && text.charCodeAt(lineEnd - 1) === 13) lineEnd--;
+    if (text.charCodeAt(pos) === 58 && lineEnd - pos >= 9) { // ':'
+      const count = hexByte(text, pos + 1);
+      const addrHi = hexByte(text, pos + 3);
+      const addrLo = hexByte(text, pos + 5);
+      const type = hexByte(text, pos + 7);
+      if ((count | addrHi | addrLo | type) >= 0) {
+        if (type === 0) {
+          const dst = base + ((addrHi << 8) | addrLo);
+          let p = pos + 9;
+          for (let i = 0; i < count; i++, p += 2) {
+            const c0 = text.charCodeAt(p);
+            const c1 = text.charCodeAt(p + 1);
+            if (c0 >= 128 || c1 >= 128) break;
+            const hi = HEX_NIBBLE[c0];
+            const lo = HEX_NIBBLE[c1];
+            if ((hi | lo) < 0) break;
+            flash[dst + i] = (hi << 4) | lo;
+          }
+        } else if (type === 2 && lineEnd - pos >= 13) {
+          const hi = hexByte(text, pos + 9);
+          const lo = hexByte(text, pos + 11);
+          if ((hi | lo) >= 0) base = ((hi << 8) | lo) << 4;
+        } else if (type === 4 && lineEnd - pos >= 13) {
+          const hi = hexByte(text, pos + 9);
+          const lo = hexByte(text, pos + 11);
+          if ((hi | lo) >= 0) base = ((hi << 8) | lo) << 16;
+        }
+      }
+    }
+    pos = end + 1;
   }
   return new Uint16Array(flash.buffer);
 }

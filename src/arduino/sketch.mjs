@@ -68,16 +68,116 @@ export async function loadSketch(p) {
 /* ------------------------------------------------------------------ *
  *  词法清洗：注释/字符串/字符字面量/预处理行替换为空格，换行保留——行号不漂移
  * ------------------------------------------------------------------ */
-function blank(s) { return s.replace(/[^\n]/g, ' '); }
+function pushBlanked(out, code, from, to) {
+  let pos = from;
+  while (pos < to) {
+    const nl = code.indexOf('\n', pos);
+    if (nl < 0 || nl >= to) { out.push(' '.repeat(to - pos)); return; }
+    if (nl > pos) out.push(' '.repeat(nl - pos));
+    out.push('\n');
+    pos = nl + 1;
+  }
+}
 
+/* 单遍清洗，等价于先空白化注释与引号字面量、再空白化行首（仅前导空白）预处理指令（含 \\\n 续行） */
 function scrub(code) {
-  return code
-    .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, blank)
-    .replace(/^[ \t]*#(?:[^\n]*\\\n)*[^\n]*/gm, blank);
+  const n = code.length;
+  const out = [];
+  let seg = 0;
+  let i = 0;
+  let lineStart = true; // 当前行此前是否仅含空格/制表符（含已被空白化的注释/字符串）
+  while (i < n) {
+    const c = code.charCodeAt(i);
+    if (c === 10) { // '\n'
+      lineStart = true;
+      i++;
+      continue;
+    }
+    if (c === 32 || c === 9) { // ' ' | '\t'
+      i++;
+      continue;
+    }
+    if (c === 47) { // '/'
+      const c2 = code.charCodeAt(i + 1);
+      if (c2 === 47) { // '//'
+        if (i > seg) out.push(code.slice(seg, i));
+        let nl = code.indexOf('\n', i + 2);
+        if (nl < 0) nl = n;
+        out.push(' '.repeat(nl - i));
+        i = nl; seg = nl;
+        continue;
+      }
+      if (c2 === 42) { // '/*'
+        const end = code.indexOf('*/', i + 2);
+        if (end >= 0) {
+          if (i > seg) out.push(code.slice(seg, i));
+          const stop = end + 2;
+          const hadNl = code.indexOf('\n', i + 2);
+          if (hadNl >= 0 && hadNl < stop) {
+            pushBlanked(out, code, i, stop);
+            lineStart = true;
+          } else {
+            out.push(' '.repeat(stop - i));
+          }
+          i = stop; seg = stop;
+          continue;
+        }
+      }
+    }
+    if (c === 34 || c === 39) { // '"' | '\''
+      let j = i + 1;
+      let closed = false;
+      while (j < n) {
+        const cc = code.charCodeAt(j);
+        if (cc === 10) break;
+        if (cc === 92) { j += 2; continue; }
+        if (cc === c) { j++; closed = true; break; }
+        j++;
+      }
+      if (closed) {
+        if (i > seg) out.push(code.slice(seg, i));
+        out.push(' '.repeat(j - i));
+        i = j; seg = j;
+        continue;
+      }
+    }
+    if (lineStart && c === 35) { // 行首 '#'（跳过仅由空白/已空白化注释组成的前导）
+      if (i > seg) out.push(code.slice(seg, i));
+      let j = i + 1;
+      while (j < n) {
+        let nl = code.indexOf('\n', j);
+        if (nl < 0) { j = n; break; }
+        if (nl > i && code.charCodeAt(nl - 1) === 92) { j = nl + 1; continue; }
+        j = nl;
+        break;
+      }
+      pushBlanked(out, code, i, j);
+      i = j; seg = j;
+      lineStart = false;
+      continue;
+    }
+    lineStart = false;
+    i++;
+  }
+  if (seg === 0) return code;
+  if (seg < n) out.push(code.slice(seg));
+  return out.join('');
 }
 
 const NOT_FUNC = /^(if|else|for|while|switch|do|return|catch|struct|class|union|enum|namespace|typedef|template|extern|using|operator)\b/;
 const SIG = /^([A-Za-z_][\w\s*&:<>,]*?[\s*&])([A-Za-z_]\w*)\s*\(([^()]*)\)\s*(const\b\s*)?$/;
+
+function countNewlines(s, from, to) {
+  let count = 0;
+  let pos = from;
+  while (pos < to) {
+    const nl = s.indexOf('\n', pos);
+    if (nl < 0 || nl >= to) break;
+    count++;
+    pos = nl + 1;
+  }
+  return count;
+}
 
 /**
  * 顶层函数定义 → 原型（含定义所在行）与首个定义的位置。跳过：已有声明、带默认参数、模板、静态成员定义。
@@ -87,27 +187,47 @@ export function generatePrototypes(code) {
   const clean = scrub(code);
   const defs = []; const declared = new Set();
   let depth = 0; let stmt = 0;
-  for (let i = 0; i < clean.length; i++) {
-    const c = clean[i];
-    if (c === '{') {
+  const len = clean.length;
+  for (let i = 0; i < len; i++) {
+    const c = clean.charCodeAt(i);
+    if (c === 123) { // '{'
       if (depth === 0) {
-        const head = clean.slice(stmt, i).trim().replace(/\s+/g, ' ');
-        const m = SIG.exec(head);
-        if (m && !NOT_FUNC.test(head) && !m[1].includes('::') && !m[3].includes('=')) defs.push({ head, name: m[2], offset: stmt + clean.slice(stmt, i).search(/\S/) });
+        let ws = stmt;
+        while (ws < i && clean.charCodeAt(ws) <= 32) ws++;
+        if (ws < i) {
+          const head = clean.slice(ws, i).trimEnd().replace(/\s+/g, ' ');
+          const m = SIG.exec(head);
+          if (m && !NOT_FUNC.test(head) && !m[1].includes('::') && !m[3].includes('=')) defs.push({ head, name: m[2], offset: ws });
+        }
       }
       depth++;
-    } else if (c === '}') { depth = Math.max(0, depth - 1); if (depth === 0) stmt = i + 1; }
-    else if (c === ';' && depth === 0) {
-      const decl = SIG.exec(clean.slice(stmt, i).trim().replace(/\s+/g, ' '));
-      if (decl) declared.add(decl[2]);
+    } else if (c === 125) { // '}'
+      if (depth > 0) depth--;
+      if (depth === 0) stmt = i + 1;
+    } else if (c === 59 && depth === 0) { // ';'
+      let ws = stmt;
+      while (ws < i && clean.charCodeAt(ws) <= 32) ws++;
+      if (ws < i) {
+        const decl = SIG.exec(clean.slice(ws, i).trimEnd().replace(/\s+/g, ' '));
+        if (decl) declared.add(decl[2]);
+      }
       stmt = i + 1;
     }
   }
-  const fresh = defs.filter((d) => !declared.has(d.name));
-  return { prototypes: fresh.map((d) => ({ text: `${d.head};`, line: lineAt(code, d.offset) })), firstOffset: defs[0]?.offset ?? -1 };
+  const prototypes = [];
+  let line = 1;
+  let prev = 0;
+  for (let i = 0; i < defs.length; i++) {
+    const d = defs[i];
+    if (declared.has(d.name)) continue;
+    line += countNewlines(code, prev, d.offset);
+    prev = d.offset;
+    prototypes.push({ text: `${d.head};`, line });
+  }
+  return { prototypes, firstOffset: defs[0]?.offset ?? -1 };
 }
 
-const lineAt = (s, offset) => s.slice(0, offset).split('\n').length;
+const lineAt = (s, offset) => 1 + countNewlines(s, 0, offset);
 const lineDirective = (n, file) => `#line ${n} ${JSON.stringify(file.replace(/\\/g, '/'))}`;
 
 /** 合并全部 .ino 为一个翻译单元，原型插在第一个函数定义之前。 */
