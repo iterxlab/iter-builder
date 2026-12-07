@@ -22,16 +22,41 @@ const LINE_MARKER = /^(#|%:)\s*(line\b|\d)/;
 const UNSAFE = new Set(['__LINE__', '__COUNTER__', '_Pragma']);
 const RAW_PREFIX = new Set(['R', 'u8R', 'uR', 'UR', 'LR']);
 const STR_PREFIX = new Set(['u8', 'u', 'U', 'L']);
-const IDENT_START = /[A-Za-z_$\u0080-\uffff]/;
-const IDENT_PART = /[A-Za-z0-9_$\u0080-\uffff]/;
-const SPACE = /[ \t\f\v\r]/;
+
+/* ASCII 字符分类位图：避免热循环里逐字符创建子串并调用 RegExp */
+const F_SPACE = 1;
+const F_IDENT_START = 2;
+const F_DIGIT = 4;
+const F_IDENT_PART = F_IDENT_START | F_DIGIT;
+const CHAR_FLAGS = new Uint8Array(128);
+CHAR_FLAGS[32] = F_SPACE; // ' '
+CHAR_FLAGS[9] = F_SPACE;  // '\t'
+CHAR_FLAGS[12] = F_SPACE; // '\f'
+CHAR_FLAGS[11] = F_SPACE; // '\v'
+CHAR_FLAGS[13] = F_SPACE; // '\r'
+CHAR_FLAGS[95] = F_IDENT_START; // '_'
+CHAR_FLAGS[36] = F_IDENT_START; // '$'
+for (let c = 65; c <= 90; c++) CHAR_FLAGS[c] = F_IDENT_START;  // A-Z
+for (let c = 97; c <= 122; c++) CHAR_FLAGS[c] = F_IDENT_START; // a-z
+for (let c = 48; c <= 57; c++) CHAR_FLAGS[c] = F_DIGIT;        // 0-9
+
+const isIdentStart = (cc) => (cc < 128 ? (CHAR_FLAGS[cc] & F_IDENT_START) !== 0 : true);
+const isIdentPart = (cc) => (cc < 128 ? (CHAR_FLAGS[cc] & F_IDENT_PART) !== 0 : true);
 
 export function preprocessorSkeleton(text, { macroSafe = true } = {}) {
   const n = text.length;
-  const eol = (j) => text[j] === '\n' || (text[j] === '\r' && text[j + 1] === '\n');
+  const eol = (j) => {
+    const cc = text.charCodeAt(j);
+    return cc === 10 || (cc === 13 && text.charCodeAt(j + 1) === 10);
+  };
   /* 跳过反斜杠续行，返回下一个有效字符的位置 */
   const skip = (j) => {
-    while (text[j] === '\\' && (text[j + 1] === '\n' || (text[j + 1] === '\r' && text[j + 2] === '\n'))) j += text[j + 1] === '\n' ? 2 : 3;
+    while (j < n && text.charCodeAt(j) === 92) {
+      const c1 = text.charCodeAt(j + 1);
+      if (c1 === 10) j += 2;
+      else if (c1 === 13 && text.charCodeAt(j + 2) === 10) j += 3;
+      else break;
+    }
     return j;
   };
   const kept = [];
@@ -46,91 +71,235 @@ export function preprocessorSkeleton(text, { macroSafe = true } = {}) {
   const emit = (s) => { if (directive) line.push(s); };
   /* 普通字符串 / 字符字面量：到未转义的同种引号为止；行尾仍未闭合（#error don't、#if 0 块里的撇号）就止于行尾 */
   /* 不在指令里时内容不进骨架，只找结尾（SDK 头文件里的大量字符串逐字拼接是扫描的主要开销） */
-  const quoted = (q, start) => {
-    let j = skip(start); let out = q;
-    while (j < n && !eol(j)) {
-      const c = text[j];
-      if (c === '\\') {
+  const quoted = (qCode, start) => {
+    let j = start;
+    if (j < n && text.charCodeAt(j) === 92) j = skip(j);
+    if (!directive) {
+      while (j < n) {
+        const cc = text.charCodeAt(j);
+        if (cc === 10 || (cc === 13 && text.charCodeAt(j + 1) === 10)) break;
+        if (cc === 92) {
+          const k = skip(j + 1);
+          if (k >= n || eol(k)) { j = k; continue; }
+          j = k + 1;
+          if (j < n && text.charCodeAt(j) === 92) j = skip(j);
+          continue;
+        }
+        j++;
+        if (j < n && text.charCodeAt(j) === 92) j = skip(j);
+        if (cc === qCode) break;
+      }
+      return ['', j];
+    }
+    let out = String.fromCharCode(qCode);
+    let segStart = j;
+    while (j < n) {
+      const cc = text.charCodeAt(j);
+      if (cc === 10 || (cc === 13 && text.charCodeAt(j + 1) === 10)) {
+        if (j > segStart) out += text.slice(segStart, j);
+        break;
+      }
+      if (cc === 92) {
+        if (j > segStart) out += text.slice(segStart, j);
+        const skipped = skip(j);
+        if (skipped !== j) { j = skipped; segStart = j; continue; }
         const k = skip(j + 1);
-        if (directive) out += c + (eol(k) ? '' : text[k] ?? '');
-        j = eol(k) ? k : skip(k + 1);
+        out += '\\' + (k >= n || eol(k) ? '' : text[k]);
+        j = (k >= n || eol(k)) ? k : skip(k + 1);
+        segStart = j;
         continue;
       }
-      if (directive) out += c;
-      j = skip(j + 1);
-      if (c === q) break;
+      j++;
+      if (cc === qCode) {
+        out += text.slice(segStart, j);
+        if (j < n && text.charCodeAt(j) === 92) j = skip(j);
+        return [out, j];
+      }
     }
     return [out, j];
   };
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   while (i < n) {
-    i = skip(i);
-    if (i >= n) break;
-    const c = text[i];
-    if (eol(i)) { endLine(); i += c === '\r' ? 2 : 1; continue; }
-    if (SPACE.test(c)) { emit(' '); i++; continue; }
-    const next = skip(i + 1);
-    const c2 = text[next];
-    if (c === '/' && c2 === '/') { // 行注释（续行可延长它）
-      let j = next + 1;
-      for (j = skip(j); j < n && !eol(j); j = skip(j + 1));
-      emit(' '); i = j; continue;
+    let cc = text.charCodeAt(i);
+    if (cc === 92) {
+      i = skip(i);
+      if (i >= n) break;
+      cc = text.charCodeAt(i);
     }
-    if (c === '/' && c2 === '*') { // 块注释 = 一个空格
-      let j = skip(next + 1); let newline = false; let closed = false;
+    if (cc === 10) { endLine(); i++; continue; }
+    if (cc === 13 && text.charCodeAt(i + 1) === 10) { endLine(); i += 2; continue; }
+    if (cc < 128 && (CHAR_FLAGS[cc] & F_SPACE) !== 0) {
+      emit(' ');
+      i++;
+      while (i < n) {
+        const sc = text.charCodeAt(i);
+        if (sc >= 128 || (CHAR_FLAGS[sc] & F_SPACE) === 0) break;
+        if (sc === 13 && text.charCodeAt(i + 1) === 10) break;
+        i++;
+      }
+      continue;
+    }
+    if (cc === 47) { // '/'
+      const next = text.charCodeAt(i + 1) === 92 ? skip(i + 1) : i + 1;
+      const c2 = text.charCodeAt(next);
+      if (c2 === 47) { // 行注释（续行可延长它）
+        let j = next + 1;
+        while (j < n) {
+          const nl = text.indexOf('\n', j);
+          if (nl < 0) { j = n; break; }
+          if (nl > j && text.charCodeAt(nl - 1) === 92) { j = nl + 1; continue; }
+          if (nl > j + 1 && text.charCodeAt(nl - 1) === 13 && text.charCodeAt(nl - 2) === 92) { j = nl + 1; continue; }
+          j = (nl > j && text.charCodeAt(nl - 1) === 13) ? nl - 1 : nl;
+          break;
+        }
+        emit(' '); i = j; continue;
+      }
+      if (c2 === 42) { // 块注释 = 一个空格
+        const start = next + 1;
+        let j = start;
+        let closed = false;
+        while (j < n) {
+          const star = text.indexOf('*', j);
+          if (star < 0) break;
+          const k = text.charCodeAt(star + 1) === 92 ? skip(star + 1) : star + 1;
+          if (text.charCodeAt(k) === 47) {
+            j = k + 1;
+            closed = true;
+            break;
+          }
+          j = star + 1;
+        }
+        if (!closed) return null;
+        emit(' ');
+        if (!directive && !first) {
+          const nl = text.indexOf('\n', start);
+          if (nl >= 0 && nl < j) first = true; // 注释里换了行：之后的 # 也按指令看待（宁多不漏）
+        }
+        i = j; continue;
+      }
+    }
+    if (isIdentStart(cc)) {
+      let j = i + 1;
+      let id = null;
       while (j < n) {
-        if (text[j] === '\n') newline = true;
-        const k = skip(j + 1);
-        if (text[j] === '*' && text[k] === '/') { j = k + 1; closed = true; break; }
+        const ic = text.charCodeAt(j);
+        if (ic < 128 ? (CHAR_FLAGS[ic] & F_IDENT_PART) !== 0 : true) { j++; continue; }
+        if (ic === 92) {
+          const s = skip(j);
+          if (s !== j) {
+            if (id === null) id = text.slice(i, j);
+            j = s;
+            while (j < n) {
+              const kc = text.charCodeAt(j);
+              if (!isIdentPart(kc)) break;
+              id += text[j];
+              j = text.charCodeAt(j + 1) === 92 ? skip(j + 1) : j + 1;
+            }
+          }
+        }
+        break;
+      }
+      const nextCh = text.charCodeAt(j);
+      const len = id === null ? j - i : id.length;
+      if (nextCh === 34 && len <= 3) { // 可能是原始字符串或带前缀字符串
+        const word = id ?? text.slice(i, j);
+        if (RAW_PREFIX.has(word)) { // 原始字符串：内容按字面取，不拼续行
+          const open = text.indexOf('(', j + 1);
+          const delim = open < 0 ? '' : text.slice(j + 1, open);
+          if (open < 0 || delim.length > 16 || /[\s\\()"]/.test(delim)) return null;
+          const close = text.indexOf(`)${delim}"`, open + 1);
+          if (close < 0) return null;
+          const end = close + delim.length + 2;
+          if (directive) line.push(`${word}${text.slice(j, end)}`);
+          first = false; i = end; continue;
+        }
+        if (STR_PREFIX.has(word)) {
+          const [lit, k] = quoted(34, j + 1);
+          if (directive) line.push(word + lit);
+          first = false; i = k; continue;
+        }
+      } else if (nextCh === 39 && len <= 2) {
+        const word = id ?? text.slice(i, j);
+        if (STR_PREFIX.has(word)) {
+          const [lit, k] = quoted(39, j + 1);
+          if (directive) line.push(word + lit);
+          first = false; i = k; continue;
+        }
+      }
+      if (macroSafe && cc === 95 && (len === 7 || len === 8 || len === 11)) {
+        const word = id ?? text.slice(i, j);
+        if (UNSAFE.has(word)) return null;
+        if (directive) line.push(word);
+      } else if (directive) {
+        line.push(id ?? text.slice(i, j));
+      }
+      first = false; i = j; continue;
+    }
+    if ((cc >= 48 && cc <= 57) || (cc === 46 && (() => { const n1 = text.charCodeAt(i + 1) === 92 ? skip(i + 1) : i + 1; const c2 = text.charCodeAt(n1); return c2 >= 48 && c2 <= 57; })())) { // pp-number：1'000、1e+5、0x1p-3
+      let j = i;
+      let num = directive ? '' : null;
+      let segStart = i;
+      while (j < n) {
+        if (text.charCodeAt(j) === 92) {
+          const s = skip(j);
+          if (s !== j) {
+            if (directive && j > segStart) num += text.slice(segStart, j);
+            j = s; segStart = j;
+          }
+        }
+        if (j >= n) break;
+        const d = text.charCodeAt(j);
+        const k = text.charCodeAt(j + 1) === 92 ? skip(j + 1) : j + 1;
+        const dk = text.charCodeAt(k);
+        if ((d === 101 || d === 69 || d === 112 || d === 80) && (dk === 43 || dk === 45)) {
+          if (directive && k !== j + 1) {
+            num += text.slice(segStart, j + 1) + text[k];
+            segStart = k + 1;
+          }
+          j = k + 1; continue;
+        }
+        if (d === 39 && k < n && isIdentPart(dk)) {
+          if (directive && k !== j + 1) {
+            num += text.slice(segStart, j + 1);
+            segStart = k;
+          }
+          j = k; continue;
+        }
+        if (!(isIdentPart(d) || d === 46)) break;
+        if (directive && k !== j + 1) {
+          num += text.slice(segStart, j + 1);
+          segStart = k;
+        }
         j = k;
       }
-      if (!closed) return null;
-      emit(' ');
-      if (newline && !directive) first = true; // 注释里换了行：之后的 # 也按指令看待（宁多不漏）
-      i = j; continue;
-    }
-    if (IDENT_START.test(c)) {
-      let j = i; let id = '';
-      for (j = skip(j); j < n && IDENT_PART.test(text[j]); j = skip(j + 1)) id += text[j];
-      if (RAW_PREFIX.has(id) && text[j] === '"') { // 原始字符串：内容按字面取，不拼续行
-        const open = text.indexOf('(', j + 1);
-        const delim = open < 0 ? '' : text.slice(j + 1, open);
-        if (open < 0 || delim.length > 16 || /[\s\\()"]/.test(delim)) return null;
-        const close = text.indexOf(`)${delim}"`, open + 1);
-        if (close < 0) return null;
-        const end = close + delim.length + 2;
-        emit(`${id}${text.slice(j, end)}`); first = false; i = end; continue;
+      if (directive) {
+        if (j > segStart) num += text.slice(segStart, j);
+        line.push(num);
       }
-      if (STR_PREFIX.has(id) && (text[j] === '"' || text[j] === "'")) {
-        const [lit, k] = quoted(text[j], j + 1);
-        emit(id + lit); first = false; i = k; continue;
+      first = false; i = j; continue;
+    }
+    if (cc === 34 || cc === 39) {
+      const [lit, k] = quoted(cc, i + 1);
+      if (directive) line.push(lit);
+      first = false; i = k; continue;
+    }
+    if (first) {
+      if (cc === 35) { // '#'
+        directive = true; first = false;
+        line.push('#');
+        i++; continue;
       }
-      if (macroSafe && UNSAFE.has(id)) return null;
-      emit(id); first = false; i = j; continue;
-    }
-    if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(c2 ?? ''))) { // pp-number：1'000、1e+5、0x1p-3
-      let j = i; let num = '';
-      while (j < n) {
-        j = skip(j);
-        const d = text[j];
-        const k = skip(j + 1);
-        if (/[eEpP]/.test(d ?? '') && /[+-]/.test(text[k] ?? '')) { num += d + text[k]; j = k + 1; continue; }
-        if (d === "'" && IDENT_PART.test(text[k] ?? '')) { num += d; j = k; continue; }
-        if (!(IDENT_PART.test(d ?? '') || d === '.')) break;
-        num += d; j = k;
+      if (cc === 37) { // '%:'
+        const next = text.charCodeAt(i + 1) === 92 ? skip(i + 1) : i + 1;
+        if (text.charCodeAt(next) === 58) {
+          directive = true; first = false;
+          line.push('%:');
+          i = next + 1; continue;
+        }
       }
-      emit(num); first = false; i = j; continue;
     }
-    if (c === '"' || c === "'") {
-      const [lit, k] = quoted(c, i + 1);
-      emit(lit); first = false; i = k; continue;
-    }
-    if (first && (c === '#' || (c === '%' && c2 === ':'))) { // 逻辑行的第一个记号：指令
-      directive = true; first = false;
-      line.push(c === '#' ? '#' : '%:');
-      i = c === '#' ? i + 1 : next + 1; continue;
-    }
-    emit(c); first = false; i++;
+    if (directive) line.push(text[i]);
+    first = false; i++;
   }
   endLine();
   return kept.join('\n');
@@ -193,8 +362,11 @@ export function includeLookups(text) {
  *  #include 的操作数靠宏算出不影响它（真执行了的 #include 打开了文件，出现在依赖清单里）；__has_include 的操作数靠宏算出时无法列全，返回 null。
  * ------------------------------------------------------------------ */
 export function hasIncludeQueries(text) {
-  /* 先粗筛：续行拼接后整份文本里都没有 __has_include 的文件不可能有这种查找（SDK 头文件绝大多数如此），不必做整份词法扫描 */
-  if (!text.replace(/\\\r?\n/g, '').includes('__has_include')) return [];
+  /* 先粗筛：没有 __has_include 且没有续行时不可能出现跨行拼接出的 __has_include，避免整份正则拷贝 */
+  if (!text.includes('__has_include')) {
+    if (!text.includes('\\\n') && !text.includes('\\\r\n')) return [];
+    if (!text.replace(/\\\r?\n/g, '').includes('__has_include')) return [];
+  }
   const q = scanQueries(text);
   return q && !q.computedHas ? q.has : null;
 }
