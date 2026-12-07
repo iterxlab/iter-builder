@@ -44,6 +44,17 @@ function encodeReplyLine(bytes) {
 /* Arduino-ESP32 pinMode 取值：bit1 输出、bit2 上拉、bit3 下拉（公开常量 INPUT/OUTPUT/PULLUP/PULLDOWN） */
 const pinModeFacts = (mode) => ({ output: Boolean(mode & 2), pull: mode & 4 ? 1 : mode & 8 ? 0 : null });
 
+/* 常用固定短回复与单块合并快路径：encodeReplyLine 同步消费完字节，不保留引用 */
+const REPLY_0 = [0];
+const REPLY_1 = [1];
+const REPLY_00 = [0, 0];
+const REPLY_PULSE_NONE = [0, 0, 0, 0, 0];
+const joinChunks = (chunks) => {
+  const out = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+  chunks.length = 0;
+  return out;
+};
+
 /* ESP32 族 UART 的接收 FIFO：128 字节（IDF soc_caps.h 的 SOC_UART_FIFO_LEN，ESP32/S3/C3/C5/C6/H2/P4 相同；替身里有 static_assert 对照） */
 export const UART_RX_FIFO_BYTES = 128;
 /* 段尾的暂停符：固件读到它就回一个 '+' 帧（此时这一段已全部读走），主机才写下一段；不是十六进制数字，也不是帧标记或行尾 */
@@ -70,6 +81,7 @@ export function hostInput(write, window = Infinity) {
   return {
     line(bytes) {
       if (bytes.length <= window) {
+        if (!waiting && head === queue.length) { write(bytes); return; }
         queue.push({ bytes, pause: false });
         pump();
         return;
@@ -82,14 +94,19 @@ export function hostInput(write, window = Infinity) {
       }
       pump();
     },
-    raw(bytes) { queue.push({ bytes, pause: false }); pump(); },
+    raw(bytes) {
+      if (!waiting && head === queue.length) { write(bytes); return; }
+      queue.push({ bytes, pause: false });
+      pump();
+    },
     credit() { waiting = false; pump(); },
     reset() { queue.length = 0; head = 0; waiting = false; },
   };
 }
 
 export function createHostlink({ port, write, onConsole, window }) {
-  const i2cPins = new Map(); let spiPins = null; let partial = ''; let rmtPending = []; let hciIn = []; let apIn = [];
+  const i2cPins = new Map(); let spiPins = null; let partial = ''; const rmtPending = []; const hciIn = []; const apIn = [];
+  const tsBuf = Buffer.allocUnsafe(8); const adcBuf = Buffer.allocUnsafe(4); const pulseBuf = Buffer.allocUnsafe(5);
   const levels = new Map(); const modes = new Map(); const uarts = new Map();
   /* 被 gpio_hold_en 锁住的脚（GPIO 号）：保持期间 pinMode / digitalWrite 只记下来、不改变驱动，gpio_hold_dis 时按当时的配置落定；
    * 固件自己复位时保持照旧（IDF：看门狗、软件复位不解除保持），关电解除，深睡唤醒只留下唤醒后仍保持的脚（keepHolds） */
@@ -113,14 +130,15 @@ export function createHostlink({ port, write, onConsole, window }) {
   const i2cExchange = (p) => {
     const num = p[0]; const address = p.readUInt16LE(1); const readLength = p.readUInt16LE(3); const data = p.subarray(5);
     const bus = i2cBusOf(num);
-    if (!bus) return reply([1]);
+    if (!bus) return reply(REPLY_1);
     bus.start();
-    if (!bus.connect(address, data.length > 0 || readLength === 0)) { bus.stop(); return reply([1]); }
+    if (!bus.connect(address, data.length > 0 || readLength === 0)) { bus.stop(); return reply(REPLY_1); }
     for (let i = 0; i < data.length; i++) if (!bus.write(data[i])) { bus.stop(); return reply([2, (i + 1) & 0xff, (i + 1) >> 8]); }
-    if (!readLength) { bus.stop(); return reply([0]); }
-    if (data.length) { bus.start(); if (!bus.connect(address, false)) { bus.stop(); return reply([1]); } }
-    const out = [0];
-    for (let i = 0; i < readLength; i++) out.push(bus.read(i < readLength - 1));
+    if (!readLength) { bus.stop(); return reply(REPLY_0); }
+    if (data.length) { bus.start(); if (!bus.connect(address, false)) { bus.stop(); return reply(REPLY_1); } }
+    const out = new Uint8Array(readLength + 1);
+    out[0] = 0;
+    for (let i = 0; i < readLength; i++) out[i + 1] = bus.read(i < readLength - 1);
     bus.stop();
     return reply(out);
   };
@@ -136,9 +154,9 @@ export function createHostlink({ port, write, onConsole, window }) {
   };
   const askPulse = (p) => {
     const us = port.askRead('pulse', gpioName(p[0]), p[1], p.readUInt32LE(2));
-    if (us === undefined || us === null) return reply([0, 0, 0, 0, 0]);
-    const out = Buffer.alloc(5); out[0] = 1; out.writeUInt32LE(us, 1);
-    return reply(out);
+    if (us === undefined || us === null) return reply(REPLY_PULSE_NONE);
+    pulseBuf[0] = 1; pulseBuf.writeUInt32LE(us, 1);
+    return reply(pulseBuf);
   };
   /* SPI 按 SCK 归属；MOSI 可以没有（固件 SPI.begin 给 -1），每次传输带上 MCU 此刻驱动 MOSI 的引脚，器件据此判断自己听到什么 */
   const spiBus = () => (spiPins && spiPins.sck >= 0 ? port.spiBus(gpioName(spiPins.sck)) : null);
@@ -149,7 +167,7 @@ export function createHostlink({ port, write, onConsole, window }) {
     p: askPulse,
     D: (p) => reply(port.askRead('dht', gpioName(p[0])) ?? []),
     /* 1-Wire 逻辑时隙：[gpio, 操作, 值] → [有模型, 结果]；操作 0 复位、1 时隙、2 写字节、3 读字节（设备 answer('onewire')） */
-    o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); reply(r === undefined || r === null ? [0, 0] : [1, r & 0xff]); },
+    o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); reply(r === undefined || r === null ? REPLY_00 : [1, r & 0xff]); },
     U: configureUart,
     /* 固件写出的字节：替身只交来“写了什么”，线上的字节时间由 UartLink 按波特率排期 */
     u: (p) => uarts.get(p[0])?.link.send(p.subarray(1)),
@@ -158,14 +176,13 @@ export function createHostlink({ port, write, onConsole, window }) {
     q: (p) => { uarts.get(p[0])?.link.rx.splice(0); },
     /* 直接写电平就是把这只脚从 PWM 外设收回来 */
     L: (p) => { levels.set(p[0], p[1]); trains.stop(gpioName(p[0])); applyPin(p[0]); },
-    G: (p) => reply([port.level(gpioName(p[0])) === 1 ? 1 : 0]),
+    G: (p) => reply(port.level(gpioName(p[0])) === 1 ? REPLY_1 : REPLY_0),
     A: (p) => {
       const pin = gpioName(p[0]);
       if (p.length === 2) { port.adc.rejected(pin, p[1]); return; }
       if (p.length !== 1) throw new Error('invalid ADC frame');
-      const out = Buffer.alloc(4);
-      out.writeUInt32LE(port.adc.millivolts(pin, port.analogs.get(pin) ?? 0));
-      reply(out);
+      adcBuf.writeUInt32LE(port.adc.millivolts(pin, port.analogs.get(pin) ?? 0));
+      reply(adcBuf);
     },
     W: (p) => trains.set(gpioName(p[0]), p.readUInt32LE(1), p.readUInt32LE(5), p[9]),
     /* p[5]：bit0 结束帧（放这一串符号）；bit1 放完这一帧时回复（墙钟引擎 QEMU 上替身等这条回复再返回，固件不会跑到灯带前面） */
@@ -173,10 +190,9 @@ export function createHostlink({ port, write, onConsole, window }) {
       rmtPending.push(p.subarray(6));
       if (!(p[5] & RMT_END)) return;
       const pin = gpioName(p[0]);
-      const endUs = rmt.play(pin, p.readUInt32LE(1), Buffer.concat(rmtPending));
-      rmtPending = [];
+      const endUs = rmt.play(pin, p.readUInt32LE(1), joinChunks(rmtPending));
       if (p[5] & RMT_END_ACK) {
-        const cancel = port.at(endUs, () => { rmtAcks.delete(cancel); reply([1]); });
+        const cancel = port.at(endUs, () => { rmtAcks.delete(cancel); reply(REPLY_1); });
         rmtAcks.add(cancel);
       }
     },
@@ -236,12 +252,12 @@ export function createHostlink({ port, write, onConsole, window }) {
     },
     O: (p) => port.i2sHub(gpioName(p[0]), gpioName(p[1])).write(p.subarray(2)),
     Q: (p) => reply(port.i2sHub(gpioName(p[0]), gpioName(p[1])).read(p.readUInt16LE(2))),
-    H: (p) => { hciIn.push(p.subarray(1)); if (p[0]) { port.ble.fromHost(Buffer.concat(hciIn)); hciIn = []; } },
+    H: (p) => { hciIn.push(p.subarray(1)); if (p[0]) port.ble.fromHost(joinChunks(hciIn)); },
     h: () => reply(port.ble.nextEvent()),
     /* 固件软 AP 的数据面（./softap-peer）：n 帧是 AP 接口发出的以太网帧（分块，首字节 1 = 末块），m 帧取一帧给 AP 接口（回复首字节 0 没有虚拟手机 / 1 现在没有 / 2 后跟一帧） */
-    n: (p) => { apIn.push(p.subarray(1)); if (p[0]) { const frame = Buffer.concat(apIn); apIn = []; port.softAp?.fromFirmware(frame); } },
-    m: () => reply(port.softAp?.poll() ?? [0]),
-    T: () => { const out = Buffer.alloc(8); out.writeBigUInt64LE(BigInt(Math.round(port.nowUs()))); reply(out); },
+    n: (p) => { apIn.push(p.subarray(1)); if (p[0]) port.softAp?.fromFirmware(joinChunks(apIn)); },
+    m: () => reply(port.softAp?.poll() ?? REPLY_0),
+    T: () => { tsBuf.writeBigUInt64LE(BigInt(Math.round(port.nowUs()))); reply(tsBuf); },
     /* 屏上文字：[ ] C E Y K X 帧（world/text-frames，与 RP2040 的 BKPT 通道同一套载荷） */
     ...textFrameOps(port),
     V: (p) => port.radio.fact(p),
@@ -287,7 +303,7 @@ export function createHostlink({ port, write, onConsole, window }) {
     /* 宿主给固件的控制台字节：与回复同一条流，排在没写完的回复之后 */
     console: (bytes) => input.raw(Buffer.from(bytes)),
     /* 入睡：LEDC / RMT 的波形停下（外设断电）；引脚怎么放由 esp/sleep.mjs 决定 */
-    sleep() { trains.stopAll(); rmtPending = []; dropRmtAcks(); rmt.stopAll(); },
+    sleep() { trains.stopAll(); rmtPending.length = 0; dropRmtAcks(); rmt.stopAll(); },
     /* 此刻还在跑的主机合成波形（LEDC 的 PWM、RMT 的帧）所在的脚，排序 */
     waveforms: () => [...new Set([...trains.trains.keys(), ...rmt.trains.keys()])].sort(),
     /* 深睡唤醒复位之后只有这些脚（GPIO 号）仍保持 */
@@ -296,7 +312,7 @@ export function createHostlink({ port, write, onConsole, window }) {
     releaseHolds() { held.clear(); },
     reset({ releaseRmtPins = true } = {}) {
       input.reset();
-      partial = ''; rmtPending = []; apIn = []; port.softAp?.reset(); dropRmtAcks(); levels.clear(); modes.clear(); i2cPins.clear(); spiPins = null; trains.stopAll(); rmt.stopAll((name) => releaseRmtPins && !held.has(Number(name.slice(4))));
+      partial = ''; rmtPending.length = 0; apIn.length = 0; port.softAp?.reset(); dropRmtAcks(); levels.clear(); modes.clear(); i2cPins.clear(); spiPins = null; trains.stopAll(); rmt.stopAll((name) => releaseRmtPins && !held.has(Number(name.slice(4))));
       port.activity.clear(); port.text.reset();
       /* 固件重启（含深睡唤醒）外设复位：I2S 通道没了，时钟随之停 */
       for (const [pin, { source }] of [...port.clocks]) if (source.startsWith('i2s-')) port.clock(pin, null);

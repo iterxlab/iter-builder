@@ -35,16 +35,20 @@ const FDT_CLOCKS = { one: 9 * 128 + 84, zero: 9 * 128 + 20 };
 export const PICC = Object.freeze({ reqa: 0x26, wupa: 0x52, ct: 0x88, sel: Object.freeze([0x93, 0x95, 0x97]), hlta: 0x50 });
 
 /** ISO/IEC 14443-3 附录 B 的 CRC_A（多项式 x^16 + x^12 + x^5 + 1，LSB 先行）；返回 [低字节, 高字节]，即线上顺序。 */
-export function crcA(bytes, preset = 0x6363) {
+export function crcA(bytes, preset = 0x6363, len = bytes.length) {
   let crc = preset;
-  for (const value of bytes) {
-    let b = (value ^ crc) & 0xff;
+  for (let i = 0; i < len; i++) {
+    let b = (bytes[i] ^ crc) & 0xff;
     b = (b ^ (b << 4)) & 0xff;
     crc = ((crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4)) & 0xffff;
   }
   return [crc & 0xff, crc >> 8];
 }
-const crcOk = (bytes) => { const [lo, hi] = crcA(bytes.slice(0, -2)); return bytes.at(-2) === lo && bytes.at(-1) === hi; };
+const crcOk = (bytes) => {
+  const n = bytes.length;
+  const [lo, hi] = crcA(bytes, 0x6363, n - 2);
+  return bytes[n - 2] === lo && bytes[n - 1] === hi;
+};
 
 export const CARDS = Object.freeze({
   'mifare-classic-1k': { atqa: 0x04, sak: 0x08 },
@@ -53,7 +57,12 @@ export const CARDS = Object.freeze({
 });
 /* 4、7、10 字节 UID 的十六进制写法；首字节不能是级联标记 0x88（14443-3 6.5.4）。宿主从设备描述的 pattern 拿到同一条规则 */
 export const UID_PATTERN = '^(?!88)(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{14}|[0-9A-Fa-f]{20})$';
-export const uidBytes = (hex) => Array.from({ length: hex.length / 2 }, (_, i) => parseInt(hex.slice(2 * i, 2 * i + 2), 16));
+export const uidBytes = (hex) => {
+  const n = hex.length >> 1;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = parseInt(hex.slice(i << 1, (i << 1) + 2), 16);
+  return out;
+};
 
 export const CARD_INPUTS = inputs({
   present: flag(false),
@@ -79,22 +88,44 @@ export function cascadeLevels(uid) {
   if (uid.length === 7) return [[PICC.ct, ...uid.slice(0, 3)], uid.slice(3)];
   return [[PICC.ct, ...uid.slice(0, 3)], [PICC.ct, ...uid.slice(3, 6)], uid.slice(6)];
 }
-export const bcc = (bytes) => bytes.reduce((x, b) => x ^ b, 0);
-const oddParity = (b) => { let ones = 0; for (let v = b; v; v >>= 1) ones += v & 1; return ones % 2 === 0 ? 1 : 0; };
+const ODD_PARITY = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let ones = 0;
+  for (let v = i; v; v >>= 1) ones += v & 1;
+  ODD_PARITY[i] = (ones & 1) === 0 ? 1 : 0;
+}
+export const bcc = (bytes) => {
+  let x = 0;
+  for (let i = 0; i < bytes.length; i++) x ^= bytes[i];
+  return x;
+};
+const oddParity = (b) => ODD_PARITY[b & 0xff];
 
 /* PCD 帧的位数（起始 + 整字节各 9 位 + 残余位 + 结束）与最后一个线上位，供帧时长与 FDT */
 export function frameShape(bytes, lastBits) {
   const whole = lastBits ? bytes.length - 1 : bytes.length;
   const bits = 1 + 9 * whole + (lastBits || 0) + 1;
-  const tail = lastBits ? (bytes[bytes.length - 1] >> (lastBits - 1)) & 1 : oddParity(bytes[bytes.length - 1]);
+  const tail = lastBits ? (bytes[bytes.length - 1] >> (lastBits - 1)) & 1 : ODD_PARITY[bytes[bytes.length - 1] & 0xff];
   return { bits, tail };
 }
 /** 卡在 PCD 帧尾之后开始应答的时延（14443-3 6.2.1.1）。 */
 export const fdtUs = (shape) => (shape.tail ? FDT_CLOCKS.one : FDT_CLOCKS.zero) / FC_MHZ;
 /** 卡应答的数据位（LSB 先行；第一字节从 answer.from 位开始在线上；给了 answer.bits 时只发这么多位，如 MIFARE 的 4 位 ACK/NAK）。 */
 export const answerBits = (answer) => {
-  const bits = answer.bytes.flatMap((b, i) => Array.from({ length: 8 }, (_, bit) => (b >> bit) & 1).slice(i ? 0 : answer.from));
-  return answer.bits === undefined ? bits : bits.slice(0, answer.bits);
+  const bytes = answer.bytes;
+  const start = answer.from || 0;
+  const total = bytes.length * 8 - start;
+  const limit = answer.bits === undefined || answer.bits > total ? total : answer.bits;
+  if (limit <= 0) return [];
+  const out = new Array(limit);
+  let k = 0;
+  for (let i = 0; i < bytes.length && k < limit; i++) {
+    const b = bytes[i];
+    for (let bit = i === 0 ? start : 0; bit < 8 && k < limit; bit++) {
+      out[k++] = (b >> bit) & 1;
+    }
+  }
+  return out;
 };
 /** 卡应答帧的线上位数：起始位 + 数据位（每满 8 位一个校验位）+ 结束位。 */
 export const rxFrameBits = (stream) => 1 + stream.length + Math.floor(stream.length / 8) + 1;

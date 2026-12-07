@@ -11,13 +11,16 @@ import { EXIT, fail } from '../../core/errors.mjs';
 
 /* m 帧回复的首字节（与 esp32_shim.cpp 的 apNetPump 相同） */
 const POLL = { NO_PEER: 0, IDLE: 1, FRAME: 2 };
+const NO_PEER_REPLY = [POLL.NO_PEER];
+const IDLE_REPLY = [POLL.IDLE];
+const HEX_LOWER = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const isGroup = (frame) => (frame[0] & 1) === 1;
-const macText = (b) => [...b.subarray(0, 6)].map((x) => x.toString(16).padStart(2, '0')).join(':');
+const macText = (b) => `${HEX_LOWER[b[0]]}:${HEX_LOWER[b[1]]}:${HEX_LOWER[b[2]]}:${HEX_LOWER[b[3]]}:${HEX_LOWER[b[4]]}:${HEX_LOWER[b[5]]}`;
 
 export class SoftApPeer {
   constructor({ nowUs }) {
     this.nowUs = nowUs;
-    this.client = null; this.queue = [];
+    this.client = null; this.queue = []; this.qHead = 0;
     this.state = { config: null, started: false, active: false, stations: new Set() };
     /* 引擎在虚拟手机挂上时得到它的配置（esp-emu：客户端加入固件热点用的口令） */
     this.onAttach = null;
@@ -28,7 +31,14 @@ export class SoftApPeer {
     if (this.client) throw fail('SIM_CIRCUIT_INVALID', 'only one wifi-client can join the firmware soft AP: esp-emu has one built-in station', { exit: EXIT.USAGE, fix: 'keep one wifi-client in the circuit' });
     this.client = client;
     this.onAttach?.(client.config);
-    return { send: (frame) => { this.queue.push(Buffer.from(frame)); } };
+    return {
+      send: (frame) => {
+        const out = Buffer.allocUnsafe(frame.length + 1);
+        out[0] = POLL.FRAME;
+        out.set(frame, 1);
+        this.queue.push(out);
+      },
+    };
   }
 
   /** 固件软 AP 此刻的事实：固件交给驱动的 AP 凭据、是否在发信标、已完成握手的站点 MAC */
@@ -38,9 +48,14 @@ export class SoftApPeer {
   }
 
   poll() {
-    if (!this.client) return [POLL.NO_PEER];
-    const frame = this.queue.shift();
-    return frame ? Buffer.concat([Buffer.from([POLL.FRAME]), frame]) : [POLL.IDLE];
+    if (!this.client) return NO_PEER_REPLY;
+    const len = this.queue.length;
+    if (this.qHead >= len) return IDLE_REPLY;
+    const frame = this.queue[this.qHead];
+    this.queue[this.qHead++] = undefined;
+    if (this.qHead === len) { this.queue.length = 0; this.qHead = 0; }
+    else if (this.qHead >= 64 && this.qHead * 2 >= len) { this.queue = this.queue.slice(this.qHead); this.qHead = 0; }
+    return frame;
   }
 
   fromFirmware(frame) {
@@ -54,7 +69,7 @@ export class SoftApPeer {
     const s = this.state;
     if (event.kind === 'config') { if (event.ssid) s.config = { ssid: event.ssid, password: event.password, auth: event.auth }; }
     else if (event.kind === 'start') { s.started = true; s.active = true; }
-    else if (event.kind === 'stop') { s.active = false; s.stations.clear(); this.queue.length = 0; }
+    else if (event.kind === 'stop') { s.active = false; s.stations.clear(); this.queue.length = 0; this.qHead = 0; }
     else if (event.kind === 'joined') s.stations.add(event.mac);
     else if (event.kind === 'left') s.stations.delete(event.mac);
     else return;
@@ -64,7 +79,7 @@ export class SoftApPeer {
   /** 固件重启或断电：驱动的软 AP 与它的站点都没了，没取走的帧作废（新的一次启动不会收到上一次的帧） */
   reset() {
     this.state = { config: null, started: false, active: false, stations: new Set() };
-    this.queue.length = 0;
+    this.queue.length = 0; this.qHead = 0;
     this.client?.onChange(this.ap(), { kind: 'reset' });
   }
 }

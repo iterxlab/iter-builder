@@ -21,8 +21,9 @@ const HOST_SETUPS = [
 ];
 
 export function attachUsb(cpu, { fCpu, onData }) {
-  const msCycles = fCpu / 1000; const rx = [];
-  let control = []; let pendingOut = null; let step = 0; let resetArmed = false;
+  const msCycles = fCpu / 1000;
+  let rx = []; let rxHead = 0;
+  let control = []; let controlHead = 0; let pendingOut = null; let step = 0; let resetArmed = false;
   const general = { address: VECTOR.GENERAL, flagRegister: REG.UDINT, flagMask: BIT.EORST, enableRegister: REG.UDIEN, enableMask: BIT.EORST, constant: true };
   const endpoint = { address: VECTOR.ENDPOINT, flagRegister: REG.UEINTX, flagMask: BIT.RXSTP, enableRegister: REG.UEIENX, enableMask: BIT.RXSTP, constant: true };
   const current = () => cpu.data[REG.UENUM] & 7;
@@ -30,15 +31,26 @@ export function attachUsb(cpu, { fCpu, onData }) {
   const nextSetup = () => {
     const item = HOST_SETUPS[step++];
     if (!item) return;
-    control = [...item.setup]; pendingOut = item.out ?? null;
+    control = item.setup; controlHead = 0; pendingOut = item.out ?? null;
     cpu.setInterruptFlag(endpoint);
   };
   const scheduleSetup = () => cpu.addClockEvent(nextSetup, SETUP_GAP_MS * msCycles);
 
   cpu.readHooks[REG.PLLCSR] = () => (cpu.data[REG.PLLCSR] & BIT.PLLE ? cpu.data[REG.PLLCSR] | BIT.PLOCK : cpu.data[REG.PLLCSR]);
   cpu.readHooks[REG.UEINTX] = () => (current() === EP.CONTROL ? cpu.data[REG.UEINTX] | BIT.TXIN | BIT.RWAL : BIT.RWAL);
-  cpu.readHooks[REG.UEBCLX] = () => (current() === EP.CDC_OUT ? Math.min(rx.length, FIFO_BYTES) : 0);
-  cpu.readHooks[REG.UEDATX] = () => ((current() === EP.CONTROL ? control : rx).shift() ?? 0);
+  cpu.readHooks[REG.UEBCLX] = () => {
+    if (current() !== EP.CDC_OUT) return 0;
+    const avail = rx.length - rxHead;
+    return avail < FIFO_BYTES ? avail : FIFO_BYTES;
+  };
+  cpu.readHooks[REG.UEDATX] = () => {
+    if (current() === EP.CONTROL) return controlHead < control.length ? control[controlHead++] : 0;
+    if (rxHead >= rx.length) return 0;
+    const b = rx[rxHead++];
+    if (rxHead === rx.length) { rx.length = 0; rxHead = 0; }
+    else if (rxHead >= 256 && rxHead * 2 >= rx.length) { rx = rx.slice(rxHead); rxHead = 0; }
+    return b;
+  };
 
   cpu.writeHooks[REG.UEDATX] = (value) => { if (current() === EP.CDC_IN) onData(value); return true; };
   cpu.writeHooks[REG.UDIEN] = (value) => {
@@ -57,9 +69,9 @@ export function attachUsb(cpu, { fCpu, onData }) {
     cpu.data[REG.UEINTX] = after;
     if (before & BIT.RXSTP && !(after & BIT.RXSTP)) {
       cpu.clearInterrupt(endpoint, false);
-      if (pendingOut) { control = pendingOut; pendingOut = null; cpu.data[REG.UEINTX] |= BIT.RXOUT; } else scheduleSetup();
+      if (pendingOut) { control = pendingOut; controlHead = 0; pendingOut = null; cpu.data[REG.UEINTX] |= BIT.RXOUT; } else scheduleSetup();
     } else if (before & BIT.RXOUT && !(after & BIT.RXOUT)) scheduleSetup();
     return true;
   };
-  return { write(bytes) { for (const b of bytes) rx.push(b); } };
+  return { write(bytes) { for (let i = 0; i < bytes.length; i++) rx.push(bytes[i]); } };
 }
