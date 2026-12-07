@@ -21,7 +21,20 @@ export const rfReceiver = {
   create(io) {
     let sends = 0; let last = null; let queueEndUs = 0;
     const queue = []; let activeCancel = null;
-    let airCarrier = 0; let airOpen = null; let airIdleTimer = null;
+    let airCarrier = 0; let airOpen = null; let airIdleTimer = null; let airIdleDue = 0; let airIdleArmedDue = 0;
+    const armAirIdle = (due) => {
+      airIdleDue = due;
+      if (airIdleTimer && due >= airIdleArmedDue) return;
+      airIdleTimer?.();
+      airIdleArmedDue = due;
+      airIdleTimer = io.at(due, () => {
+        airIdleTimer = null;
+        if (airIdleDue > due) { armAirIdle(airIdleDue); return; }
+        airDecoder.idle();
+        airOpen = null;
+        io.mark();
+      });
+    };
     const airDecoder = createRcDecoder((f) => {
       if (!f) return;
       if (airOpen && airOpen.protocol === f.protocol && airOpen.code === f.code && airOpen.bits === f.bits) {
@@ -41,13 +54,7 @@ export const rfReceiver = {
       airCarrier = level;
       if (activeCancel === null && queue.length === 0) io.drive('data', level, t);
       airDecoder.edge(t);
-      airIdleTimer?.();
-      airIdleTimer = io.after((airDecoder.gap() ?? OOK_SEPARATION_US) + OOK_SAME_GAP_US + 1, () => {
-        airIdleTimer = null;
-        airDecoder.idle();
-        airOpen = null;
-        io.mark();
-      });
+      armAirIdle(io.nowUs() + (airDecoder.gap() ?? OOK_SEPARATION_US) + OOK_SAME_GAP_US + 1);
     });
     const startNext = () => {
       if (!queue.length) { activeCancel = null; return; }
@@ -75,7 +82,7 @@ export const rfReceiver = {
       power(on) {
         activeCancel?.(); activeCancel = null;
         queue.length = 0; queueEndUs = 0;
-        airIdleTimer?.(); airIdleTimer = null;
+        airIdleTimer?.(); airIdleTimer = null; airIdleDue = 0; airIdleArmedDue = 0;
         airDecoder.reset(); airOpen = null; airCarrier = 0;
         ookRx?.reset();
         if (on) io.drive('data', 0);

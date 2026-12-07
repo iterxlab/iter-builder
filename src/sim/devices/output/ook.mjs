@@ -57,34 +57,53 @@ export function rcWaveform(args) {
   const { code, bits = 24, protocol = 1, repeats = DEFAULT_REPEATS } = args;
   if (bits < 32 && code >= 2 ** bits) return `code ${code} does not fit in ${bits} bits`;
   const p = RC_PROTOCOLS[protocol - 1]; const T = args.pulse || p.pulse;
-  const [first, second] = p.inverted ? [0, 1] : [1, 0];
-  const pair = ([h, l]) => [[first, T * h], [second, T * l]];
-  const steps = [];
+  const first = p.inverted ? 0 : 1; const second = p.inverted ? 1 : 0;
+  const z0 = T * p.zero[0]; const z1 = T * p.zero[1];
+  const o0 = T * p.one[0]; const o1 = T * p.one[1];
+  const s0 = T * p.sync[0]; const s1 = T * p.sync[1];
+  const steps = new Array(repeats * (bits + 1) * 2 + 1);
+  let k = 0;
   for (let r = 0; r < repeats; r++) {
-    for (let i = bits - 1; i >= 0; i--) steps.push(...pair(Math.floor(code / 2 ** i) % 2 ? p.one : p.zero));
-    steps.push(...pair(p.sync));
+    for (let i = bits - 1; i >= 0; i--) {
+      if ((code >>> i) & 1) {
+        steps[k++] = [first, o0];
+        steps[k++] = [second, o1];
+      } else {
+        steps[k++] = [first, z0];
+        steps[k++] = [second, z1];
+      }
+    }
+    steps[k++] = [first, s0];
+    steps[k++] = [second, s1];
   }
-  steps.push([0, 0]);
+  steps[k] = [0, 0];
   return steps;
 }
 
 /* receiveProtocol：timings[0] 是帧前的间隔 */
 function receiveProtocol(p, timings) {
+  const n = timings.length;
+  if (n <= MIN_CHANGES) return null;
   const pro = RC_PROTOCOLS[p - 1];
-  const syncLen = Math.max(pro.sync[0], pro.sync[1]);
+  const syncLen = pro.sync[0] > pro.sync[1] ? pro.sync[0] : pro.sync[1];
   const delay = Math.floor(timings[0] / syncLen);
   const tol = Math.floor((delay * TOLERANCE_PCT) / 100);
-  const n = timings.length;
-  let code = 0n;
+  const z0 = delay * pro.zero[0]; const z1 = delay * pro.zero[1];
+  const o0 = delay * pro.one[0]; const o1 = delay * pro.one[1];
+  let code = 0;
   for (let i = pro.inverted ? 2 : 1; i < n - 1; i += 2) {
-    code <<= 1n;
-    const is = ([h, l]) => Math.abs(timings[i] - delay * h) < tol && Math.abs(timings[i + 1] - delay * l) < tol;
-    if (is(pro.zero)) continue;
-    if (is(pro.one)) { code |= 1n; continue; }
+    const t0 = timings[i]; const t1 = timings[i + 1];
+    if (Math.abs(t0 - z0) < tol && Math.abs(t1 - z1) < tol) {
+      code = (code << 1) >>> 0;
+      continue;
+    }
+    if (Math.abs(t0 - o0) < tol && Math.abs(t1 - o1) < tol) {
+      code = ((code << 1) | 1) >>> 0;
+      continue;
+    }
     return null;
   }
-  if (n <= MIN_CHANGES) return null;
-  return { protocol: p, code: Number(code & 0xffffffffn), bits: Math.floor((n - 1) / 2), pulseUs: delay };
+  return { protocol: p, code, bits: (n - 1) >> 1, pulseUs: delay };
 }
 
 /** 边沿时长流 → 帧：edge(us) 每次电平变化调用；idle() 在空闲超过分隔限时调用（解最后一帧）。onFrame({protocol, code, bits, pulseUs} | null) */
@@ -128,7 +147,19 @@ export const rfTransmitter = {
   params: { freqMhz: { ...num(300, 928, 433), unit: 'MHz', hint: 'OOK carrier frequency in MHz (commonly 433 or 315)' } },
   observations: [...observe({ number: 'frames undecoded', array: 'transmissions' }), ...TX_OUTPUTS],
   create(io) {
-    const transmissions = []; let frames = 0; let undecoded = 0; let open = null; let idleTimer = null;
+    const transmissions = []; let frames = 0; let undecoded = 0; let open = null;
+    let idleTimer = null; let idleDue = 0; let idleArmedDue = 0;
+    const armIdle = (due) => {
+      idleDue = due;
+      if (idleTimer && due >= idleArmedDue) return;
+      idleTimer?.();
+      idleArmedDue = due;
+      idleTimer = io.at(due, () => {
+        idleTimer = null;
+        if (idleDue > due) { armIdle(idleDue); return; }
+        decoder.idle(); open = null; io.mark();
+      });
+    };
     const ookTx = io.rfAir?.ook?.tx(io.params.freqMhz ?? 433);
     const decoder = createRcDecoder((f) => {
       if (!f) { undecoded++; io.mark(); return; }
@@ -142,9 +173,8 @@ export const rfTransmitter = {
       const t = us ?? io.nowUs();
       ookTx?.setCarrier(level === 1 ? 1 : 0, t);
       decoder.edge(t);
-      idleTimer?.();
       /* 下一帧该在同样长的间隔之后开始（库认“同一个发送”的判据：间隔相差不到 200 µs）；空闲更久就是这次发送结束，最后一帧在这时解 */
-      idleTimer = io.after((decoder.gap() ?? SEPARATION_US) + SAME_GAP_US + 1, () => { idleTimer = null; decoder.idle(); open = null; io.mark(); });
+      armIdle(io.nowUs() + (decoder.gap() ?? SEPARATION_US) + SAME_GAP_US + 1);
     });
     const state = () => ({ sends: transmissions.length, last: transmissions.at(-1) ? { ...transmissions.at(-1) } : null, frames, undecoded, transmissions: transmissions.map((t) => ({ ...t })) });
     return {
@@ -152,7 +182,7 @@ export const rfTransmitter = {
       publish: publisher(TX_OUTPUTS, state),
       power: (on) => {
         if (!on) {
-          idleTimer?.(); idleTimer = null;
+          idleTimer?.(); idleTimer = null; idleDue = 0; idleArmedDue = 0;
           decoder.reset(); open = null;
           ookTx?.setCarrier(0, io.nowUs());
         } else {
@@ -174,14 +204,18 @@ export function decodeNec(segments) {
   if (segments.length !== 34 || !near(segments[0][1], NEC.leaderSpace)) return null;
   let value = 0;
   for (let i = 0; i < 32; i++) {
-    const [mark, space] = segments[1 + i];
-    if (!near(mark, NEC.bitMark)) return null;
-    if (near(space, NEC.oneSpace)) value += 2 ** i; else if (!near(space, NEC.zeroSpace)) return null;
+    const seg = segments[1 + i];
+    if (!near(seg[0], NEC.bitMark)) return null;
+    if (near(seg[1], NEC.oneSpace)) value = (value | (1 << i)) >>> 0;
+    else if (!near(seg[1], NEC.zeroSpace)) return null;
   }
   if (!near(segments[33][0], NEC.stopMark)) return null;
-  const b = [0, 8, 16, 24].map((s) => Math.floor(value / 2 ** s) & 0xff);
-  if ((b[2] ^ b[3]) !== 0xff) return null;
-  return { address: (b[0] ^ b[1]) === 0xff ? b[0] : b[0] | (b[1] << 8), command: b[2] };
+  const b0 = value & 0xff;
+  const b1 = (value >>> 8) & 0xff;
+  const b2 = (value >>> 16) & 0xff;
+  const b3 = (value >>> 24) & 0xff;
+  if ((b2 ^ b3) !== 0xff) return null;
+  return { address: (b0 ^ b1) === 0xff ? b0 : b0 | (b1 << 8), command: b2 };
 }
 
 const IR_OUTPUTS = publishes('ir', {
@@ -226,7 +260,18 @@ export const irTransmitter = {
       endTimer?.();
       endTimer = io.after(NEC.leaderSpace * NEC.tUs * (1 + IR_TOLERANCE) + 1, () => { endTimer = null; finishFrame(); pendingSpaceFrom = null; });
     };
-    let gapTimer = null;
+    let gapTimer = null; let gapDue = 0; let gapArmedDue = 0;
+    const armGap = (due) => {
+      gapDue = due;
+      if (gapTimer && due >= gapArmedDue) return;
+      gapTimer?.();
+      gapArmedDue = due;
+      gapTimer = io.at(due, () => {
+        gapTimer = null;
+        if (gapDue > due) { armGap(gapDue); return; }
+        endMark();
+      });
+    };
     io.onPin('in', (level, us) => {
       const t = us ?? io.nowUs();
       if (level === 1) {
@@ -237,9 +282,8 @@ export const irTransmitter = {
         if (rises === 2 && !markActive) { markActive = true; irTx?.setMark(true, markStart); }
       }
       lastEdge = t;
-      gapTimer?.();
-      /* 载波缺两个周期：这一段结束（第一个周期还没测出来时按 NEC 的 1T 的一半等） */
-      gapTimer = io.after(period ? 2 * period : NEC.tUs / 2, () => { gapTimer = null; endMark(); });
+      /* 载波缺两个周期：这一段结束（第一个周期还没测出来时按 NEC 的 1T 的一半等）；懒重排避免 38 kHz 每边沿反复入堆取消 */
+      armGap(io.nowUs() + (period ? 2 * period : NEC.tUs / 2));
     });
     const state = () => ({ presses: codes.length, last: codes.at(-1) ? { ...codes.at(-1) } : null, repeats, bursts, codes: codes.map((c) => ({ ...c })), raw: raw.map((r) => ({ ...r })) });
     return {
@@ -247,7 +291,7 @@ export const irTransmitter = {
       publish: publisher(IR_OUTPUTS, state),
       power: (on) => {
         if (!on) {
-          gapTimer?.(); gapTimer = null;
+          gapTimer?.(); gapTimer = null; gapDue = 0; gapArmedDue = 0;
           endTimer?.(); endTimer = null;
           if (markActive) { markActive = false; irTx?.setMark(false, io.nowUs()); }
           segments = []; markStart = null; lastRise = null; rises = 0; pendingSpaceFrom = null;
