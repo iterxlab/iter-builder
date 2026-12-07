@@ -170,7 +170,15 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   const memo = new Map();
   const once = (k, fn) => { if (!memo.has(k)) memo.set(k, fn()); return memo.get(k); };
   const digest = (abs) => once(`digest:${abs}`, () => contentDigest(abs));
-  const mutable = (abs) => !immutable.some((r) => inside(r, abs));
+  const mutableMemo = new Map();
+  const mutable = (abs) => {
+    let hit = mutableMemo.get(abs);
+    if (hit === undefined) {
+      hit = !immutable.some((r) => inside(r, abs));
+      mutableMemo.set(abs, hit);
+    }
+    return hit;
+  };
 
   const buildForms = [...new Set([buildDir, build])].sort((a, b) => b.length - a.length);
   const normalizeLine = (line) => forms.reduce((s, f) => replacePath(s, f, '<SKETCH>'), buildForms.reduce((s, f) => replacePath(s, f, '<BUILD>'), line));
@@ -188,8 +196,32 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
     return n;
   };
 
-  /* @参数文件：内容入键，其中的参数参与 include 目录分析（ESP32 的 build_opt.h 可以写 -I） */
+  /* @参数文件：内容入键，其中的参数参与 include 目录分析（ESP32 的 build_opt.h 可以写 -I）；按文件记忆解析结果与摘要，免逐单元重复解析与哈希 */
   const response = (abs) => once(`rsp:${abs}`, () => fs.readFile(abs).catch(() => Buffer.alloc(0)));
+  const responseMeta = (abs) => once(`rspmeta:${abs}`, async () => {
+    const bytes = await response(abs);
+    const digestHex = sha256(bytes);
+    const text = bytes.toString('utf8').replace(/\s+/g, ' ').trim();
+    const args = text ? splitQuoted(text) : [];
+    const dirs = dirArgs(args);
+    const hasMmd = args.some((a) => a === '-MMD' || a === '-MM');
+    const forced = forcedIncludes(args);
+    return { digestHex, args, dirs, hasMmd, forced };
+  });
+  /* 同一 @参数文件在同一 cwd 下的可变 include 目录分析只算一次（ESP32 @flags/includes 的 325 个不可变 SDK 目录免逐单元重扫） */
+  const responseDirs = (abs, cwd) => once(`rspdirs:${cwd}\n${abs}`, async () => {
+    const meta = await responseMeta(abs);
+    let untrackedMutable = false;
+    const watched = [];
+    for (let i = 0; i < meta.dirs.length; i++) {
+      const d = meta.dirs[i];
+      const resolved = path.resolve(cwd, d.dir);
+      if (!mutable(resolved)) continue;
+      if (UNTRACKED.has(d.flag)) { untrackedMutable = true; break; }
+      watched.push(resolved);
+    }
+    return { digestHex: meta.digestHex, untrackedMutable, watched };
+  });
   /* 可变目录的文件清单：只记相对名（新增同名文件可能遮蔽原先命中的头文件），内容由 .d 依赖核对 */
   const listing = (dir) => once(`list:${dir}`, () => walkFiles(dir)
     .then((files) => sha256(files.filter((f) => !NOT_INCLUDABLE.test(f)).map((f) => path.relative(dir, f)).join('\n'))));
@@ -206,12 +238,13 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
     const cwd = path.resolve(cmd.cwd ?? process.cwd());
     const args = [];
     const responses = [];
-    for (const a of cmd.argv.slice(1)) {
+    const argv = cmd.argv;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
       if (!a.startsWith('@')) { args.push(a); continue; }
-      const bytes = await response(path.resolve(cwd, a.slice(1)));
-      responses.push(`${normalizeLine(a)}=${sha256(bytes)}`);
-      const text = bytes.toString('utf8').replace(/\s+/g, ' ').trim();
-      if (text) args.push(...splitQuoted(text));
+      const meta = await responseMeta(path.resolve(cwd, a.slice(1)));
+      responses.push(`${normalizeLine(a)}=${meta.digestHex}`);
+      for (let j = 0; j < meta.args.length; j++) args.push(meta.args[j]);
     }
     return { cwd, args, responses };
   }
@@ -224,15 +257,34 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   async function key(cmd, source) {
     const variable = Boolean(cmd.includeDirs);
     if (variable) cmd = { ...cmd, ...cmd.shared };
-    const { cwd, args, responses } = await expand(cmd);
-    const dirs = dirArgs(args).map((d) => ({ ...d, abs: path.resolve(cwd, d.dir) }));
-    if (dirs.some((d) => UNTRACKED.has(d.flag) && mutable(d.abs))) return null;
-    const watched = [...new Set([...dirs.filter((d) => !UNTRACKED.has(d.flag)).map((d) => d.abs), path.dirname(path.resolve(cwd, source))])]
-      .filter(mutable).sort();
+    const cwd = path.resolve(cmd.cwd ?? process.cwd());
+    const argv = cmd.argv;
+    const directArgs = [];
+    const responses = [];
+    const watchedSet = new Set();
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (!a.startsWith('@')) { directArgs.push(a); continue; }
+      const summary = await responseDirs(path.resolve(cwd, a.slice(1)), cwd);
+      if (summary.untrackedMutable) return null;
+      responses.push(`${normalizeLine(a)}=${summary.digestHex}`);
+      for (let j = 0; j < summary.watched.length; j++) watchedSet.add(summary.watched[j]);
+    }
+    const directDirs = dirArgs(directArgs);
+    for (let i = 0; i < directDirs.length; i++) {
+      const d = directDirs[i];
+      const abs = path.resolve(cwd, d.dir);
+      if (!mutable(abs)) continue;
+      if (UNTRACKED.has(d.flag)) return null;
+      watchedSet.add(abs);
+    }
+    const srcDir = path.dirname(path.resolve(cwd, source));
+    if (mutable(srcDir)) watchedSet.add(srcDir);
+    const watched = [...watchedSet].sort();
     const lists = await Promise.all(watched.map(async (d) => `${normDep(d)}:${await listing(d)}`));
     // 按归一化后的路径排序；项目目录名不能改变它相对全局库目录的顺序。
-    return sha256([KEY_VERSION, identity, `exe=${await exeIdentity(path.resolve(cwd, cmd.argv[0]))}`, normalizeLine(cmd.line),
-      JSON.stringify(cmd.argv.map(normalizeLine)),
+    return sha256([KEY_VERSION, identity, `exe=${await exeIdentity(path.resolve(cwd, argv[0]))}`, normalizeLine(cmd.line),
+      JSON.stringify(argv.map(normalizeLine)),
       `cwd=${fold(cwd) === fold(build) ? '<BUILD>' : '<CWD>'}`, `includes=${variable ? 'variable' : 'fixed'}`, ...responses, ...lists.sort(), envText].join('\n'));
   }
 
@@ -303,8 +355,8 @@ export function createObjectCache({ root, ...scope }) {
   }
 
   /* 条目逐个核对（依赖摘要、嵌入上下文、include 解析事实），每个成立的条目交给 take；take 返回 true 即停 */
-  async function each(cmd, unit, take) {
-    const k = await key(cmd, unit.source);
+  async function each(cmd, unit, take, precomputedKey = undefined) {
+    const k = precomputedKey === undefined ? await key(cmd, unit.source) : precomputedKey;
     if (!k) return false;
     const dir = entriesDir(k);
     /* 最近使用（容量上限按它淘汰，store/gc 的 trimCaches）：读之前记下，正在读的键目录不会被淘汰；键目录不存在 = 未命中 */
@@ -323,7 +375,7 @@ export function createObjectCache({ root, ...scope }) {
   }
 
   /** 命中 → 目标文件复制到 unit.object（mtime 取现在）、写出本构建目录的 .d，返回 true；未命中返回 false。 */
-  async function lookup(cmd, unit) {
+  async function lookup(cmd, unit, precomputedKey = undefined) {
     return each(cmd, unit, async (entry, manifest, deps) => {
       const object = unit.object;
       const tmp = `${object}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
@@ -336,7 +388,7 @@ export function createObjectCache({ root, ...scope }) {
       const esc = (p) => p.replace(/ /g, '\\ ');
       await fs.writeFile(object.replace(/\.o$/, '.d'), `${esc(object)}: ${deps.map(esc).join(' \\\n ')}\n`);
       return true;
-    });
+    }, precomputedKey);
   }
 
   /** 只核对不复制：有成立的条目（lookup 会命中，条目里的目标文件还在）时为 true。 */
@@ -390,10 +442,10 @@ export function createObjectCache({ root, ...scope }) {
    * 没有领头者 → 自己领头：compile() 编译并入缓存后返回 'compiled'。领头者的失败与取消只抛给它自己的构建。
    */
   async function share(cmd, unit, { compile, signal, owner, onWait }) {
-    /* 等过领头者之后命中的是它刚入缓存的条目：'shared'（这次构建等了并行构建的编译），与本来就在缓存里的 'restored' 分开 */
-    const restore = async ({ waited = false } = {}) => ((await lookup(cmd, unit)) ? (waited ? 'shared' : 'restored') : null);
     const k = await key(cmd, unit.source);
     if (!k) return compile(); // 不可缓存：lookup 必然未命中、store 不入，照旧直接编译
+    /* 等过领头者之后命中的是它刚入缓存的条目：'shared'（这次构建等了并行构建的编译），与本来就在缓存里的 'restored' 分开 */
+    const restore = async ({ waited = false } = {}) => ((await lookup(cmd, unit, k)) ? (waited ? 'shared' : 'restored') : null);
     /* 只有领头者的结果真能被跟随者复用时才登记、才等：
      * - 源文件本身入不了缓存（本实例创建前 DEP_SETTLE_MS 之内被写过，例如刚暂存的 sketch .ino.cpp）→ 领头者不会 store，等了也白等；
      * - 直接键不含源文件内容（ccache 直接模式里它在清单中核对）：设备版与仿真版暂存的 .ino.cpp 键相同、内容不同（#line 里是各自的绝对路径），
