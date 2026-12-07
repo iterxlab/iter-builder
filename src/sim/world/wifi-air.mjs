@@ -16,8 +16,14 @@
 /* esp-emu 1.0.0 README（WiFi / Networking backends）：内建 DHCP 给站点 192.168.4.2、网关 192.168.4.1，网段 192.168.4.0/24 */
 export const MODULE_LEASE = Object.freeze({ ip: '192.168.4.2', gateway: '192.168.4.1', netmask: '255.255.255.0' });
 
-const BROADCAST = 'ff:ff:ff:ff:ff:ff';
-const macText = (b) => [...b.subarray(0, 6)].map((x) => x.toString(16).padStart(2, '0')).join(':');
+const parseMac = (text) => {
+  const parts = text.split(':');
+  const out = new Uint8Array(6);
+  for (let i = 0; i < 6; i++) out[i] = parseInt(parts[i], 16) & 0xff;
+  return out;
+};
+const isBroadcast = (b) => (b[0] & b[1] & b[2] & b[3] & b[4] & b[5]) === 0xff;
+const sameMac = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5];
 const airs = new WeakMap();
 
 export function wifiAir(port) {
@@ -25,12 +31,21 @@ export function wifiAir(port) {
   let ap = null; const stations = new Set();
   /* 热点与模组站点之间的帧排队投递（同一仿真时刻、按发出顺序）：两边都是同步应答的模型，直接调用会让一方在“发出”还没返回时就收到应答，
    * 重入它的发送状态（TCP 发送半边在发出一段之后才推进序号）；真实空口上帧也是一帧发完对方才收到 */
-  const queue = []; let armed = false;
+  const queue = []; let qHead = 0; let armed = false;
   const post = (fn) => {
     queue.push(fn);
     if (armed) return;
     armed = true;
-    port.after(0, () => { while (queue.length) queue.shift()(); armed = false; });
+    port.after(0, () => {
+      while (qHead < queue.length) {
+        const cb = queue[qHead];
+        queue[qHead++] = undefined;
+        cb();
+      }
+      queue.length = 0;
+      qHead = 0;
+      armed = false;
+    });
   };
   const toAp = (frame) => { if (ap?.up) ap.onFrame(frame); };
   const air = {
@@ -39,34 +54,38 @@ export function wifiAir(port) {
       if (port.wifiLink) ap.engine = port.wifiLink(config, toAp);
       const send = (frame) => {
         if (!ap.up) return;
-        const dst = macText(frame);
-        const target = [...stations].find((s) => s.mac === dst);
-        if (target) { post(() => target.onFrame(frame)); return; }
-        if (dst === BROADCAST) for (const s of stations) if (s.mac) post(() => s.onFrame(frame));
+        if (stations.size === 0) { ap.engine?.(frame); return; }
+        for (const s of stations) {
+          if (s.macBytes && sameMac(frame, s.macBytes)) { post(() => s.onFrame(frame)); return; }
+        }
+        if (isBroadcast(frame)) {
+          for (const s of stations) if (s.macBytes) post(() => s.onFrame(frame));
+        }
         ap.engine?.(frame);
       };
       send.power = (on) => { ap.up = on; };
       return send;
     },
     station(onFrame) {
-      const st = { onFrame, mac: null, lease: null };
+      const st = { onFrame, mac: null, macBytes: null, lease: null };
       stations.add(st);
       return {
         /** 关联 + DHCP：成功 → {ip, gateway, netmask, dns}；失败 → {error: 'no-ap' | 'wrong-password' | 'auth-unsupported' | 'no-lease'} */
         join({ ssid, password, mac }) {
-          st.lease = null; st.mac = null;
+          st.lease = null; st.mac = null; st.macBytes = null;
           if (!ap?.up || ap.config.ssid !== ssid) return { error: 'no-ap' };
           if (ap.config.auth === 'wpa3-sae') return { error: 'auth-unsupported' };
           if (ap.config.auth !== 'open' && ap.config.password !== password) return { error: 'wrong-password' };
           const ip = ap.config.stationIp ?? MODULE_LEASE.ip;
-          if ([...stations].some((s) => s !== st && s.lease?.ip === ip)) return { error: 'no-lease' };
+          for (const s of stations) if (s !== st && s.lease?.ip === ip) return { error: 'no-lease' };
           const gateway = ap.config.gateway ?? MODULE_LEASE.gateway;
           /* DNS 服务器取网关：虚拟局域网在任何地址上回答 DNS（wifi.mjs），只要求包发得出去 */
           st.lease = { ip, gateway, netmask: MODULE_LEASE.netmask, dns: gateway };
           st.mac = mac.toLowerCase();
+          st.macBytes = parseMac(st.mac);
           return { ...st.lease };
         },
-        leave() { st.lease = null; st.mac = null; },
+        leave() { st.lease = null; st.mac = null; st.macBytes = null; },
         send(frame) { if (st.lease) post(() => toAp(Buffer.from(frame))); },
         lease: () => (st.lease ? { ...st.lease } : null),
       };

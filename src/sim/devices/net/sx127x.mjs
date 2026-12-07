@@ -125,7 +125,7 @@ const READ_ONLY_REGS = new Set([
 ]);
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+const hex = (bytes) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('hex');
 
 /**
  * Semtech SX1276/77/78/79 Datasheet Rev. 7 §4.1.1.6 LoRa 空中时间（µs）。
@@ -395,7 +395,11 @@ export const sx127x = {
       const len = reg[REG.PAYLOAD_LENGTH];
       const base = reg[REG.FIFO_TX_BASE_ADDR];
       const payload = new Uint8Array(len);
-      for (let i = 0; i < len; i++) payload[i] = fifo[(base + i) & 0xff];
+      if (len > 0) {
+        const first = Math.min(len, 256 - base);
+        payload.set(fifo.subarray(base, base + first), 0);
+        if (first < len) payload.set(fifo.subarray(0, len - first), first);
+      }
 
       const fHz = freqHz();
       if (fHz < chipSpec.minHz || fHz > chipSpec.maxHz) {
@@ -553,7 +557,12 @@ export const sx127x = {
       }
 
       const base = reg[REG.FIFO_RX_BASE_ADDR];
-      for (let i = 0; i < bytes.length; i++) fifo[(base + i) & 0xff] = bytes[i];
+      const bLen = bytes.length;
+      if (bLen > 0) {
+        const first = Math.min(bLen, 256 - base);
+        fifo.set(bytes.subarray(0, first), base);
+        if (first < bLen) fifo.set(bytes.subarray(first, bLen), 0);
+      }
       reg[REG.FIFO_RX_CURRENT_ADDR] = base;
       reg[REG.FIFO_RX_BYTE_ADDR] = (base + bytes.length) & 0xff;
       reg[REG.RX_NB_BYTES] = bytes.length & 0xff;
@@ -680,6 +689,7 @@ export const sx127x = {
     }
 
     /* ---- 4 线 SPI Mode 0（§4.3：bit7 = 1 WRITE, 0 READ） ---- */
+    const txnObj = { phase: 'addr', write: false, addr: 0, checked: false };
     function nextByte() {
       if (!txn || txn.phase === 'addr' || txn.write || inReset) return 0x00;
       return peekRegister(txn.addr);
@@ -689,11 +699,30 @@ export const sx127x = {
       clock: { cpol: 0, cpha: 0 },
       next: nextByte,
       select(on) {
-        txn = on ? { phase: 'addr', write: false, addr: 0, checked: false } : null;
-        if (!on) io.mark();
+        if (on) {
+          txnObj.phase = 'addr'; txnObj.write = false; txnObj.addr = 0; txnObj.checked = false;
+          txn = txnObj;
+        } else {
+          txn = null;
+          io.mark();
+        }
       },
       byte(b, mode) {
-        if (!txn) txn = { phase: 'addr', write: false, addr: 0, checked: false };
+        if (!txn) {
+          txnObj.phase = 'addr'; txnObj.write = false; txnObj.addr = 0; txnObj.checked = false;
+          txn = txnObj;
+        }
+        if (txn.phase === 'data' && txn.addr === REG.FIFO && txn.checked && !inReset && b !== null) {
+          const ptr = reg[REG.FIFO_ADDR_PTR];
+          if (txn.write) {
+            fifo[ptr] = b & 0xff;
+            reg[REG.FIFO_ADDR_PTR] = (ptr + 1) & 0xff;
+            return 0x00;
+          }
+          const out = fifo[ptr];
+          reg[REG.FIFO_ADDR_PTR] = (ptr + 1) & 0xff;
+          return out;
+        }
         if (!txn.checked) {
           txn.checked = true;
           if (mode !== null && mode !== undefined && mode !== 0) {
