@@ -24,14 +24,20 @@ export const hc595 = {
   create(io) {
     const { count } = io.params;
     const exact = io.preciseEdges;
-    let shift = zeros(count); let storage = zeros(count); let before = shift; let shiftedAt = null;
-    let ds = null; let on = true; let clocks = 0; let latches = 0; let published = null;
+    let bufA = new Uint8Array(count); let bufB = new Uint8Array(count);
+    let shift = bufA; let before = bufB; let shiftedAt = null;
+    const storage = new Uint8Array(count);
+    let pubEn = null; const pubStorage = new Uint8Array(count);
+    let ds = null; let on = true; let clocks = 0; let latches = 0;
 
+    const hasOe = io.has('oe');
+    const hasMr = io.has('mr');
+    const hasQ7s = io.has('q7s');
     /* 低有效输入：未接按默认接法，接了只认确定的低电平 */
-    const asserted = (key, unwired) => (io.has(key) ? io.level(key) === 0 : unwired);
-    const enabled = () => on && asserted('oe', true);
+    const enabled = () => on && (hasOe ? io.level('oe') === 0 : true);
+    const mrAsserted = () => (hasMr ? io.level('mr') === 0 : false);
     const serialOut = () => (shift[count - 1] >> (STAGES - 1)) & 1;
-    const driveSerial = () => { if (io.has('q7s')) io.drive('q7s', on ? serialOut() : null); };
+    const driveSerial = () => { if (hasQ7s) io.drive('q7s', on ? serialOut() : null); };
 
     /* DS 记下同一时刻变化前的电平：时钟沿采样的是沿之前已建立的数据 */
     const trackDs = () => { const level = io.level('ds'); ds = { now: level, before: level, at: null }; };
@@ -40,20 +46,27 @@ export const hc595 = {
     const sampleDs = (us) => ((exact && us === ds.at ? ds.before : ds.now) === 1 ? 1 : 0);
 
     const clock = (us) => {
-      if (asserted('mr', false)) return;
+      if (mrAsserted()) return;
       const bit = sampleDs(us);
-      before = shift; shiftedAt = us;
-      shift = shift.map((v, i) => ((v << 1) | (i === 0 ? bit : shift[i - 1] >> (STAGES - 1))) & 0xff);
+      const prev = shift;
+      const next = prev === bufA ? bufB : bufA;
+      next[0] = ((prev[0] << 1) | bit) & 0xff;
+      for (let i = 1; i < count; i++) {
+        next[i] = ((prev[i] << 1) | (prev[i - 1] >> (STAGES - 1))) & 0xff;
+      }
+      before = prev;
+      shift = next;
+      shiftedAt = us;
       clocks++;
       driveSerial();
     };
     const latch = (us) => {
-      storage = [...(exact && us === shiftedAt ? before : shift)];
+      storage.set(exact && us === shiftedAt ? before : shift);
       latches++;
       io.mark();
     };
-    const clear = () => { shift = zeros(count); driveSerial(); };
-    const reset = () => { shift = zeros(count); storage = zeros(count); before = shift; shiftedAt = null; };
+    const clear = () => { shift.fill(0); driveSerial(); };
+    const reset = () => { bufA.fill(0); bufB.fill(0); storage.fill(0); shift = bufA; before = bufA; shiftedAt = null; };
 
     /* 上升沿：记住上一电平，悬空到高也算；STCP 先登记，两个时钟接同一只脚时先锁存后移位 */
     const rising = (key, fn) => {
@@ -62,25 +75,34 @@ export const hc595 = {
       return () => { high = io.level(key) === 1; };
     };
     const resync = [rising('stcp', latch), rising('shcp', clock)];
-    if (io.has('mr')) io.onPin('mr', (level) => { if (level === 0) clear(); });
-    if (io.has('oe')) io.onPin('oe', () => io.mark());
+    if (hasMr) io.onPin('mr', (level) => { if (level === 0) clear(); });
+    if (hasOe) io.onPin('oe', () => io.mark());
     driveSerial();
 
     const state = () => {
       const en = enabled();
+      const latched = Array.from(storage);
+      const outputs = new Array(count);
+      for (let i = 0; i < count; i++) outputs[i] = bitsOf(storage[i], en);
       return {
-        enabled: en, latched: [...storage], outputs: storage.map((v) => bitsOf(v, en)),
-        shift: [...shift], q7s: on ? serialOut() : null, clocks, latches,
+        enabled: en, latched, outputs,
+        shift: Array.from(shift), q7s: on ? serialOut() : null, clocks, latches,
       };
     };
     return {
       state,
       publish() {
         const en = enabled();
-        const key = `${en}|${storage.join(',')}`;
-        if (key === published) return null;
-        published = key;
-        return { kind: 'outputs', data: { enabled: en, latched: [...storage] } };
+        let same = en === pubEn;
+        if (same) {
+          for (let i = 0; i < count; i++) {
+            if (storage[i] !== pubStorage[i]) { same = false; break; }
+          }
+        }
+        if (same) return null;
+        pubEn = en;
+        pubStorage.set(storage);
+        return { kind: 'outputs', data: { enabled: en, latched: Array.from(storage) } };
       },
       power: (power) => {
         on = power;

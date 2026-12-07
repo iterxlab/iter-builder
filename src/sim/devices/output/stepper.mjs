@@ -102,9 +102,11 @@ export const stepperDriver = {
       }
       return s;
     };
-    const table = () => chip.microsteps[modeKey()];
-    const standby = () => table() === 0;
-    const microsteps = () => { const n = table(); return n === undefined || n === 0 ? null : n; };
+    let cachedTable = chip.microsteps[modeKey()];
+    const refreshMode = () => { cachedTable = chip.microsteps[modeKey()]; };
+    const table = () => cachedTable;
+    const standby = () => cachedTable === 0;
+    const microsteps = () => (cachedTable === undefined || cachedTable === 0 ? null : cachedTable);
     const controlsReady = () => on && !active('en', hasEn, enableOff) && !active('sleep', hasSleep, chip.sleepOn) && !resetHeld();
     const enabled = () => controlsReady() && !standby();
     const direction = () => (io.level('dir') === chip.forwardDir ? 'forward' : 'reverse');
@@ -114,7 +116,7 @@ export const stepperDriver = {
       const was = high; high = level === 1;
       meter.edge(high ? 1 : 0, us);
       if (!high || was || !controlsReady()) return;
-      const resolution = table();
+      const resolution = cachedTable;
       if (resolution === undefined || resolution === 0) return;
       position += io.level('dir') === chip.forwardDir ? 1 : -1;
       steps++;
@@ -122,7 +124,8 @@ export const stepperDriver = {
       io.mark();
     });
     if (io.has('reset') && chip.resetOn !== null) io.onPin('reset', () => { if (resetHeld()) { position = 0; io.mark(); } });
-    for (const key of ['dir', 'en', 'sleep', ...MODE_PINS]) if (io.has(key)) io.onPin(key, () => io.mark());
+    for (const key of ['dir', 'en', 'sleep']) if (io.has(key)) io.onPin(key, () => io.mark());
+    for (const key of MODE_PINS) if (io.has(key)) io.onPin(key, () => { refreshMode(); io.mark(); });
 
     const state = () => {
       const now = io.nowUs();

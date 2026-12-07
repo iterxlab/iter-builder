@@ -218,6 +218,7 @@ function createBme680(io, type, chip) {
   let unmodeled = 0;
   const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
   const image = new Uint8Array(256);
+  const tphMemo = {};
   let words = {}; let gasRaw = null; let filtered = {}; let measuring = false; let pending = null;
   let conversions = 0; let timer = null; let shadow = null; let last = null;
 
@@ -231,8 +232,13 @@ function createBme680(io, type, chip) {
   /* 测量开始时锁存的配置；设定点只认 0..9，nb_conv 10..15 没有设定点，加热时长与码为 null */
   const plan = () => {
     const gas1 = image[REG.CTRL_GAS_1]; const profile = gas1 & 0x0f; const valid = profile < PROFILES;
+    const ctrlMeas = image[REG.CTRL_MEAS]; const ctrlHum = image[REG.CTRL_HUM];
     return {
-      osrs: Object.fromEntries(NAMES.map((n) => [n, CHANNELS[n].osrs(image[REG.CTRL_MEAS], image[REG.CTRL_HUM])])),
+      osrs: {
+        temperature: CHANNELS.temperature.osrs(ctrlMeas, ctrlHum),
+        pressure: CHANNELS.pressure.osrs(ctrlMeas, ctrlHum),
+        humidity: CHANNELS.humidity.osrs(ctrlMeas, ctrlHum),
+      },
       coef: 2 ** ((image[REG.CONFIG] >> 2) & 7),
       run: (gas1 & chip.runGas) !== 0 && valid, heaterOn: (image[REG.CTRL_GAS_0] & HEAT_OFF) === 0, profile,
       waitMs: valid ? waitMs(image[REG.GAS_WAIT + profile]) : null, resHeat: valid ? image[REG.RES_HEAT + profile] : null,
@@ -251,12 +257,23 @@ function createBme680(io, type, chip) {
 
   /* T/P/H：环境量 → 理想原始码 → 按过采样量化 → IIR（系数 1 即直通）→ 数据寄存器；跳过的通道写 0x80000 / 0x8000，滤波记忆保留 */
   const convertTph = (p) => {
-    for (const n of NAMES) {
+    const temp = env.temperature;
+    for (let i = 0; i < NAMES.length; i++) {
+      const n = NAMES[i];
       const ch = CHANNELS[n]; const top = 2 ** ch.width;
-      if (!p.osrs[n]) { setWord(n, top / 2); continue; }
+      const osr = p.osrs[n];
+      if (!osr) { setWord(n, top / 2); continue; }
       const c = ch.filtered ? p.coef : 1;
-      const step = 2 ** (ch.width - (c > 1 ? ch.width : Math.min(ch.width, 15 + p.osrs[n])));
-      const ideal = invert((x) => ch.value(cal, x, env.temperature), env[n], Math.max(0, ch.floor(cal, env.temperature)), top - 1);
+      const step = 2 ** (ch.width - (c > 1 ? ch.width : Math.min(ch.width, 15 + osr)));
+      const val = env[n];
+      const cached = tphMemo[n];
+      let ideal;
+      if (cached && cached.val === val && cached.temp === temp) {
+        ideal = cached.ideal;
+      } else {
+        ideal = invert((x) => ch.value(cal, x, temp), val, Math.max(0, ch.floor(cal, temp)), top - 1);
+        tphMemo[n] = { val, temp, ideal };
+      }
       const sample = clamp(Math.round(ideal / step) * step, 0, top - step);
       filtered[n] = filtered[n] === undefined || c === 1 ? sample : (filtered[n] * (c - 1) + sample) / c;
       setWord(n, clamp(Math.round(filtered[n]), 0, top - 1));
@@ -276,7 +293,11 @@ function createBme680(io, type, chip) {
   /* TPHG：T/P/H 之后加热 gas_wait（只在 run_gas 时），再过一个气体转换槽；数据、状态位与设定点编号在结束时一起落盘 */
   const measure = () => {
     const p = plan();
-    const tphMs = 1 + NAMES.reduce((sum, n) => sum + (p.osrs[n] ? 2 * OVERSAMPLING[p.osrs[n]] + CHANNELS[n].extraMs : 0), 0);
+    let tphMs = 1;
+    for (let i = 0; i < NAMES.length; i++) {
+      const n = NAMES[i];
+      if (p.osrs[n]) tphMs += 2 * OVERSAMPLING[p.osrs[n]] + CHANNELS[n].extraMs;
+    }
     measuring = true; setStatus(STATUS_BITS.newData, false); setStatus(STATUS_BITS.measuring, true);
     const heat = () => { setStatus(STATUS_BITS.gasMeasuring, p.run); timer = io.after(((p.run ? p.waitMs : 0) + GAS_SLOT_MS) * 1000, () => finish(p)); };
     timer = io.after(tphMs * 1000, heat);

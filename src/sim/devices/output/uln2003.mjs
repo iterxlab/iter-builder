@@ -33,10 +33,19 @@ const REVERSE = 4; // 180°
 /* 单位圆上 8 个方向（x = 相1 − 相3，y = 相2 − 相4）→ 拍号 */
 const DIRECTIONS = { '1,0': 0, '1,1': 1, '0,1': 2, '-1,1': 3, '-1,0': 4, '-1,-1': 5, '0,-1': 6, '1,-1': 7 };
 
+/* 4 线圈 16 种通电组合（(c0<<3)|(c1<<2)|(c2<<1)|c3）→ 磁场拍号 0..7，-1 = 合成为零 */
+const COIL_ANGLE = new Int8Array(16).fill(-1);
+for (let m = 0; m < 16; m++) {
+  const x = ((m >> 3) & 1) - ((m >> 1) & 1);
+  const y = ((m >> 2) & 1) - (m & 1);
+  const a = DIRECTIONS[`${x},${y}`];
+  if (a !== undefined) COIL_ANGLE[m] = a;
+}
+
 /** 线圈通电组合（[相1..相4] 的 0/1）→ 磁场方向的拍号 0..7，合成为零时 null。 */
 export function coilAngle(coils) {
-  const x = coils[0] - coils[2]; const y = coils[1] - coils[3];
-  return DIRECTIONS[`${x},${y}`] ?? null;
+  const a = COIL_ANGLE[((coils[0] & 1) << 3) | ((coils[1] & 1) << 2) | ((coils[2] & 1) << 1) | (coils[3] & 1)];
+  return a < 0 ? null : a;
 }
 
 const mod = (n) => ((n % HALF_STEPS) + HALF_STEPS) % HALF_STEPS;
@@ -72,13 +81,20 @@ export const uln2003Stepper = {
     let lastDir = 0; let direction = null; let steps = 0; let lastStepUs = null; let unmodeled = 0; let pending = null; let published = null;
     const meter = new EdgeMeter();
 
-    const coils = () => PHASES.map((key) => (on && io.level(key) === 1 ? 1 : 0));
+    const coils = () => (on
+      ? [io.level('in1') === 1 ? 1 : 0, io.level('in2') === 1 ? 1 : 0, io.level('in3') === 1 ? 1 : 0, io.level('in4') === 1 ? 1 : 0]
+      : [0, 0, 0, 0]);
     const certain = () => lo === hi;
     /* 转子在 x 处、磁场为 field（拍号）时它会到的绝对位置：最短路径；正好 180° 时两边都可能 */
     const reach = (field, x) => { const d = delta(mod(x + ref), field); return Math.abs(d) === REVERSE ? [x + REVERSE, x - REVERSE] : [x + d]; };
     const span = () => {
-      const points = [lo, hi, ...path.map((p) => p.at)];
-      return [Math.min(...points), Math.max(...points)];
+      let low = lo; let high = hi;
+      for (let i = 0; i < path.length; i++) {
+        const at = path[i].at;
+        if (at < low) low = at;
+        if (at > high) high = at;
+      }
+      return [low, high];
     };
     const becomeUncertain = (reason) => {
       unmodeled++;
