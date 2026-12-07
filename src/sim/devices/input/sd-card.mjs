@@ -144,14 +144,21 @@ function makeDisk(params) {
   return disk;
 }
 
-function crc7End(bytes) {
+const CRC7_TABLE = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let bit = 0; bit < 8; bit++) c = ((c << 1) ^ (c & 0x80 ? 0x12 : 0)) & 0xff;
+  CRC7_TABLE[i] = c;
+}
+function crc7End(bytes, len = bytes.length) {
   let crc = 0;
-  for (const b of bytes) {
-    crc ^= b;
-    for (let bit = 0; bit < 8; bit++) crc = ((crc << 1) ^ (crc & 0x80 ? 0x12 : 0)) & 0xff;
-  }
+  for (let i = 0; i < len; i++) crc = CRC7_TABLE[crc ^ bytes[i]];
   return crc | 1;
 }
+const EMPTY_REPLY = [];
+const R1_0 = [0];
+const R1_1 = [1];
+const R1_ILLEGAL = [0x04];
 
 const CRC16_TABLE = new Uint16Array(256);
 for (let i = 0; i < 256; i++) {
@@ -227,13 +234,13 @@ export const sdCard = {
     let initialized = false, sdhc = false, appCmd = false, checkCrc = false;
     let sectorsRead = 0, sectorsWritten = 0, lastCmd = -1, unmodeled = 0;
     const frame = [];
-    let reply = [], pos = 0;
+    let reply = EMPTY_REPLY, pos = 0;
     let readLba = null, write = null;
 
     function queue(bytes) { reply = bytes; pos = 0; }
     function reset() {
       frame.length = 0;
-      queue([]);
+      queue(EMPTY_REPLY);
       readLba = null;
       write = null;
       initialized = sdhc = appCmd = checkCrc = false;
@@ -262,27 +269,27 @@ export const sdCard = {
       out[off++] = crc & 0xff;
       return out;
     }
-    function illegal() { unmodeled++; queue([0x04]); }
+    function illegal() { unmodeled++; queue(R1_ILLEGAL); }
     function command() {
       const cmd = frame[0] & 63;
       const arg = ((frame[1] << 24) | (frame[2] << 16) | (frame[3] << 8) | frame[4]) >>> 0;
       const r1 = initialized ? 0 : 1;
       lastCmd = cmd;
-      if (checkCrc && frame[5] !== crc7End(frame.slice(0, 5))) { queue([r1 | 8]); return; }
+      if (checkCrc && frame[5] !== crc7End(frame, 5)) { queue([r1 | 8]); return; }
       const app = appCmd;
       appCmd = false;
-      if (cmd === 0) { reset(); queue([1]); return; }
+      if (cmd === 0) { reset(); queue(R1_1); return; }
       if (app) {
         if (cmd === 41) {
           initialized = true;
           sdhc = Boolean(arg & 0x40000000) && isSdhc;
-          queue([0]);
-        } else if (cmd === 23) queue([0]);
+          queue(R1_0);
+        } else if (cmd === 23) queue(R1_0);
         else illegal();
         return;
       }
       switch (cmd) {
-        case 1: initialized = true; sdhc = false; queue([0]); break;
+        case 1: initialized = true; sdhc = false; queue(R1_0); break;
         case 8: queue([1, 0, 0, (arg >>> 8) & 15, arg & 255]); break;
         case 55: appCmd = true; queue([r1]); break;
         case 58: queue([r1, (initialized ? 0x80 : 0) | (sdhc ? 0x40 : 0), 0xff, 0x80, 0]); break;

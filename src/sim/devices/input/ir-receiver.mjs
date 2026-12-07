@@ -24,32 +24,55 @@ const ARGS = { address: int(0, 0xffff), command: int(0, 0xff), repeats: int(0, 1
 
 /* 接收头 OUT：载波段为低（0），空闲为高（1） */
 const MARK = 0; const SPACE = 1;
+const PAIR_LEADER_MARK = [MARK, NEC.leaderMark * T_US];
+const PAIR_LEADER_SPACE = [SPACE, NEC.leaderSpace * T_US];
+const PAIR_BIT_MARK = [MARK, NEC.bitMark * T_US];
+const PAIR_ZERO_SPACE = [SPACE, NEC.zeroSpace * T_US];
+const PAIR_ONE_SPACE = [SPACE, NEC.oneSpace * T_US];
+const PAIR_STOP_MARK = [MARK, NEC.stopMark * T_US];
+const PAIR_REPEAT_SPACE = [SPACE, NEC.repeatSpace * T_US];
+const FRAME_PERIOD_US = NEC.framePeriod * T_US;
+const BASE_US = (NEC.leaderMark + NEC.leaderSpace + NEC.stopMark + 32 * NEC.bitMark) * T_US;
+const ZERO_US = NEC.zeroSpace * T_US;
+const ONE_US = NEC.oneSpace * T_US;
+const PAIR_REPEAT_PAD = [SPACE, FRAME_PERIOD_US - (NEC.leaderMark + NEC.repeatSpace + NEC.stopMark) * T_US];
 
 /** 一次按键的 OUT 电平序列 [[电平, 微秒], …]（含重复码，最后回到空闲）；参数不合规时返回问题描述。 */
 export function necFrame(args) {
-  for (const [key, spec] of Object.entries(ARGS)) {
-    const value = args[key] ?? spec.default;
-    if (value === undefined) return `${key} is required`;
-    if (!spec.check(value)) return `${key} must be ${spec.hint}`;
-  }
-  const address = args.address; const command = args.command; const repeats = args.repeats ?? 0;
-  const addressBytes = address > 0xff ? [address & 0xff, address >> 8] : [address, ~address & 0xff];
-  const bytes = [...addressBytes, command, ~command & 0xff];
-  const t = (n) => n * T_US;
-  const frame = [[MARK, t(NEC.leaderMark)], [SPACE, t(NEC.leaderSpace)]];
-  for (const byte of bytes) {
+  const address = args.address;
+  if (address === undefined) return 'address is required';
+  if (!ARGS.address.check(address)) return `address must be ${ARGS.address.hint}`;
+  const command = args.command;
+  if (command === undefined) return 'command is required';
+  if (!ARGS.command.check(command)) return `command must be ${ARGS.command.hint}`;
+  const repeats = args.repeats ?? 0;
+  if (!ARGS.repeats.check(repeats)) return `repeats must be ${ARGS.repeats.hint}`;
+
+  const b0 = address > 0xff ? (address & 0xff) : address;
+  const b1 = address > 0xff ? (address >> 8) : (~address & 0xff);
+  const b2 = command;
+  const b3 = ~command & 0xff;
+  const steps = new Array(68 + repeats * 4);
+  steps[0] = PAIR_LEADER_MARK;
+  steps[1] = PAIR_LEADER_SPACE;
+  let k = 2;
+  let ones = 0;
+  for (let i = 0; i < 4; i++) {
+    const byte = i === 0 ? b0 : i === 1 ? b1 : i === 2 ? b2 : b3;
     for (let bit = 0; bit < 8; bit++) {
-      frame.push([MARK, t(NEC.bitMark)], [SPACE, t((byte >> bit) & 1 ? NEC.oneSpace : NEC.zeroSpace)]);
+      steps[k++] = PAIR_BIT_MARK;
+      if ((byte >> bit) & 1) { steps[k++] = PAIR_ONE_SPACE; ones++; }
+      else steps[k++] = PAIR_ZERO_SPACE;
     }
   }
-  frame.push([MARK, t(NEC.stopMark)]);
-  const steps = [...frame];
-  /* 每一段（数据帧或重复码）都从自己的 192T 网格开头算起，余下的时间是空闲 */
-  const pad = (segment) => [SPACE, t(NEC.framePeriod) - segment.reduce((sum, [, us]) => sum + us, 0)];
-  const repeat = [[MARK, t(NEC.leaderMark)], [SPACE, t(NEC.repeatSpace)], [MARK, t(NEC.stopMark)]];
-  /* 最后一段也补满它的 192T：遥控器的下一次发码不会早于一个帧周期，紧接着排队的按键因此落在下一格上 */
-  steps.push(pad(frame));
-  for (let i = 0; i < repeats; i++) steps.push(...repeat, pad(repeat));
+  steps[k++] = PAIR_STOP_MARK;
+  steps[k++] = [SPACE, FRAME_PERIOD_US - (BASE_US + ones * ONE_US + (32 - ones) * ZERO_US)];
+  for (let i = 0; i < repeats; i++) {
+    steps[k++] = PAIR_LEADER_MARK;
+    steps[k++] = PAIR_REPEAT_SPACE;
+    steps[k++] = PAIR_STOP_MARK;
+    steps[k++] = PAIR_REPEAT_PAD;
+  }
   return steps;
 }
 
@@ -60,7 +83,7 @@ export const irReceiver = {
   create(io) {
     let presses = 0; let repeatsSent = 0; let last = null;
     let queueEndUs = 0;
-    const queue = [];
+    let queue = []; let qHead = 0;
     let activeCancel = null;
     let airMarking = false;
 
@@ -68,7 +91,7 @@ export const irReceiver = {
     const irRx = io.rfAir?.ir?.rx({
       onMark(active, us) {
         airMarking = active;
-        if (activeCancel === null && queue.length === 0) io.drive('out', active ? MARK : SPACE, us ?? io.nowUs());
+        if (activeCancel === null && qHead >= queue.length) io.drive('out', active ? MARK : SPACE, us ?? io.nowUs());
       },
       onFrame(frame) {
         if (frame.repeat) {
@@ -86,8 +109,11 @@ export const irReceiver = {
     });
     /* 按绝对时刻单闭包链式排电平：一组波形排在上一组结束之后，堆里始终只占 1 条定时器 */
     const startNext = () => {
-      if (!queue.length) { activeCancel = null; return; }
-      const { first, steps, args } = queue.shift();
+      if (qHead >= queue.length) { activeCancel = null; return; }
+      const { first, steps, args } = queue[qHead];
+      queue[qHead++] = undefined;
+      if (qHead === queue.length) { queue.length = 0; qHead = 0; }
+      else if (qHead >= 32 && qHead * 2 >= queue.length) { queue = queue.slice(qHead); qHead = 0; }
       let at = first;
       let i = 0;
       const lastIdx = steps.length - 1;
@@ -120,10 +146,10 @@ export const irReceiver = {
     idle();
 
     return {
-      state: () => ({ presses, repeatsSent, busy: activeCancel !== null || queue.length > 0 || airMarking, last }),
+      state: () => ({ presses, repeatsSent, busy: activeCancel !== null || qHead < queue.length || airMarking, last }),
       power(on) {
         activeCancel?.(); activeCancel = null;
-        queue.length = 0; queueEndUs = 0;
+        queue.length = 0; qHead = 0; queueEndUs = 0;
         airMarking = false;
         irRx?.reset();
         if (on) idle();

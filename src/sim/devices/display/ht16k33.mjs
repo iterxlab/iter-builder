@@ -21,11 +21,19 @@ const WIDTH = 16;
 const HEIGHT = 8;
 const BLINK_HZ = [0, 2, 1, 0.5];
 
-const popcountByte = (b) => {
-  let n = 0;
-  for (let i = 0; i < 8; i++) if ((b >> i) & 1) n++;
-  return n;
-};
+const POPCOUNT8 = new Uint8Array(256);
+const REV8 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let n = 0; let r = 0;
+  for (let b = 0; b < 8; b++) {
+    const bit = (i >> b) & 1;
+    n += bit;
+    r = (r << 1) | bit;
+  }
+  POPCOUNT8[i] = n;
+  REV8[i] = r;
+}
+const popcountByte = (b) => POPCOUNT8[b & 0xff];
 
 const OUTPUTS = publishes('display', {
   oscillatorOn: ['boolean', 'Internal system oscillator enabled by command 0x21 (false in 0x20 standby mode).'],
@@ -40,12 +48,7 @@ const OUTPUTS = publishes('display', {
 /* 16 字节显示 RAM（8 行 COM × 每行 2 字节 ROW0..ROW15）编码为 mono1-msb-rows 16×8 帧 */
 function encodeRamFrame(ram) {
   const bytes = new Uint8Array(RAM_BYTES);
-  for (let y = 0; y < HEIGHT; y++) {
-    for (let x = 0; x < WIDTH; x++) {
-      const src = ram[y * 2 + (x >> 3)];
-      if ((src >> (x & 7)) & 1) bytes[y * 2 + (x >> 3)] |= 0x80 >> (x & 7);
-    }
-  }
+  for (let i = 0; i < RAM_BYTES; i++) bytes[i] = REV8[ram[i]];
   return encodeFrame({ format: 'mono1-msb-rows', width: WIDTH, height: HEIGHT, bytes });
 }
 

@@ -20,11 +20,13 @@ const rates = {
 };
 const calibrationUs = 500;
 
-function reverseBits(byte) {
-  let reversed = 0;
-  for (let bit = 0; bit < 8; bit++) reversed = (reversed << 1) | ((byte >> bit) & 1);
-  return reversed;
+const REV8 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let r = 0;
+  for (let bit = 0; bit < 8; bit++) r = (r << 1) | ((i >> bit) & 1);
+  REV8[i] = r;
 }
+const reverseBits = (byte) => REV8[byte & 0xff];
 
 export const ads1256 = {
   type: 'ads1256', chips: ['ADS1256', 'ADS1255'],
@@ -41,7 +43,9 @@ export const ads1256 = {
     const gain = () => 1 << Math.min(reg[2] & 7, 6);
     const period = () => 1e6 / rates[reg[3]];
     const volts = (channel) => channel < 8 ? ain[channels[channel]] : 0;
-    const heldLow = (pin) => io.has(pin) && io.level(pin) === 0;
+    const hasDrdy = io.has('drdy');
+    const hasPin = { rst: io.has('rst'), sync: io.has('sync') };
+    const heldLow = (pin) => hasPin[pin] && io.level(pin) === 0;
     let drdyHigh = true, standby = false, synced = false, rdatac = false;
     let lastRaw = 0, conversions = 0, unmodeled = 0, cancelTimer;
     let phase, address, remaining, needsCalibration, badMode;
@@ -49,7 +53,7 @@ export const ads1256 = {
 
     function setDrdy(high) {
       drdyHigh = high;
-      if (io.has('drdy')) io.drive('drdy', Number(high));
+      if (hasDrdy) io.drive('drdy', Number(high));
     }
     function finishConversion() {
       const diff = volts(reg[1] >> 4) - volts(reg[1] & 15);
