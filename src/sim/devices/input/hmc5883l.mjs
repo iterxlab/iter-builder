@@ -87,18 +87,25 @@ export const hmc5883l = {
     const mode = () => MODES[regs[MODE] & 3];
     const rate = () => RATE_HZ[(regs[CRA] >> 2) & 7];
     const gain = () => GAINS[regs[CRB] >> 5];
-    const drdy = (low) => { if (io.has('drdy')) io.drive('drdy', low ? 0 : null); };
-    if (io.has('drdy')) io.wirePull('drdy', 1);
+    const hasDrdy = io.has('drdy');
+    const drdy = (low) => { if (hasDrdy) io.drive('drdy', low ? 0 : null); };
+    if (hasDrdy) io.wirePull('drdy', 1);
 
     /* 一次 ADC 读数：越界返回 null */
     const code = (g, lsb) => { const c = Math.round(g * lsb); return c < CODE_MIN || c > CODE_MAX ? null : c; };
-    const sample = (lsb, bias) => Object.fromEntries(AXES.map((axis, i) => {
-      const m1 = code(field[axis], lsb);
-      if (!bias) return [axis, m1 ?? OVERFLOW];
-      const m2 = code(field[axis] + bias[i], lsb);
-      const net = m1 === null || m2 === null ? null : m2 - m1;
-      return [axis, net === null || net < CODE_MIN || net > CODE_MAX ? OVERFLOW : net];
-    }));
+    const sampleAxis = (v, lsb, b) => {
+      const m1 = code(v, lsb);
+      if (b === undefined) return m1 ?? OVERFLOW;
+      const m2 = code(v + b, lsb);
+      if (m1 === null || m2 === null) return OVERFLOW;
+      const net = m2 - m1;
+      return net < CODE_MIN || net > CODE_MAX ? OVERFLOW : net;
+    };
+    const sample = (lsb, bias) => ({
+      x: sampleAxis(field.x, lsb, bias ? bias[0] : undefined),
+      y: sampleAxis(field.y, lsb, bias ? bias[1] : undefined),
+      z: sampleAxis(field.z, lsb, bias ? bias[2] : undefined),
+    });
 
     const unlock = () => { lock = false; seen.clear(); };
     const cancel = () => {
@@ -113,7 +120,7 @@ export const hmc5883l = {
       writeTimer = null;
       if (pending) {
         if (lock) dropped++;
-        else { Object.assign(out, pending); rdy = true; }
+        else { out.x = pending.x; out.y = pending.y; out.z = pending.z; rdy = true; }
         pending = null; drdy(false);
       }
       if (single) regs[MODE] |= IDLE_BITS;

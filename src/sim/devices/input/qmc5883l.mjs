@@ -72,22 +72,29 @@ export const qmc5883l = {
     let timer = null; let current = null; let anchor = 0; let ticks = 0;
     let measurements = 0; let dropped = 0; let reads = 0;
 
+    const hasDrdy = io.has('drdy');
     const settings = () => ({ mode: MODES[ctrl1 & 3], odr: ODR_HZ[(ctrl1 >> 2) & 3], range: RANGES[(ctrl1 >> 4) & 3], osr: OSR[ctrl1 >> 6] });
     /* DRDY 脚推挽输出：中断使能（INT_ENB = 0）时跟随 DRDY 位，否则保持低 */
-    const pin = () => { if (io.has('drdy')) io.drive('drdy', !(ctrl2 & INT_ENB) && status & DRDY ? 1 : 0); };
-    const raw = () => Object.fromEntries(AXES.map((axis, i) => [axis, out[i]]));
+    const pin = () => { if (hasDrdy) io.drive('drdy', !(ctrl2 & INT_ENB) && status & DRDY ? 1 : 0); };
+    const raw = () => ({ x: out[0], y: out[1], z: out[2] });
 
     /* 一次连续测量结束：温度总会更新；保留量程不出数据，保护期间数据被挡（置 DOR），否则放入并按手册置 DRDY/OVL/DOR */
     const measure = () => {
       measurements++;
       tout = clamp16(Math.round(TOUT_PER_C * scene.temperature) + toutOffset);
-      const { range } = settings();
+      const range = RANGES[(ctrl1 >> 4) & 3];
       if (!range) { dropped++; return; }
       if (locked) { status |= DOR; dropped++; return; }
-      const codes = AXES.map((axis) => Math.round(scene[axis] * range.lsbPerGauss));
+      const lsb = range.lsbPerGauss;
+      const cx = Math.round(scene.x * lsb);
+      const cy = Math.round(scene.y * lsb);
+      const cz = Math.round(scene.z * lsb);
       if (status & DRDY) status |= DOR;
-      codes.forEach((c, i) => { out[i] = clamp16(c); });
-      status = (status & ~OVL) | DRDY | (codes.some((c) => c < CODE_MIN || c > CODE_MAX) ? OVL : 0);
+      out[0] = clamp16(cx);
+      out[1] = clamp16(cy);
+      out[2] = clamp16(cz);
+      const ovl = cx < CODE_MIN || cx > CODE_MAX || cy < CODE_MIN || cy > CODE_MAX || cz < CODE_MIN || cz > CODE_MAX;
+      status = (status & ~OVL) | DRDY | (ovl ? OVL : 0);
       pin();
     };
 

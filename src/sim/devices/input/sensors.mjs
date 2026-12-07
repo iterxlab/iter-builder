@@ -13,14 +13,31 @@ function dhtBytes(model, humidity, temperature) {
   return [rh >> 8, rh & 0xff, t >> 8, t & 0xff];
 }
 
-const withChecksum = (bytes) => [...bytes, bytes.reduce((a, b) => a + b, 0) & 0xff];
+const withChecksum = (bytes) => [bytes[0], bytes[1], bytes[2], bytes[3], (bytes[0] + bytes[1] + bytes[2] + bytes[3]) & 0xff];
 
 const DHT_START_US = 30; const DHT_SYNC_US = 80; const DHT_LOW_US = 50; const DHT_HIGH_US = [26, 70];
 const DHT_FRAME_BITS = (4 + 1) * 8; // Four payload bytes plus the checksum.
+const DHT_SYNC_LOW = [0, DHT_SYNC_US];
+const DHT_SYNC_HIGH = [1, DHT_SYNC_US];
+const DHT_BIT_LOW = [0, DHT_LOW_US];
+const DHT_BIT_HIGH_0 = [1, DHT_HIGH_US[0]];
+const DHT_BIT_HIGH_1 = [1, DHT_HIGH_US[1]];
 function dhtFrame(bytes) {
-  const all = withChecksum(bytes);
-  const bits = all.flatMap((byte) => Array.from({ length: 8 }, (_, i) => (byte >> (7 - i)) & 1));
-  return [[0, DHT_SYNC_US], [1, DHT_SYNC_US], ...bits.flatMap((bit) => [[0, DHT_LOW_US], [1, DHT_HIGH_US[bit]]]), [0, DHT_LOW_US]];
+  const b0 = bytes[0]; const b1 = bytes[1]; const b2 = bytes[2]; const b3 = bytes[3];
+  const b4 = (b0 + b1 + b2 + b3) & 0xff;
+  const out = new Array(83);
+  out[0] = DHT_SYNC_LOW;
+  out[1] = DHT_SYNC_HIGH;
+  let k = 2;
+  for (let i = 0; i < 5; i++) {
+    const byte = i === 0 ? b0 : i === 1 ? b1 : i === 2 ? b2 : i === 3 ? b3 : b4;
+    for (let bit = 7; bit >= 0; bit--) {
+      out[k++] = DHT_BIT_LOW;
+      out[k++] = (byte >> bit) & 1 ? DHT_BIT_HIGH_1 : DHT_BIT_HIGH_0;
+    }
+  }
+  out[82] = DHT_BIT_LOW;
+  return out;
 }
 
 const DHT_RANGES = {

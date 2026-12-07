@@ -96,20 +96,30 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
     const swap = Boolean(ctrl4 & 0x40) && (chip.bleModes === null || chip.bleModes.includes(mode));
     return { mode, odr, fs: (ctrl4 >> 4) & 3, axes: ctrl1 & 7, bdu: Boolean(ctrl4 & 0x80), swap };
   };
+  let cfg = settings();
 
   /* 一组转换：未使能轴为 0；BDU 冻结中的一对只更新 latest */
   const convert = () => {
-    const s = settings();
-    if (!s.axes || !chip.modes[s.mode]) return;
-    const { bits, so } = chip.modes[s.mode];
-    AXES.forEach((axis, i) => {
-      const on = (s.axes >> i) & 1;
-      latest[i] = on ? (toCode(accel[axis], so[s.fs], bits) << (16 - bits)) & 0xffff : 0;
-      if (!(s.bdu && half[i] !== null)) out[i] = latest[i];
-      if (!on) return;
-      if (status & (1 << i)) status |= 0x10 << i;
-      status |= 1 << i;
-    });
+    const s = cfg;
+    const modeSpec = chip.modes[s.mode];
+    if (!s.axes || !modeSpec) return;
+    const { bits, so } = modeSpec;
+    const shift = 16 - bits;
+    const scale = so[s.fs];
+    const axes = s.axes;
+    const bdu = s.bdu;
+    const on0 = axes & 1;
+    latest[0] = on0 ? (toCode(accel.x, scale, bits) << shift) & 0xffff : 0;
+    if (!(bdu && half[0] !== null)) out[0] = latest[0];
+    if (on0) { if (status & 1) status |= 0x10; status |= 1; }
+    const on1 = (axes >> 1) & 1;
+    latest[1] = on1 ? (toCode(accel.y, scale, bits) << shift) & 0xffff : 0;
+    if (!(bdu && half[1] !== null)) out[1] = latest[1];
+    if (on1) { if (status & 2) status |= 0x20; status |= 2; }
+    const on2 = (axes >> 2) & 1;
+    latest[2] = on2 ? (toCode(accel.z, scale, bits) << shift) & 0xffff : 0;
+    if (!(bdu && half[2] !== null)) out[2] = latest[2];
+    if (on2) { if (status & 4) status |= 0x40; status |= 4; }
     if (status & 0x08) status |= 0x80;
     status |= 0x08;
     samples++;
@@ -122,7 +132,7 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
     timer = io.after(Math.max(0, anchorUs + ticks * periodUs - io.nowUs()), () => { convert(); schedule(periodUs); });
   };
   const retime = () => {
-    const s = settings();
+    const s = cfg = settings();
     const key = { mode: s.mode, odr: s.odr, range: FULL_SCALE[s.fs] };
     const rateChanged = s.odr !== current?.odr;
     if (current && (key.mode !== current.mode || key.range !== current.range || rateChanged)) io.emit('config', key);
@@ -151,15 +161,14 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
     if (reg === CTRL_REG1 || reg === CTRL_REG4) retime();
   };
 
-  const rawOut = () => Object.fromEntries(AXES.map((axis, i) => [axis, signed16(out[i])]));
+  const rawOut = () => ({ x: signed16(out[0]), y: signed16(out[1]), z: signed16(out[2]) });
   const peekOut = (reg) => {
-    const s = settings();
     const i = (reg - OUT_X_L) >> 1; const high = reg & 1;
-    return (high ^ Number(s.swap)) ? out[i] >> 8 : out[i] & 0xff;
+    return (high ^ Number(cfg.swap)) ? out[i] >> 8 : out[i] & 0xff;
   };
   /* 读 xH（29h/2Bh/2Dh）清该轴 DA/OR；使能轴全部读过清 ZYXDA/ZYXOR。BDU 下读另一半时这一对换成最新数据 */
   const readOut = (reg) => {
-    const s = settings();
+    const s = cfg;
     const i = (reg - OUT_X_L) >> 1; const high = reg & 1;
     const byte = (high ^ Number(s.swap)) ? out[i] >> 8 : out[i] & 0xff;
     if (s.bdu) {
