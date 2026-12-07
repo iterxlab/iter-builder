@@ -111,14 +111,44 @@ export function payloadView(bytes, limit) {
   return { payload: text ? kept.toString('utf8') : null, ...(text ? {} : { base64: kept.toString('base64') }), bytes: bytes.length, truncated: end < bytes.length };
 }
 
-/* 有上限的历史：保留最近 limit 条，丢掉的条数计入 dropped */
+/* 有上限的历史：O(1) 环形缓冲保留最近 limit 条，丢掉的条数计入 dropped */
 function history(limit) {
-  const items = []; let dropped = 0;
+  const buf = new Array(limit);
+  let head = 0; let count = 0; let dropped = 0;
   return {
-    push(x) { items.push(x); if (items.length > limit) { items.shift(); dropped++; } return x; },
-    get items() { return items; },
+    push(x) {
+      if (count < limit) { buf[(head + count) % limit] = x; count++; }
+      else { buf[head] = x; head = (head + 1) % limit; dropped++; }
+      return x;
+    },
+    get items() {
+      if (count === 0) return [];
+      if (head === 0) return buf.slice(0, count);
+      const out = new Array(count);
+      const first = limit - head;
+      for (let i = 0; i < first; i++) out[i] = buf[head + i];
+      for (let i = 0; i < count - first; i++) out[first + i] = buf[i];
+      return out;
+    },
     get dropped() { return dropped; },
   };
+}
+
+/* 读取挂起切片里的 MQTT 固定头剩余长度：返回完整报文总字节数，0 表示头未收齐，-1 表示剩余长度超 4 字节（交给 decodePacket 报违规） */
+function peekPacketNeed(chunks, totalLen) {
+  if (totalLen < 2) return 0;
+  let rem = 0; let mult = 1;
+  let ci = 0; let off = 1;
+  while (ci < chunks.length && off >= chunks[ci].length) { off -= chunks[ci].length; ci++; }
+  for (let i = 1; i <= 4; i++) {
+    if (i >= totalLen) return 0;
+    while (off >= chunks[ci].length) { off -= chunks[ci].length; ci++; }
+    const b = chunks[ci][off++];
+    rem += (b & 0x7f) * mult;
+    if ((b & 0x80) === 0) return i + 1 + rem;
+    mult *= 128;
+  }
+  return -1;
 }
 
 export function createBroker({ config, nowUs, after, emit, mark }) {
@@ -151,15 +181,16 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
   };
 
   /* 交给一个在线会话：QoS > 0 时分配报文标识符并进在途表，等 PUBACK / PUBREC（§4.3.2–4.3.3） */
-  const transmit = (s, msg, qos, retain) => {
+  const transmit = (s, msg, qos, retain, view = null, packetBytes = null) => {
     const packetId = qos > 0 ? nextPacketId(s) : null;
     /* 65535 个标识都在途（客户端一直不确认）：排进会话队列，等确认腾出标识再发 */
     if (qos > 0 && packetId === null) { queueOffline(s, msg, qos, retain); return; }
+    const pv = view ?? payloadView(msg.payload, limit);
     const entry = record(delivered, 'mqtt-deliver', {
-      at: us(), clientId: s.clientId, topic: msg.topic, ...payloadView(msg.payload, limit), qos, retain, ...(qos > 0 ? { packetId, acked: false } : {}),
+      at: us(), clientId: s.clientId, topic: msg.topic, ...pv, qos, retain, ...(qos > 0 ? { packetId, acked: false } : {}),
     });
     if (qos > 0) s.inflight.set(packetId, { msg, qos, retain, stage: 'publish', entry });
-    s.conn.link.write(publishPacket({ topic: msg.topic, payload: msg.payload, qos, retain, packetId }));
+    s.conn.link.write(packetBytes ?? publishPacket({ topic: msg.topic, payload: msg.payload, qos, retain, packetId }));
   };
 
   /* 离线的持久会话（clean session 0）：QoS 1/2 消息排队，重连后发出（§3.1.2.4）；QoS 0 不存（规范允许不存）。排队有上限，超出的丢弃并计数 */
@@ -169,20 +200,28 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
   };
 
   /* §3.3.5：消息交给每个有匹配订阅的会话一次，QoS 取所有匹配订阅授予 QoS 的最大值与消息 QoS 的较小者；转发给已有订阅时 RETAIN 置 0（MQTT-3.3.1-9） */
-  const route = (msg) => {
+  const route = (msg, view) => {
+    let qos0Bytes = null;
     for (const s of sessions.values()) {
       let granted = -1;
       for (const [filter, qos] of s.subscriptions) if (qos > granted && topicMatches(filter, msg.topic)) granted = qos;
       if (granted < 0) continue;
       const qos = Math.min(granted, msg.qos);
-      if (s.conn) transmit(s, msg, qos, false);
-      else if (qos > 0) queueOffline(s, msg, qos);
+      if (s.conn) {
+        if (qos === 0) {
+          qos0Bytes ??= publishPacket({ topic: msg.topic, payload: msg.payload, qos: 0, retain: false, packetId: null });
+          transmit(s, msg, 0, false, view, qos0Bytes);
+        } else {
+          transmit(s, msg, qos, false, view);
+        }
+      } else if (qos > 0) queueOffline(s, msg, qos);
     }
   };
 
   /* broker 收到一条应用消息（客户端 PUBLISH、遗嘱、场景的 mqtt-publish）：记录、按 RETAIN 更新保留表（§3.3.1.3）、分发 */
   const ingest = (msg, clientId, via) => {
-    const entry = { at: us(), clientId, via, topic: msg.topic, ...payloadView(msg.payload, limit), qos: msg.qos, retain: msg.retain };
+    const view = payloadView(msg.payload, limit);
+    const entry = { at: us(), clientId, via, topic: msg.topic, ...view, qos: msg.qos, retain: msg.retain };
     published.push(entry);
     const t = topics.get(msg.topic) ?? { count: 0, last: null };
     t.count++; t.last = entry; topics.set(msg.topic, t);
@@ -193,7 +232,7 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
     }
     /* 事件在主题表与保留表更新之后发：世界在事件时刻补采时间窗，读到的必须是这条消息已经生效的状态（否则 ever 的 firstAt 晚一个采样格） */
     changed('mqtt-publish', { ...entry });
-    route(msg);
+    route(msg, view);
   };
 
   /* ---------------- 连接的关闭 ---------------- */
@@ -375,22 +414,38 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
   return {
     /** 一条新的网络连接（broker 端口上已建立的 TCP）：返回字节入口与“对方关闭”的通知。 */
     accept(link) {
-      const conn = { link, buffer: Buffer.alloc(0), connected: false, closed: false, session: null, will: null, keepAlive: 0, deadline: 0, timerArmed: false, protocolLevel: null };
+      const conn = { link, pending: [], pendingLen: 0, need: 0, connected: false, closed: false, session: null, will: null, keepAlive: 0, deadline: 0, timerArmed: false, protocolLevel: null };
+      const drainBuffer = (buf) => {
+        let at = 0;
+        while (!conn.closed && at < buf.length) {
+          const slice = at === 0 ? buf : buf.subarray(at);
+          const d = decodePacket(slice);
+          if (d === null) {
+            conn.pending.push(slice);
+            conn.pendingLen = slice.length;
+            conn.need = peekPacketNeed(conn.pending, conn.pendingLen);
+            return;
+          }
+          if (d.violation) {
+            /* 协议名都不是 MQTT 的 CONNECT：服务器可以不回 CONNACK 直接断开（§3.1.2.1） */
+            violate(conn, d);
+            return;
+          }
+          at += d.length;
+          onPacket(conn, d.packet);
+        }
+      };
       return {
         data(bytes) {
-          if (conn.closed) return;
-          conn.buffer = Buffer.concat([conn.buffer, bytes]);
-          while (!conn.closed) {
-            const d = decodePacket(conn.buffer);
-            if (d === null) return;
-            if (d.violation) {
-              /* 协议名都不是 MQTT 的 CONNECT：服务器可以不回 CONNACK 直接断开（§3.1.2.1） */
-              violate(conn, d);
-              return;
-            }
-            conn.buffer = conn.buffer.subarray(d.length);
-            onPacket(conn, d.packet);
-          }
+          if (conn.closed || !bytes.length) return;
+          if (conn.pendingLen === 0) { drainBuffer(bytes); return; }
+          conn.pending.push(bytes);
+          conn.pendingLen += bytes.length;
+          if (conn.need === 0) conn.need = peekPacketNeed(conn.pending, conn.pendingLen);
+          if (conn.need === 0 || (conn.need > 0 && conn.pendingLen < conn.need)) return;
+          const buf = conn.pending.length === 1 ? conn.pending[0] : Buffer.concat(conn.pending, conn.pendingLen);
+          conn.pending.length = 0; conn.pendingLen = 0; conn.need = 0;
+          drainBuffer(buf);
         },
         /** 对方关了或复位了 TCP：没有 DISCONNECT 就是非正常断开（§3.1.2.5 发布遗嘱） */
         closed() { close(conn, 'network', { closeLink: false }); },

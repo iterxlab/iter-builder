@@ -35,10 +35,15 @@ function safeJoin(root, name) {
 class Reader {
   constructor(iterable) { this.it = iterable[Symbol.asyncIterator](); this.buf = Buffer.alloc(0); this.eof = false; }
   async fill(n) {
-    while (this.buf.length < n && !this.eof) {
+    if (this.buf.length >= n || this.eof) return;
+    const chunks = this.buf.length ? [this.buf] : [];
+    let total = this.buf.length;
+    while (total < n && !this.eof) {
       const { value, done } = await this.it.next();
-      if (done) this.eof = true; else this.buf = this.buf.length ? Buffer.concat([this.buf, value]) : value;
+      if (done) this.eof = true;
+      else if (value.length) { chunks.push(value); total += value.length; }
     }
+    this.buf = chunks.length === 0 ? Buffer.alloc(0) : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
   }
   async read(n) { await this.fill(n); const out = this.buf.subarray(0, n); this.buf = this.buf.subarray(n); return out; }
   async drain(n, sink) {
@@ -66,57 +71,89 @@ function parsePax(text) {
 }
 
 async function ensureDir(dir, madeDirs) {
-  if (madeDirs.has(dir)) return;
-  await fs.mkdir(dir, { recursive: true });
-  madeDirs.add(dir);
-}
-
-async function writeEntry(reader, file, size, mode, madeDirs) {
-  if (madeDirs) await ensureDir(path.dirname(file), madeDirs);
-  else await fs.mkdir(path.dirname(file), { recursive: true });
-  const perm = mode & 0o111 ? 0o755 : 0o644;
-  if (size <= SMALL_TAR_BYTES) {
-    const data = size ? await reader.read(size) : Buffer.alloc(0);
-    if (data.length < size) throw new Error('truncated archive');
-    await fs.writeFile(file, data, { mode: perm });
-    return;
-  }
-  const fh = await fs.open(file, 'w', perm);
-  try { await reader.drain(size, (c) => fh.write(c)); } finally { await fh.close(); }
+  const existing = madeDirs.get(dir);
+  if (existing === true) return;
+  if (existing) { await existing; return; }
+  const p = fs.mkdir(dir, { recursive: true }).then(() => { madeDirs.set(dir, true); });
+  madeDirs.set(dir, p);
+  await p;
 }
 
 async function untar(iterable, root, links, signal) {
   const reader = new Reader(iterable);
-  const madeDirs = new Set([root]);
+  const madeDirs = new Map([[root, true]]);
+  const pendingWrites = new Set();
+  const byPath = new Map();
+  let writeError = null;
   let pax = {}; let longName = null; let longLink = null;
-  for (;;) {
-    throwIfAborted(signal, 'extract');
-    const h = await reader.read(512);
-    if (h.length < 512 || h.every((x) => x === 0)) return;
-    const type = String.fromCharCode(h[156] || 48);
-    const size = oct(h, 124, 12); const pad = (512 - (size % 512)) % 512;
-    if ('xgLK'.includes(type)) {
-      const body = (await reader.read(size)).toString('utf8'); await reader.drain(pad);
-      if (type === 'x') pax = parsePax(body);
-      if (type === 'L') longName = body.replace(/\0.*$/s, '');
-      if (type === 'K') longLink = body.replace(/\0.*$/s, '');
-      continue;
+
+  const scheduleWrite = async (full, data, perm) => {
+    const prev = byPath.get(full);
+    const task = (async () => {
+      if (prev) await prev;
+      await ensureDir(path.dirname(full), madeDirs);
+      await fs.writeFile(full, data, { mode: perm });
+    })();
+    byPath.set(full, task);
+    const tracked = task.then(
+      () => { if (byPath.get(full) === task) byPath.delete(full); pendingWrites.delete(tracked); },
+      (err) => { if (!writeError) writeError = err; if (byPath.get(full) === task) byPath.delete(full); pendingWrites.delete(tracked); },
+    );
+    pendingWrites.add(tracked);
+    if (pendingWrites.size >= EXTRACT_CONCURRENCY) await Promise.race(pendingWrites);
+  };
+
+  const flushWrites = async () => {
+    if (pendingWrites.size) await Promise.all(pendingWrites);
+    if (writeError) throw writeError;
+  };
+
+  try {
+    for (;;) {
+      if (writeError) throw writeError;
+      throwIfAborted(signal, 'extract');
+      const h = await reader.read(512);
+      if (h.length < 512 || h.every((x) => x === 0)) { await flushWrites(); return; }
+      const type = String.fromCharCode(h[156] || 48);
+      const size = oct(h, 124, 12); const pad = (512 - (size % 512)) % 512;
+      if ('xgLK'.includes(type)) {
+        const body = (await reader.read(size)).toString('utf8'); await reader.drain(pad);
+        if (type === 'x') pax = parsePax(body);
+        if (type === 'L') longName = body.replace(/\0.*$/s, '');
+        if (type === 'K') longLink = body.replace(/\0.*$/s, '');
+        continue;
+      }
+      const prefix = str(h, 345, 155);
+      const name = pax.path ?? longName ?? (prefix ? `${prefix}/${str(h, 0, 100)}` : str(h, 0, 100));
+      const linkName = pax.linkpath ?? longLink ?? str(h, 157, 100);
+      pax = {}; longName = null; longLink = null;
+      if (/^(\.\/?)?$/.test(name)) { await reader.drain(size + pad); continue; } /* "./" 根目录条目 */
+      const full = safeJoin(root, name);
+      if (!full) throw fail('ARCHIVE_UNSAFE', `archive entry escapes target: ${name}`, { exit: EXIT.VERIFY });
+      if (type === '0' || type === '7') {
+        const perm = oct(h, 100, 8) & 0o111 ? 0o755 : 0o644;
+        if (size <= SMALL_TAR_BYTES) {
+          const data = size ? await reader.read(size) : Buffer.alloc(0);
+          if (data.length < size) throw new Error('truncated archive');
+          await scheduleWrite(full, data, perm);
+        } else {
+          const prev = byPath.get(full);
+          if (prev) await prev;
+          await ensureDir(path.dirname(full), madeDirs);
+          const fh = await fs.open(full, 'w', perm);
+          try { await reader.drain(size, (c) => fh.write(c)); } finally { await fh.close(); }
+        }
+      } else {
+        await reader.drain(size);
+        if (type === '5') await ensureDir(full, madeDirs);
+        if (type === '2') links.push({ kind: 'sym', full, target: linkName });
+        if (type === '1') links.push({ kind: 'hard', full, target: safeJoin(root, linkName) });
+      }
+      await reader.drain(pad);
     }
-    const prefix = str(h, 345, 155);
-    const name = pax.path ?? longName ?? (prefix ? `${prefix}/${str(h, 0, 100)}` : str(h, 0, 100));
-    const linkName = pax.linkpath ?? longLink ?? str(h, 157, 100);
-    pax = {}; longName = null; longLink = null;
-    if (/^(\.\/?)?$/.test(name)) { await reader.drain(size + pad); continue; } /* "./" 根目录条目 */
-    const full = safeJoin(root, name);
-    if (!full) throw fail('ARCHIVE_UNSAFE', `archive entry escapes target: ${name}`, { exit: EXIT.VERIFY });
-    if (type === '0' || type === '7') await writeEntry(reader, full, size, oct(h, 100, 8), madeDirs);
-    else {
-      await reader.drain(size);
-      if (type === '5') await ensureDir(full, madeDirs);
-      if (type === '2') links.push({ kind: 'sym', full, target: linkName });
-      if (type === '1') links.push({ kind: 'hard', full, target: safeJoin(root, linkName) });
-    }
-    await reader.drain(pad);
+  } catch (err) {
+    await Promise.allSettled(pendingWrites);
+    throw err;
   }
 }
 
