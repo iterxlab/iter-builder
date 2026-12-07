@@ -100,11 +100,15 @@ const UNKNOWN_AT_RESET = [
 ];
 
 /* ---------------- CAN 2.0B 帧位串（Bosch CAN Specification 2.0 Part B） ---------------- */
-const pushBits = (out, value, n) => { for (let i = n - 1; i >= 0; i--) out.push(Math.floor(value / 2 ** i) % 2); };
-function crc15(bits) {
+const CAN_RAW = new Uint8Array(128);
+function writeBits(out, pos, value, n) {
+  for (let i = n - 1; i >= 0; i--) out[pos++] = (value >>> i) & 1;
+  return pos;
+}
+function crc15(bits, len) {
   let crc = 0;
-  for (const bit of bits) {
-    const next = bit ^ ((crc >> 14) & 1);
+  for (let i = 0; i < len; i++) {
+    const next = bits[i] ^ ((crc >> 14) & 1);
     crc = (crc << 1) & 0x7fff;
     if (next) crc ^= 0x4599;
   }
@@ -113,23 +117,35 @@ function crc15(bits) {
 
 /** 帧 {id, ext, rtr, dlc, data} → {bits: SOF 到 EOF 的总位数（含填充位）, arbitration: 仲裁比较用的未填充位（SOF 之后、到 IDE/RTR）, stuffBits}。 */
 export function canFrameBits(frame) {
-  const raw = [0];
+  const raw = CAN_RAW;
+  let pos = 0;
+  raw[pos++] = 0;
   if (frame.ext) {
-    pushBits(raw, Math.floor(frame.id / 2 ** 18), 11); raw.push(1, 1); pushBits(raw, frame.id % 2 ** 18, 18); raw.push(frame.rtr ? 1 : 0, 0, 0);
+    pos = writeBits(raw, pos, frame.id >>> 18, 11);
+    raw[pos++] = 1; raw[pos++] = 1;
+    pos = writeBits(raw, pos, frame.id & 0x3ffff, 18);
+    raw[pos++] = frame.rtr ? 1 : 0; raw[pos++] = 0; raw[pos++] = 0;
   } else {
-    pushBits(raw, frame.id, 11); raw.push(frame.rtr ? 1 : 0, 0, 0);
+    pos = writeBits(raw, pos, frame.id, 11);
+    raw[pos++] = frame.rtr ? 1 : 0; raw[pos++] = 0; raw[pos++] = 0;
   }
-  const arbitration = raw.slice(1, frame.ext ? 33 : 14);
-  pushBits(raw, frame.dlc, 4);
-  if (!frame.rtr) for (const b of frame.data) pushBits(raw, b, 8);
-  pushBits(raw, crc15(raw), 15);
-  let stuffBits = 0; let run = 0; let last = null;
-  for (const bit of raw) {
+  const arbLen = frame.ext ? 32 : 13;
+  const arbitration = new Array(arbLen);
+  for (let i = 0; i < arbLen; i++) arbitration[i] = raw[i + 1];
+  pos = writeBits(raw, pos, frame.dlc, 4);
+  if (!frame.rtr) {
+    const data = frame.data;
+    for (let i = 0; i < data.length; i++) pos = writeBits(raw, pos, data[i], 8);
+  }
+  pos = writeBits(raw, pos, crc15(raw, pos), 15);
+  let stuffBits = 0; let run = 0; let last = -1;
+  for (let i = 0; i < pos; i++) {
+    const bit = raw[i];
     if (bit === last) run++; else { run = 1; last = bit; }
     if (run === 5) { stuffBits++; last = 1 - bit; run = 1; }
   }
   /* + CRC 界定符 1、ACK 槽 1、ACK 界定符 1、EOF 7 */
-  return { bits: raw.length + stuffBits + 10, arbitration, stuffBits };
+  return { bits: pos + stuffBits + 10, arbitration, stuffBits };
 }
 
 /* 仲裁：逐位比较，先出现显性（0）的一方胜；返回 <0 a 胜，>0 b 胜，0 仲裁场完全相同 */
@@ -139,7 +155,12 @@ function arbitrate(a, b) {
   return 0;
 }
 
-const hex = (bytes) => bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
+const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const hex = (bytes) => {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += HEX_TABLE[bytes[i] & 0xff];
+  return out;
+};
 
 /* ---------------- frame 动作参数 ---------------- */
 const FRAME_KEYS = new Set(['id', 'ext', 'rtr', 'dlc', 'data', 'bitrate']);
@@ -390,12 +411,9 @@ export const mcp2515 = {
     function matches(f, filter, mask) {
       if (filter.exide !== f.ext) return false;
       if (f.ext) {
-        const id = f.id; const fid = filter.sid * 2 ** 18 + filter.eid; const mid = mask.sid * 2 ** 18 + mask.eid;
-        for (let i = 0; i < 29; i++) {
-          const bit = 2 ** i;
-          if (Math.floor(mid / bit) % 2 && Math.floor(id / bit) % 2 !== Math.floor(fid / bit) % 2) return false;
-        }
-        return true;
+        const fid = (filter.sid << 18) | filter.eid;
+        const mid = (mask.sid << 18) | mask.eid;
+        return (((f.id ^ fid) & mid) >>> 0) === 0;
       }
       if (((f.id ^ filter.sid) & mask.sid) !== 0) return false;
       const dataMask = mask.eid & 0xffff;
@@ -435,8 +453,8 @@ export const mcp2515 = {
     }
     function load(n, f, filter, rolled) {
       const b = REG.RXB[n];
-      const sid = f.ext ? Math.floor(f.id / 2 ** 18) : f.id;
-      const eid = f.ext ? f.id % 2 ** 18 : 0;
+      const sid = f.ext ? (f.id >>> 18) : f.id;
+      const eid = f.ext ? (f.id & 0x3ffff) : 0;
       const srr = f.ext ? 1 : (f.rtr ? 1 : 0);
       image[b + 1] = sid >> 3;
       image[b + 2] = ((sid & 7) << 5) | (srr << 4) | (f.ext ? 0x08 : 0) | (eid >> 16);

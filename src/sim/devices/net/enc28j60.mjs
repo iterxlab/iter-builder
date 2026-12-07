@@ -2,12 +2,13 @@
  * [INPUT]: 依赖 Microchip《ENC28J60 Stand-Alone Ethernet Controller with SPI Interface Data Sheet》DS39662E（2012）
  *          （§3.1–3.3 4-Bank 控制寄存器与 MII/PHY 寄存器、§4.2 SPI 操作码 RCR/RBM/WCR/WBM/BFS/BFC/SRC 与 MAC/MII 读哑字节、
  *          §6–7 8 KB 双口收发环形缓冲与 6 字节接收状态向量 + IEEE 802.3 CRC-32 FCS、§8 ERXFCON 过滤、§11 DMA、§12 中断）；
- *          复用 ../define 的 observe，./ethernet-lan 的虚拟局域网对端。
+ *          复用 node:zlib 的原生 crc32、../define 的 observe，./ethernet-lan 的虚拟局域网对端。
  * [OUTPUT]: 对外提供 enc28j60 设备定义（type: 'enc28j60', chips: ['ENC28J60']，含默认导出）与 ENC28J60 寄存器/操作码/PHY 常量表、ethernetCrc32 纯函数。
  * [POS]: sim/devices/net 的 Microchip ENC28J60 SPI MAC+PHY 以太网控制器模型；兼容 EtherCard 与 UIPEthernet，
  *        将固件构造的原始以太网帧（ARP/DHCP/IPv4/ICMP/UDP/TCP）接入 ./ethernet-lan 虚拟局域网并按硬件接收状态向量写回 ERX 环形缓冲。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+import { crc32 } from 'node:zlib';
 import { observe } from '../define.mjs';
 import {
   checkEthernetLanParams, createEthernetLan, ETHERNET_LAN_ACTIONS, ETHERNET_LAN_OBSERVATIONS,
@@ -82,17 +83,10 @@ export const ENC28J60 = Object.freeze({
   EREVID: EREVID_B7, PHID1: PHID1_VAL, PHID2: PHID2_VAL,
 });
 
-/* IEEE 802.3 以太网 CRC-32（反射多项式 0xEDB88320） */
-const CRC32_TABLE = new Uint32Array(256);
-for (let i = 0; i < 256; i++) {
-  let c = i;
-  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-  CRC32_TABLE[i] = c >>> 0;
-}
+/* IEEE 802.3 以太网 CRC-32（反射多项式 0xEDB88320，走 Node 原生 SIMD zlib.crc32） */
 export function ethernetCrc32(bytes) {
-  let crc = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
+  if (!bytes.length) return 0;
+  return crc32(ArrayBuffer.isView(bytes) ? bytes : Uint8Array.from(bytes));
 }
 
 const isMacOrMii = (bank, addr) => {
