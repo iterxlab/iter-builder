@@ -260,8 +260,8 @@ export function createCanBus({
   autoAck = true,
 }) {
   const nodes = new Map();
-  const injected = [];
-  const history = [];
+  let injected = []; let injectedHead = 0;
+  let history = []; let historyHead = 0;
 
   let nextTxId = 1;
   let current = null;
@@ -278,7 +278,13 @@ export function createCanBus({
   const currentDefaultBitrate = () => (typeof defaultBitrate === 'function' ? defaultBitrate() : defaultBitrate);
   const remember = (entry) => {
     history.push(entry);
-    if (history.length > keep) history.shift();
+    if (history.length - historyHead > keep) {
+      history[historyHead++] = undefined;
+      if (historyHead >= 64 && historyHead * 2 >= history.length) {
+        history = history.slice(historyHead);
+        historyHead = 0;
+      }
+    }
   };
 
   const nodeBitrate = (node) => {
@@ -408,8 +414,8 @@ export function createCanBus({
       const timing = canFrameBits(entry.frame);
       candidates.push({ kind: 'node', node, queueIndex: idx, entry, frame: entry.frame, bitrate: rate, ...timing });
     }
-    if (injected.length) {
-      const entry = injected[0];
+    if (injectedHead < injected.length) {
+      const entry = injected[injectedHead];
       const rate = entry.frame.bitrate ?? currentDefaultBitrate();
       const timing = canFrameBits(entry.frame);
       candidates.push({ kind: 'scene', node: null, queueIndex: 0, entry, frame: entry.frame, bitrate: rate, ...timing });
@@ -462,7 +468,9 @@ export function createCanBus({
       const pos = winner.node.txQueue.indexOf(winner.entry);
       if (pos >= 0) winner.node.txQueue.splice(pos, 1);
     } else {
-      injected.shift();
+      injected[injectedHead++] = undefined;
+      if (injectedHead === injected.length) { injected.length = 0; injectedHead = 0; }
+      else if (injectedHead >= 64 && injectedHead * 2 >= injected.length) { injected = injected.slice(injectedHead); injectedHead = 0; }
     }
 
     const bitUs = 1e6 / winner.bitrate;
@@ -616,7 +624,7 @@ export function createCanBus({
     current = null;
     busWait?.();
     busWait = null;
-    injected.length = 0;
+    injected.length = 0; injectedHead = 0;
     busFreeAt = nowUs();
     for (const node of nodes.values()) {
       node.txQueue.length = 0;
@@ -629,7 +637,7 @@ export function createCanBus({
   }
 
   function state() {
-    let queued = injected.length;
+    let queued = injected.length - injectedHead;
     for (const node of nodes.values()) queued += node.txQueue.length;
     return {
       id,
@@ -644,8 +652,8 @@ export function createCanBus({
       collisions,
       bitrateMismatches,
       dropped,
-      lastFrame: history.at(-1) ?? null,
-      history: history.slice(),
+      lastFrame: history.length > historyHead ? history[history.length - 1] : null,
+      history: history.slice(historyHead),
     };
   }
 

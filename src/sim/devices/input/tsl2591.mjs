@@ -100,30 +100,35 @@ export const tsl2591 = {
     /* 保留地址、保留的命令码：模型不知道真片怎样反应，计 unmodeled 并发事件（HOST_CONTRACT §9.1） */
     const notModeled = (reason, detail) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
 
+    const hasInt = io.has('int');
     const word = (a) => regs[a] | (regs[a + 1] << 8);
     const asserted = () => Boolean((status & AINT && regs[REG.enable] & AIEN) || (status & NPINTR && regs[REG.enable] & NPIEN));
     /* 开漏低有效：拉低 = 驱动 0，释放 = 交给上拉；只在本器件的驱动变化时才写 */
     const updateInt = () => {
-      if (!io.has('int')) return;
+      if (!hasInt) return;
       const level = asserted() ? 0 : null;
       if (level !== driven) { driven = level; io.drive('int', level); }
     };
 
     const countOf = (mean, ch, again, steps) => {
       const scale = (GAINS[again].ratio[ch] / reference.gain.ratio[ch]) * (steps / reference.steps);
-      return Math.min(maxCount(steps), Math.floor(mean * scale + FLOOR_SLACK));
+      const max = steps === 1 ? 36863 : 65535;
+      const v = Math.floor(mean * scale + FLOOR_SLACK);
+      return v < max ? v : max;
     };
     /* 输入变化前先把旧值按时长计入当前积分窗口 */
     const integrate = () => {
       if (!cycle) return;
       const now = io.nowUs();
-      CHANNELS.forEach((key, ch) => { cycle.sum[ch] += light[key] * (now - cycle.fromUs); });
+      const dt = now - cycle.fromUs;
+      cycle.sum[0] += light.ch0 * dt;
+      cycle.sum[1] += light.ch1 * dt;
       cycle.fromUs = now;
     };
     const interrupts = (c0) => {
-      const outside = ([low, high]) => c0 < word(low) || c0 > word(high);
-      if (outside(THRESHOLDS.noPersist)) status |= NPINTR;
-      outOfRange = outside(THRESHOLDS.persist) ? outOfRange + 1 : 0;
+      if (c0 < word(THRESHOLDS.noPersist[0]) || c0 > word(THRESHOLDS.noPersist[1])) status |= NPINTR;
+      const outside = c0 < word(THRESHOLDS.persist[0]) || c0 > word(THRESHOLDS.persist[1]);
+      outOfRange = outside ? outOfRange + 1 : 0;
       const needed = PERSISTENCE[regs[REG.persist] & 0x0f];
       if (needed === 0 || outOfRange >= needed) status |= AINT;
     };
@@ -131,7 +136,8 @@ export const tsl2591 = {
       integrate();
       const { again, steps, sum, startUs } = cycle;
       const span = io.nowUs() - startUs;
-      data = sum.map((s, ch) => countOf(s / span, ch, again, steps));
+      data[0] = countOf(sum[0] / span, 0, again, steps);
+      data[1] = countOf(sum[1] / span, 1, again, steps);
       status |= AVALID; cycles++; cycle = null;
       interrupts(data[0]);
       updateInt();

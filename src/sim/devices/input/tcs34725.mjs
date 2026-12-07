@@ -64,11 +64,12 @@ export const tcs34725 = {
     let pointer = 0; let type = TYPE.repeated; let phase = 'idle'; let stage = 'sleep'; let ponAt = 0;
     let timer = null; let adc = null; let outOfRange = 0; let cycles = 0; let ignored = 0; let unmodeled = 0; let driven;
 
+    const hasInt = io.has('int');
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
     const word = (a) => regs[a] | (regs[a + 1] << 8);
     const asserted = () => Boolean(status & AINT && regs[REG.enable] & AIEN);
     const updateInt = () => {
-      if (!io.has('int')) return;
+      if (!hasInt) return;
       const level = asserted() ? 0 : null;
       if (level !== driven) { driven = level; io.drive('int', level); }
     };
@@ -77,7 +78,12 @@ export const tcs34725 = {
     const integrate = () => {
       if (!adc) return;
       const now = io.nowUs();
-      CHANNELS.forEach((k, ch) => { adc.sum[ch] += light[k] * (now - adc.fromUs); });
+      const dt = now - adc.fromUs;
+      const s = adc.sum;
+      s[0] += light.clear * dt;
+      s[1] += light.red * dt;
+      s[2] += light.green * dt;
+      s[3] += light.blue * dt;
       adc.fromUs = now;
     };
     const cancel = () => { timer?.(); timer = null; adc = null; };
@@ -92,8 +98,12 @@ export const tcs34725 = {
     function finish() {
       integrate();
       const { steps, again, sum, startUs } = adc;
-      const span = io.nowUs() - startUs; const max = Math.min(65535, steps * 1024);
-      data = sum.map((s) => Math.min(max, Math.floor((span > 0 ? s / span : 0) * GAINS[again] * steps + FLOOR_SLACK)));
+      const span = io.nowUs() - startUs; const max = steps * 1024 < 65535 ? steps * 1024 : 65535;
+      const factor = span > 0 ? (GAINS[again] * steps) / span : 0;
+      for (let i = 0; i < 4; i++) {
+        const v = Math.floor(sum[i] * factor + FLOOR_SLACK);
+        data[i] = v < max ? v : max;
+      }
       adc = null; timer = null; status |= AVALID; cycles++;
       interrupts(data[0]);
       updateInt();

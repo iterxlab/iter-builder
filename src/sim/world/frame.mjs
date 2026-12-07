@@ -11,18 +11,30 @@ export function encodeFrame({ format, width, height, bytes }) {
   return { format, width, height, sha256: createHash('sha256').update(buf).digest('hex'), data: buf.toString('base64') };
 }
 
+const EMPTY_FLAGS = Object.freeze({});
+function sameFlags(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  let ka = 0; let kb = 0;
+  for (const k in a) {
+    ka++;
+    if (a[k] !== b[k] || !(k in b)) return false;
+  }
+  for (const _ in b) kb++;
+  return ka === kb;
+}
+
 /* 帧发布：画面 = 显存内容 + 面板显示开关（显示开/关、休眠、反色等，由设备给出 flags）；两者任一变化才算新帧。
  * state 总能取到当前显存帧，publish 负责去重并把开关一起放进事件，宿主不必再查 state 才知道屏是不是亮着 */
-export function framePublisher(buildFrame, flags = () => ({})) {
-  let last = null; let frames = 0;
+export function framePublisher(buildFrame, flags = () => EMPTY_FLAGS) {
+  let lastSha = null; let lastFlags = null; let frames = 0;
   return {
     current: buildFrame,
     count: () => frames,
     publish() {
       const frame = buildFrame(); const shown = flags();
-      const key = `${frame.sha256}|${JSON.stringify(shown)}`;
-      if (key === last) return null;
-      last = key; frames++;
+      if (lastSha === frame.sha256 && sameFlags(lastFlags, shown)) return null;
+      lastSha = frame.sha256; lastFlags = shown; frames++;
       return { kind: 'frame', data: { ...frame, ...shown } };
     },
   };
@@ -32,7 +44,7 @@ export function framePublisher(buildFrame, flags = () => ({})) {
  * 同一个尺度也用来判断相邻两个周期是否属于同一个信号：一个比另一个长到这么多倍，长的那个里面信号已经停过一次 */
 const STOP_PERIODS = 3;
 
-const sameSignal = (a, b) => Math.max(a, b) < STOP_PERIODS * Math.min(a, b);
+const sameSignal = (a, b) => (a >= b ? a < STOP_PERIODS * b : b < STOP_PERIODS * a);
 
 /* 边沿计量：上升沿间隔 = 周期，上升到下降 = 高电平宽度；多于 STOP_PERIODS 个周期没有边沿视为信号已停。
  * 一个间隔只是候选：开机毛刺（pinMode 先输出 0 再被写成静音电平）加上很久之后的一次真实动作，
