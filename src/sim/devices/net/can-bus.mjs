@@ -16,16 +16,24 @@ export const CAN_IFS_BITS = 3;
 export const CAN_RATE_TOLERANCE = 0.017;
 
 const CRC15_POLY = 0x4599;
-const hex = (bytes) => bytes.map((b) => b.toString(16).padStart(2, '0')).join('');
-
-const pushBits = (out, value, count) => {
-  for (let i = count - 1; i >= 0; i--) out.push(Math.floor(value / 2 ** i) % 2);
+const HEX_TABLE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const hex = (bytes) => {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += HEX_TABLE[bytes[i] & 0xff];
+  return out;
 };
 
-function computeCrc15(bits) {
+const ENCODE_RAW = new Uint8Array(128);
+
+function writeBits(out, pos, value, count) {
+  for (let i = count - 1; i >= 0; i--) out[pos++] = (value >>> i) & 1;
+  return pos;
+}
+
+function computeCrc15(bits, len = bits.length) {
   let crc = 0;
-  for (const bit of bits) {
-    const next = bit ^ ((crc >> 14) & 1);
+  for (let i = 0; i < len; i++) {
+    const next = bits[i] ^ ((crc >> 14) & 1);
     crc = (crc << 1) & 0x7fff;
     if (next) crc ^= CRC15_POLY;
   }
@@ -87,27 +95,30 @@ export function canBitrateCompatible(txBitrate, rxBitrate, tolerance = CAN_RATE_
  * 返回位串长度与 mcp2515.mjs 的 canFrameBits(frame).bits 严格一致。
  */
 export function encodeCanBitStream(frame, { ack = 0 } = {}) {
-  const raw = [0]; // SOF (dominant 0)
+  const raw = ENCODE_RAW;
+  let pos = 0;
+  raw[pos++] = 0; // SOF (dominant 0)
   if (frame.ext) {
-    pushBits(raw, Math.floor(frame.id / 2 ** 18), 11);
-    raw.push(1, 1); // SRR=1, IDE=1
-    pushBits(raw, frame.id % 2 ** 18, 18);
-    raw.push(frame.rtr ? 1 : 0, 0, 0); // RTR, r1, r0
+    pos = writeBits(raw, pos, frame.id >>> 18, 11);
+    raw[pos++] = 1; raw[pos++] = 1; // SRR=1, IDE=1
+    pos = writeBits(raw, pos, frame.id & 0x3ffff, 18);
+    raw[pos++] = frame.rtr ? 1 : 0; raw[pos++] = 0; raw[pos++] = 0; // RTR, r1, r0
   } else {
-    pushBits(raw, frame.id, 11);
-    raw.push(frame.rtr ? 1 : 0, 0, 0); // RTR, IDE=0, r0
+    pos = writeBits(raw, pos, frame.id, 11);
+    raw[pos++] = frame.rtr ? 1 : 0; raw[pos++] = 0; raw[pos++] = 0; // RTR, IDE=0, r0
   }
-  pushBits(raw, frame.dlc & 0x0f, 4);
+  pos = writeBits(raw, pos, frame.dlc & 0x0f, 4);
   const count = frame.rtr ? 0 : Math.min(frame.dlc, 8);
-  for (let i = 0; i < count; i++) pushBits(raw, (frame.data[i] ?? 0) & 0xff, 8);
-  const crc = computeCrc15(raw);
-  pushBits(raw, crc, 15);
+  for (let i = 0; i < count; i++) pos = writeBits(raw, pos, (frame.data[i] ?? 0) & 0xff, 8);
+  const crc = computeCrc15(raw, pos);
+  pos = writeBits(raw, pos, crc, 15);
 
   const bits = [];
   let stuffBits = 0;
   let run = 0;
-  let last = null;
-  for (const bit of raw) {
+  let last = -1;
+  for (let i = 0; i < pos; i++) {
+    const bit = raw[i];
     bits.push(bit);
     if (bit === last) run++;
     else { run = 1; last = bit; }
@@ -127,7 +138,8 @@ export function encodeCanBitStream(frame, { ack = 0 } = {}) {
 
 const readBitsValue = (bits, start, count) => {
   let value = 0;
-  for (let i = 0; i < count; i++) value = value * 2 + (bits[start + i] ? 1 : 0);
+  const end = start + count;
+  for (let i = start; i < end; i++) value = (value << 1) | (bits[i] ? 1 : 0);
   return value;
 };
 
@@ -136,21 +148,23 @@ const readBitsValue = (bits, start, count) => {
  * 逐位喂入 feed(bit) 直到返回非 null 结果：{ ok: true, frame, acked, stuffBits, totalBits } 或 { ok: false, error }。
  */
 export function createCanBitDecoder() {
-  const raw = [];
+  const raw = new Uint8Array(128);
+  let rawLen = 0;
   let totalBits = 0;
   let stuffBits = 0;
   let run = 0;
-  let last = null;
+  let last = -1;
   let expectStuff = false;
-  let phase = 'body';
-  let expectedBodyBits = null;
+  let inTailPhase = false;
+  let expectedBodyBits = -1;
   let meta = null;
-  const tail = [];
+  let tailLen = 0;
+  let ackBit = 1;
   let pendingTailAfterStuff = false;
 
   function parseHeaderIfReady() {
     if (meta) return;
-    if (raw.length < 19) return;
+    if (rawLen < 19) return;
     const ext = raw[13] === 1;
     if (!ext) {
       const id = readBitsValue(raw, 1, 11);
@@ -161,10 +175,10 @@ export function createCanBitDecoder() {
       expectedBodyBits = 19 + dataLen * 8 + 15;
       return;
     }
-    if (raw.length < 39) return;
+    if (rawLen < 39) return;
     const baseId = readBitsValue(raw, 1, 11);
     const extId = readBitsValue(raw, 14, 18);
-    const id = baseId * 2 ** 18 + extId;
+    const id = (baseId << 18) | extId;
     const rtr = raw[32] === 1;
     const dlc = readBitsValue(raw, 35, 4);
     const dataLen = rtr ? 0 : Math.min(dlc, 8);
@@ -173,12 +187,12 @@ export function createCanBitDecoder() {
   }
 
   return {
-    inTail: () => phase === 'tail',
-    tailIndex: () => tail.length,
+    inTail: () => inTailPhase,
+    tailIndex: () => tailLen,
     feed(rawBit) {
       const bit = rawBit ? 1 : 0;
       totalBits++;
-      if (phase === 'body') {
+      if (!inTailPhase) {
         if (totalBits === 1 && bit !== 0) return { ok: false, error: 'sof' };
         if (expectStuff) {
           if (bit === last) return { ok: false, error: 'stuff' };
@@ -188,35 +202,36 @@ export function createCanBitDecoder() {
           run = 1;
           if (pendingTailAfterStuff) {
             pendingTailAfterStuff = false;
-            phase = 'tail';
+            inTailPhase = true;
           }
           return null;
         }
-        raw.push(bit);
+        raw[rawLen++] = bit;
         if (bit === last) run++;
         else { run = 1; last = bit; }
         if (run === 5) expectStuff = true;
-        parseHeaderIfReady();
-        if (expectedBodyBits !== null && raw.length === expectedBodyBits) {
+        if (!meta) parseHeaderIfReady();
+        if (expectedBodyBits >= 0 && rawLen === expectedBodyBits) {
           const crcOffset = expectedBodyBits - 15;
-          const expectedCrc = computeCrc15(raw.slice(0, crcOffset));
+          const expectedCrc = computeCrc15(raw, crcOffset);
           const gotCrc = readBitsValue(raw, crcOffset, 15);
           if (gotCrc !== expectedCrc) return { ok: false, error: 'crc', expectedCrc, gotCrc };
           if (expectStuff) pendingTailAfterStuff = true;
-          else phase = 'tail';
+          else inTailPhase = true;
         }
         return null;
       }
       /* 固定尾部 10 位：CRC Delimiter(1), ACK Slot(0/1), ACK Delimiter(1), 7×EOF(1) */
-      tail.push(bit);
-      if (tail.length === 1 && bit !== 1) return { ok: false, error: 'delimiter' };
-      if (tail.length === 3 && bit !== 1) return { ok: false, error: 'delimiter' };
-      if (tail.length >= 4 && bit !== 1) return { ok: false, error: 'eof' };
-      if (tail.length < 10) return null;
-      const data = [];
-      for (let i = 0; i < meta.dataLen; i++) data.push(readBitsValue(raw, meta.dataOffset + i * 8, 8));
+      tailLen++;
+      if (tailLen === 2) ackBit = bit;
+      if (tailLen === 1 && bit !== 1) return { ok: false, error: 'delimiter' };
+      if (tailLen === 3 && bit !== 1) return { ok: false, error: 'delimiter' };
+      if (tailLen >= 4 && bit !== 1) return { ok: false, error: 'eof' };
+      if (tailLen < 10) return null;
+      const data = new Array(meta.dataLen);
+      for (let i = 0; i < meta.dataLen; i++) data[i] = readBitsValue(raw, meta.dataOffset + i * 8, 8);
       const frame = { id: meta.id, ext: meta.ext, rtr: meta.rtr, dlc: meta.dlc, data, bitrate: null };
-      return { ok: true, frame, acked: tail[1] === 0, stuffBits, totalBits };
+      return { ok: true, frame, acked: ackBit === 0, stuffBits, totalBits };
     },
   };
 }
@@ -224,8 +239,8 @@ export function createCanBitDecoder() {
 /** 一次性解码完整 CAN 2.0B 位串。 */
 export function decodeCanBitStream(bits) {
   const decoder = createCanBitDecoder();
-  for (const bit of bits) {
-    const res = decoder.feed(bit);
+  for (let i = 0; i < bits.length; i++) {
+    const res = decoder.feed(bits[i]);
     if (res) return res;
   }
   return { ok: false, error: 'length' };

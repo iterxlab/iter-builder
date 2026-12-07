@@ -1,10 +1,12 @@
 /**
- * [INPUT]: 无依赖；格式依据 ESP-IDF 文档 “NVS Partition Format / Internals”（页头、条目状态位图、32 字节条目、多页 blob 的 BLOB_IDX + BLOB_DATA，version 2），
+ * [INPUT]: 依赖 node:zlib 的原生 crc32；格式依据 ESP-IDF 文档 “NVS Partition Format / Internals”（页头、条目状态位图、32 字节条目、多页 blob 的 BLOB_IDX + BLOB_DATA，version 2），
  *          CRC32 与 IDF 的 crc32_le(0xffffffff, …) 一致（等于 zlib.crc32(data, 0xffffffff)）。
  * [OUTPUT]: 对外提供 nvsCrc32(data, prev)、nvsPartition(size, namespaces) → Buffer（整块分区：第 0 页 ACTIVE，其余保持擦除态）。
  * [POS]: sim/esp 的 NVS 分区生成；用来在固件启动前把“设备已经存过的东西”（Wi-Fi 凭据）放进 nvs 分区，等同于真机配网后再上电。只写，不读。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+import { crc32 } from 'node:zlib';
+
 const PAGE = 4096;
 const ENTRY = 32;
 const ENTRIES_PER_PAGE = 126;
@@ -17,17 +19,10 @@ const KEY_BYTES = 16;            // 含结尾 NUL，键名最多 15 字节
 export const NVS_TYPE = { U8: 0x01, I8: 0x11, U16: 0x02, I16: 0x12, U32: 0x04, I32: 0x14, STR: 0x21, BLOB_DATA: 0x42, BLOB_IDX: 0x48 };
 const PRIMITIVE_BYTES = { [NVS_TYPE.U8]: 1, [NVS_TYPE.I8]: 1, [NVS_TYPE.U16]: 2, [NVS_TYPE.I16]: 2, [NVS_TYPE.U32]: 4, [NVS_TYPE.I32]: 4 };
 
-const CRC_TABLE = Array.from({ length: 256 }, (_, n) => {
-  let c = n;
-  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-  return c >>> 0;
-});
-
-/** zlib 语义的 CRC32：prev 是上一段的结果（IDF 传 0xffffffff）。 */
+/** zlib 语义的 CRC32：prev 是上一段的结果（IDF 传 0xffffffff）；空输入返回 prev >>> 0。 */
 export function nvsCrc32(data, prev = 0xffffffff) {
-  let c = ~prev >>> 0;
-  for (const b of data) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
-  return ~c >>> 0;
+  if (!data.length) return prev >>> 0;
+  return crc32(ArrayBuffer.isView(data) ? data : Uint8Array.from(data), prev);
 }
 
 function entry({ ns, type, span = 1, chunk = CHUNK_ANY, key, data }) {
@@ -37,7 +32,7 @@ function entry({ ns, type, span = 1, chunk = CHUNK_ANY, key, data }) {
   if (Buffer.byteLength(key) >= KEY_BYTES) throw new Error(`NVS key "${key}" is longer than ${KEY_BYTES - 1} bytes`);
   k.write(key, 'utf8'); k.copy(e, 8);
   data.copy(e, 24);
-  e.writeUInt32LE(nvsCrc32(Buffer.concat([e.subarray(0, 4), e.subarray(8, 32)])), 4);
+  e.writeUInt32LE(nvsCrc32(e.subarray(8, 32), nvsCrc32(e.subarray(0, 4))), 4);
   return e;
 }
 
