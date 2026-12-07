@@ -47,37 +47,39 @@ const clampNum = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
  *  校验和与多物理量编解码
  * ------------------------------------------------------------------ */
 
-/** 计算校验和字节数组：sum8 / negSum8 / invSum8 / xor8 为 1 字节，modbusCrc16 为 2 字节（低字节在前）。 */
-export function computeChecksum(kind, bytes, seed = 0) {
-  const len = bytes.length;
+function computeChecksumRange(kind, bytes, start, end, seed = 0) {
   switch (kind) {
     case 'sum8': {
       let s = seed & 0xff;
-      for (let i = 0; i < len; i++) s = (s + bytes[i]) & 0xff;
-      return [s];
+      for (let i = start; i < end; i++) s = (s + bytes[i]) & 0xff;
+      return s;
     }
     case 'negSum8': {
       let s = seed & 0xff;
-      for (let i = 0; i < len; i++) s = (s + bytes[i]) & 0xff;
-      return [(-s) & 0xff];
+      for (let i = start; i < end; i++) s = (s + bytes[i]) & 0xff;
+      return (-s) & 0xff;
     }
     case 'invSum8': {
       let s = seed & 0xff;
-      for (let i = 0; i < len; i++) s = (s + bytes[i]) & 0xff;
-      return [(~s) & 0xff];
+      for (let i = start; i < end; i++) s = (s + bytes[i]) & 0xff;
+      return (~s) & 0xff;
     }
     case 'xor8': {
       let x = seed & 0xff;
-      for (let i = 0; i < len; i++) x = (x ^ bytes[i]) & 0xff;
-      return [x];
+      for (let i = start; i < end; i++) x = (x ^ bytes[i]) & 0xff;
+      return x;
     }
-    case 'modbusCrc16': {
-      const crc = crc16Modbus(bytes);
-      return [crc & 0xff, (crc >> 8) & 0xff];
-    }
+    case 'modbusCrc16':
+      return crc16Modbus(bytes, start, end);
     default:
       throw new Error(`unknown UART checksum kind: ${kind}`);
   }
+}
+
+/** 计算校验和字节数组：sum8 / negSum8 / invSum8 / xor8 为 1 字节，modbusCrc16 为 2 字节（低字节在前）。 */
+export function computeChecksum(kind, bytes, seed = 0) {
+  const v = computeChecksumRange(kind, bytes, 0, bytes.length, seed);
+  return kind === 'modbusCrc16' ? [v & 0xff, (v >> 8) & 0xff] : [v];
 }
 
 const checksumSize = (kind) => (kind === 'modbusCrc16' ? 2 : 1);
@@ -86,8 +88,7 @@ const F32_BUF = new ArrayBuffer(4);
 const F32_VIEW = new DataView(F32_BUF);
 const F32_U8 = new Uint8Array(F32_BUF);
 
-/** 按类型与线性缩放（raw = value * scale + offset，再 clamp）把物理量编码成线上字节。 */
-export function encodeField(value, spec) {
+function encodeFieldInto(out, value, spec) {
   const type = spec.type ?? 'u8';
   const info = FIELD_TYPES[type];
   if (!info) throw new Error(`unknown UART field type: ${type}`);
@@ -96,45 +97,60 @@ export function encodeField(value, spec) {
   if (spec.clamp) v = clampNum(v, spec.clamp[0], spec.clamp[1]);
   if (!info.float) v = clampNum(Math.round(v), info.min, info.max);
   switch (type) {
-    case 'u8': return [v & 0xff];
+    case 'u8': out.push(v & 0xff); return;
     case 'u16be':
     case 'i16be': {
       const u = v & 0xffff;
-      return [(u >> 8) & 0xff, u & 0xff];
+      out.push((u >> 8) & 0xff, u & 0xff);
+      return;
     }
     case 'u16le':
     case 'i16le': {
       const u = v & 0xffff;
-      return [u & 0xff, (u >> 8) & 0xff];
+      out.push(u & 0xff, (u >> 8) & 0xff);
+      return;
     }
     case 'u24le': {
       const u = v >>> 0;
-      return [u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff];
+      out.push(u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff);
+      return;
     }
     case 'i24le': {
       const u = (v < 0 ? v + 0x1000000 : v) & 0xffffff;
-      return [u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff];
+      out.push(u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff);
+      return;
     }
     case 'u32be': {
       const u = v >>> 0;
-      return [(u >>> 24) & 0xff, (u >>> 16) & 0xff, (u >>> 8) & 0xff, u & 0xff];
+      out.push((u >>> 24) & 0xff, (u >>> 16) & 0xff, (u >>> 8) & 0xff, u & 0xff);
+      return;
     }
     case 'u32le': {
       const u = v >>> 0;
-      return [u & 0xff, (u >>> 8) & 0xff, (u >>> 16) & 0xff, (u >>> 24) & 0xff];
+      out.push(u & 0xff, (u >>> 8) & 0xff, (u >>> 16) & 0xff, (u >>> 24) & 0xff);
+      return;
     }
     case 'u32cdab': {
       const u = v >>> 0;
-      return [(u >>> 8) & 0xff, u & 0xff, (u >>> 24) & 0xff, (u >>> 16) & 0xff];
+      out.push((u >>> 8) & 0xff, u & 0xff, (u >>> 24) & 0xff, (u >>> 16) & 0xff);
+      return;
     }
     case 'f32be':
       F32_VIEW.setFloat32(0, v, false);
-      return [F32_U8[0], F32_U8[1], F32_U8[2], F32_U8[3]];
+      out.push(F32_U8[0], F32_U8[1], F32_U8[2], F32_U8[3]);
+      return;
     case 'f32le':
       F32_VIEW.setFloat32(0, v, true);
-      return [F32_U8[0], F32_U8[1], F32_U8[2], F32_U8[3]];
+      out.push(F32_U8[0], F32_U8[1], F32_U8[2], F32_U8[3]);
+      return;
   }
-  return [];
+}
+
+/** 按类型与线性缩放（raw = value * scale + offset，再 clamp）把物理量编码成线上字节。 */
+export function encodeField(value, spec) {
+  const out = [];
+  encodeFieldInto(out, value, spec);
+  return out;
 }
 
 /** 从帧字节数组解码一个物理量或命令参数（反解 offset / scale）。 */
@@ -553,11 +569,15 @@ export function compileUartDescriptor(raw) {
  *  运行时执行引擎
  * ------------------------------------------------------------------ */
 
-function findHeaderStart(rx, header) {
-  if (!header.length) return 0;
-  for (let i = 0; i < rx.length; i++) {
+function findHeaderStart(rx, start, header) {
+  const hLen = header.length;
+  if (!hLen) return start;
+  const rxLen = rx.length;
+  const h0 = header[0];
+  for (let i = start; i < rxLen; i++) {
+    if (rx[i] !== h0) continue;
     let ok = true;
-    for (let j = 0; j < header.length && i + j < rx.length; j++) {
+    for (let j = 1; j < hLen && i + j < rxLen; j++) {
       if (rx[i + j] !== header[j]) { ok = false; break; }
     }
     if (ok) return i;
@@ -609,46 +629,71 @@ function resolveChecksumSeed(cs, ctx) {
 }
 
 function buildFrameBytes(frameDef, ctx) {
-  const parts = [];
-  let lengthIndex = -1;
+  const out = [];
+  const head = frameDef.head;
+  for (let i = 0; i < head.length; i++) out.push(head[i]);
+  let lengthOffset = -1;
+  let lengthByteCount = 0;
   let lengthSpec = null;
-  for (const field of frameDef.fields) {
-    if (field.bytes !== undefined) { parts.push([...field.bytes]); continue; }
-    if (field.lengthOf !== undefined) {
-      lengthIndex = parts.length;
-      lengthSpec = field;
-      parts.push(new Array(FIELD_TYPES[field.type].bytes).fill(0));
+  const fields = frameDef.fields;
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    if (field.bytes !== undefined) {
+      const fb = field.bytes;
+      for (let j = 0; j < fb.length; j++) out.push(fb[j]);
       continue;
     }
-    parts.push(encodeField(resolveValue(field, ctx), field));
+    if (field.lengthOf !== undefined) {
+      lengthOffset = out.length;
+      lengthByteCount = FIELD_TYPES[field.type].bytes;
+      lengthSpec = field;
+      for (let j = 0; j < lengthByteCount; j++) out.push(0);
+      continue;
+    }
+    encodeFieldInto(out, resolveValue(field, ctx), field);
   }
-  if (lengthIndex >= 0) {
-    const afterLen = parts.slice(lengthIndex + 1).reduce((sum, p) => sum + p.length, 0);
-    parts[lengthIndex] = encodeField(afterLen + (lengthSpec.add ?? 0), { type: lengthSpec.type });
+  if (lengthOffset >= 0) {
+    const afterLen = out.length - (lengthOffset + lengthByteCount);
+    const enc = encodeField(afterLen + (lengthSpec.add ?? 0), { type: lengthSpec.type });
+    for (let j = 0; j < enc.length; j++) out[lengthOffset + j] = enc[j];
   }
-  const body = [...frameDef.head, ...parts.flat()];
   const tail = frameDef.tail;
   const cs = frameDef.checksum;
-  if (!cs) return [...body, ...tail];
+  if (!cs) {
+    for (let i = 0; i < tail.length; i++) out.push(tail[i]);
+    return out;
+  }
   const seed = resolveChecksumSeed(cs, ctx);
   if (cs.position === 'end') {
-    const withTail = [...body, ...tail];
-    return [...withTail, ...computeChecksum(cs.kind, withTail.slice(cs.from), seed)];
+    for (let i = 0; i < tail.length; i++) out.push(tail[i]);
+    const v = computeChecksumRange(cs.kind, out, cs.from, out.length, seed);
+    if (cs.kind === 'modbusCrc16') out.push(v & 0xff, (v >> 8) & 0xff);
+    else out.push(v);
+    return out;
   }
-  return [...body, ...computeChecksum(cs.kind, body.slice(cs.from), seed), ...tail];
+  const v = computeChecksumRange(cs.kind, out, cs.from, out.length, seed);
+  if (cs.kind === 'modbusCrc16') out.push(v & 0xff, (v >> 8) & 0xff);
+  else out.push(v);
+  for (let i = 0; i < tail.length; i++) out.push(tail[i]);
+  return out;
 }
 
 function verifyFrameIntegrity(frame, rxSpec) {
-  const tailLen = rxSpec.tail.length;
-  if (tailLen && !bytesEqual(frame.slice(frame.length - tailLen), rxSpec.tail)) return false;
+  const tail = rxSpec.tail;
+  const tailLen = tail.length;
+  const frameLen = frame.length;
+  if (tailLen) {
+    const base = frameLen - tailLen;
+    for (let i = 0; i < tailLen; i++) if (frame[base + i] !== tail[i]) return false;
+  }
   const cs = rxSpec.checksum;
   if (!cs) return true;
   const csLen = checksumSize(cs.kind);
-  const endOfData = cs.position === 'beforeTail' ? frame.length - tailLen - csLen : frame.length - csLen;
+  const endOfData = cs.position === 'beforeTail' ? frameLen - tailLen - csLen : frameLen - csLen;
   if (endOfData < cs.from) return false;
-  const expected = computeChecksum(cs.kind, frame.slice(cs.from, endOfData), cs.seed ?? 0);
-  const actual = frame.slice(endOfData, endOfData + csLen);
-  return bytesEqual(expected, actual);
+  const v = computeChecksumRange(cs.kind, frame, cs.from, endOfData, cs.seed ?? 0);
+  if (cs.kind === 'modbusCrc16') return (v & 0xff) === frame[endOfData] && ((v >> 8) & 0xff) === frame[endOfData + 1];
+  return v === frame[endOfData];
 }
 
 function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeOverride, initialQuantities }) {
@@ -658,7 +703,7 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
   const p = { baud: activeBaud, ...(spec.models ? { model } : {}), ...(spec.hasAddress ? { address } : {}), ...(spec.hasIntervalParam ? { intervalMs } : {}) };
   let s = {};
   let frames = 0; let reads = 0; let commands = 0; let badFrames = 0; let unmodeled = 0;
-  let rxBuf = []; let modbusBuf = []; let modbusTimer = null; let periodicTimer = null;
+  let rxBuf = []; let rxHead = 0; let modbusBuf = []; let modbusTimer = null; let modbusDue = 0; let modbusArmedDue = 0; let periodicTimer = null;
   let t0 = 0; let tickIndex = 0;
 
   const timers = new Set();
@@ -672,6 +717,8 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     for (const cancel of [...timers]) cancel();
     wire.cancel();
     modbusTimer = null;
+    modbusDue = 0;
+    modbusArmedDue = 0;
     periodicTimer = null;
   };
 
@@ -814,56 +861,66 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     const rxSpec = profile.rx;
     rxBuf.push(byte);
     for (;;) {
-      const at = findHeaderStart(rxBuf, rxSpec.header);
-      if (at < 0) { rxBuf = []; return; }
-      if (at > 0) rxBuf = rxBuf.slice(at);
-      if (rxBuf.length < rxSpec.header.length) return;
+      const at = findHeaderStart(rxBuf, rxHead, rxSpec.header);
+      if (at < 0) { rxBuf.length = 0; rxHead = 0; return; }
+      rxHead = at;
+      const avail = rxBuf.length - rxHead;
+      if (avail < rxSpec.header.length) break;
       let total = rxSpec.length;
       if (rxSpec.lengthByte) {
         const lb = rxSpec.lengthByte;
         const need = lb.offset + FIELD_TYPES[lb.type].bytes;
-        if (rxBuf.length < need) return;
-        const lenVal = decodeField(rxBuf, lb.offset, { type: lb.type });
+        if (avail < need) break;
+        const lenVal = decodeField(rxBuf, rxHead + lb.offset, { type: lb.type });
         if (lenVal < lb.min || lenVal > lb.max) {
           badFrames++;
-          io.emit('bad-frame', { bytes: rxBuf.slice(0, need), reason: 'length out of range' });
+          io.emit('bad-frame', { bytes: rxBuf.slice(rxHead, rxHead + need), reason: 'length out of range' });
           if (rxSpec.checksumError === 'unmodeled') markUnmodeled('invalid frame length byte', { length: lenVal });
-          rxBuf = rxBuf.slice(1);
+          rxHead++;
           continue;
         }
         total = lenVal + lb.add;
       }
-      if (rxBuf.length < total) return;
-      const candidate = rxBuf.slice(0, total);
+      if (avail < total) break;
+      const candidate = rxBuf.slice(rxHead, rxHead + total);
       if (!verifyFrameIntegrity(candidate, rxSpec)) {
         badFrames++;
         io.emit('bad-frame', { bytes: candidate, reason: 'checksum or trailer mismatch' });
         if (rxSpec.checksumError === 'unmodeled') markUnmodeled('UART frame checksum mismatch', { bytes: candidate });
-        rxBuf = rxBuf.slice(1);
+        rxHead++;
         continue;
       }
-      rxBuf = rxBuf.slice(total);
+      rxHead += total;
+      if (rxHead === rxBuf.length) { rxBuf.length = 0; rxHead = 0; }
       handleFramed(candidate);
     }
+    if (rxHead > 64) { rxBuf = rxBuf.slice(rxHead); rxHead = 0; }
   };
 
   /* ---------------- Modbus RTU 寄存器映射与应答 ---------------- */
   const buildModbusWordMap = (entries) => {
     const map = new Map();
     const ctx = { q, p, args: {}, rxFrame: null, readState };
-    for (const entry of entries) {
-      const bytes = encodeField(resolveValue(entry, ctx), entry);
+    const tmp = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      tmp.length = 0;
+      encodeFieldInto(tmp, resolveValue(entry, ctx), entry);
       for (let w = 0; w < entry.words; w++) {
-        map.set(entry.addr + w, (bytes[w * 2] << 8) | bytes[w * 2 + 1]);
+        map.set(entry.addr + w, (tmp[w * 2] << 8) | tmp[w * 2 + 1]);
       }
     }
     return map;
   };
 
   const modbusReply = (addr, pdu) => {
-    const body = [addr, ...pdu];
-    const cs = computeChecksum('modbusCrc16', body);
-    wire([...body, ...cs]);
+    const out = new Array(pdu.length + 3);
+    out[0] = addr;
+    for (let i = 0; i < pdu.length; i++) out[i + 1] = pdu[i];
+    const crc = crc16Modbus(out, 0, pdu.length + 1);
+    out[pdu.length + 1] = crc & 0xff;
+    out[pdu.length + 2] = (crc >> 8) & 0xff;
+    wire(out);
   };
 
   const handleModbus = (frame) => {
@@ -874,8 +931,8 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
       if (mb.checksumError === 'unmodeled') markUnmodeled('short Modbus RTU frame', { bytes: frame });
       return;
     }
-    const expected = computeChecksum('modbusCrc16', frame.slice(0, -2));
-    if (!bytesEqual(expected, frame.slice(-2))) {
+    const crc = crc16Modbus(frame, 0, frame.length - 2);
+    if ((crc & 0xff) !== frame[frame.length - 2] || ((crc >> 8) & 0xff) !== frame[frame.length - 1]) {
       badFrames++;
       io.emit('bad-frame', { bytes: frame, reason: 'Modbus CRC-16 mismatch' });
       if (mb.checksumError === 'unmodeled') markUnmodeled('Modbus CRC-16 mismatch', { bytes: frame });
@@ -912,7 +969,7 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
       const regAddr = (frame[2] << 8) | frame[3];
       const entry = mb.holding.find((e) => e.addr === regAddr && e.writable && e.words === 1);
       if (!entry) { if (!isBroadcast) modbusReply(addr, [fn | 0x80, 0x02]); return; }
-      const decoded = decodeField([frame[4], frame[5]], 0, entry);
+      const decoded = decodeField(frame, 4, entry);
       if ('state' in entry) s[entry.state] = decoded;
       else if ('quantity' in entry) q[entry.quantity] = decoded;
       if (!isBroadcast) modbusReply(addr, frame.slice(1, 6));
@@ -930,15 +987,23 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     markUnmodeled('Modbus function code not supported by descriptor', { function: fn, bytes: frame });
   };
 
-  const feedModbus = (byte) => {
-    modbusBuf.push(byte);
+  const armModbusTimer = (due) => {
+    modbusDue = due;
+    if (modbusTimer && due >= modbusArmedDue) return;
     modbusTimer?.();
-    modbusTimer = later(t35Us(), () => {
+    modbusArmedDue = due;
+    modbusTimer = later(due - io.nowUs(), () => {
       modbusTimer = null;
+      if (modbusDue > due) { armModbusTimer(modbusDue); return; }
       const frame = modbusBuf;
       modbusBuf = [];
       handleModbus(frame);
     });
+  };
+
+  const feedModbus = (byte) => {
+    modbusBuf.push(byte);
+    armModbusTimer(io.nowUs() + t35Us());
   };
 
   const onByte = (byte) => {
@@ -977,6 +1042,7 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
   const boot = () => {
     resetVolatile();
     rxBuf = [];
+    rxHead = 0;
     modbusBuf = [];
     t0 = io.nowUs();
     tickIndex = 0;

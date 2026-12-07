@@ -510,13 +510,26 @@ export function compileDescriptor(raw) {
 /* ------------------------------------------------------------------ *
  *  运行
  * ------------------------------------------------------------------ */
-function crc8(bytes, { poly, init, xorOut }) {
-  let crc = init;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ poly) & 0xff : (crc << 1) & 0xff;
+const CRC8_TABLES = new Map();
+function crc8Table(poly) {
+  let table = CRC8_TABLES.get(poly);
+  if (!table) {
+    table = new Uint8Array(256);
+    for (let b = 0; b < 256; b++) {
+      let c = b;
+      for (let i = 0; i < 8; i++) c = c & 0x80 ? ((c << 1) ^ poly) & 0xff : (c << 1) & 0xff;
+      table[b] = c;
+    }
+    CRC8_TABLES.set(poly, table);
   }
-  return crc ^ xorOut;
+  return table;
+}
+
+function crc8(bytes, { poly, init, xorOut }) {
+  const table = crc8Table(poly);
+  let crc = init & 0xff;
+  for (let i = 0; i < bytes.length; i++) crc = table[crc ^ bytes[i]];
+  return (crc ^ xorOut) & 0xff;
 }
 
 const toBytes = (value, n, order) => {

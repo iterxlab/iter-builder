@@ -21,9 +21,9 @@ for (let i = 0; i < 256; i++) {
 }
 
 /** CRC-16/MODBUS：返回 16 位值（发送时低字节在前） */
-export function crc16Modbus(bytes) {
+export function crc16Modbus(bytes, start = 0, end = bytes.length) {
   let crc = 0xffff;
-  for (let i = 0; i < bytes.length; i++) {
+  for (let i = start; i < end; i++) {
     crc = (crc >>> 8) ^ CRC16_MODBUS_TABLE[(crc ^ bytes[i]) & 0xff];
   }
   return crc;
@@ -45,14 +45,22 @@ export function createModbusSlave({ config, send, after, charUs, baud, emit }) {
   let frame = []; let cancelGap = null;
   /* SL §2.5.1.1：t3.5 = 3.5 个字符时间（线上实际的字符帧，charUs），波特率 > 19200 时固定 1750 µs */
   const t35 = () => (baud() > 19200 ? 1750 : 3.5 * charUs());
-  const reply = (pdu) => { const body = [config.address, ...pdu]; const crc = crc16Modbus(body); send([...body, crc & 0xff, crc >> 8]); };
+  const reply = (pdu) => {
+    const out = new Array(pdu.length + 3);
+    out[0] = config.address;
+    for (let i = 0; i < pdu.length; i++) out[i + 1] = pdu[i];
+    const crc = crc16Modbus(out, 0, pdu.length + 1);
+    out[pdu.length + 1] = crc & 0xff;
+    out[pdu.length + 2] = crc >> 8;
+    send(out);
+  };
   const exception = (fn, code) => reply([fn | 0x80, code]);
   const span = (table, start, n) => { for (let a = start; a < start + n; a++) if (!table.has(a)) return false; return true; };
 
   const handle = (f) => {
     if (f.length < 4) return;
-    const crc = crc16Modbus(f.slice(0, -2));
-    if ((crc & 0xff) !== f.at(-2) || crc >> 8 !== f.at(-1)) { emit('modbus', { ignored: 'crc', hex: Buffer.from(f).toString('hex') }); return; }
+    const crc = crc16Modbus(f, 0, f.length - 2);
+    if ((crc & 0xff) !== f[f.length - 2] || (crc >> 8) !== f[f.length - 1]) { emit('modbus', { ignored: 'crc', hex: Buffer.from(f).toString('hex') }); return; }
     const [addr, fn] = f;
     if (addr !== 0 && addr !== config.address) return;
     const broadcast = addr === 0;
