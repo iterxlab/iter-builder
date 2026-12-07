@@ -36,23 +36,49 @@ export function httpRoutesProblem(routes) {
   return null;
 }
 
+/* 从字节区间 [start, end) 解析十六进制块长（支持 ;extension 与首尾空白），非法返回 -1 */
+function parseChunkSize(buf, start, end) {
+  let limit = start;
+  while (limit < end && buf[limit] !== 59 /* ';' */) limit++;
+  let s = start;
+  while (s < limit && (buf[s] === 32 || buf[s] === 9 || buf[s] === 13)) s++;
+  let e = limit;
+  while (e > s && (buf[e - 1] === 32 || buf[e - 1] === 9 || buf[e - 1] === 13)) e--;
+  if (s >= e) return -1;
+  let size = 0;
+  for (let i = s; i < e; i++) {
+    const c = buf[i];
+    let d;
+    if (c >= 48 && c <= 57) d = c - 48;
+    else if (c >= 65 && c <= 70) d = c - 55;
+    else if (c >= 97 && c <= 102) d = c - 87;
+    else return -1;
+    size = size * 16 + d;
+    if (!Number.isSafeInteger(size)) return -1;
+  }
+  return size;
+}
+
 /* Transfer coding is shared with the virtual HTTP client. A body is complete only after the trailer section. */
 export function decodeChunkedBody(raw) {
-  const parts = []; let at = 0;
+  const parts = []; let bodyLen = 0; let at = 0;
   for (;;) {
     const eol = raw.indexOf('\r\n', at);
     if (eol < 0) break;
-    const token = raw.toString('latin1', at, eol).split(';')[0].trim();
-    const size = Number.parseInt(token, 16);
-    if (!/^[0-9a-f]+$/i.test(token) || !Number.isSafeInteger(size)) return { malformed: true };
+    const size = parseChunkSize(raw, at, eol);
+    if (size < 0) return { malformed: true };
     at = eol + 2;
-    if (size === 0) return { body: Buffer.concat(parts), done: raw.toString('latin1', at, at + 2) === '\r\n' || raw.indexOf(HEADER_END, at) >= 0 };
+    if (size === 0) {
+      const done = (at + 2 <= raw.length && raw[at] === 13 && raw[at + 1] === 10) || raw.indexOf(HEADER_END, at) >= 0;
+      return { body: Buffer.concat(parts, bodyLen), done };
+    }
     if (size > raw.length - at - 2) break;
-    if (raw.toString('latin1', at + size, at + size + 2) !== '\r\n') return { malformed: true };
+    if (raw[at + size] !== 13 || raw[at + size + 1] !== 10) return { malformed: true };
     parts.push(raw.subarray(at, at + size));
+    bodyLen += size;
     at += size + 2;
   }
-  return { body: Buffer.concat(parts), done: false };
+  return { body: Buffer.concat(parts, bodyLen), done: false };
 }
 
 export function httpRequestHead(bytes) {
@@ -88,13 +114,42 @@ export function httpRequestHead(bytes) {
 export function createHttpRequestBody(request) {
   if (request.status) return () => ({ status: request.status });
   if (request.chunked) {
-    let raw = EMPTY;
+    /* 增量 O(N) 分块解码：只保留未消费尾段，避免每片 TCP 到达时整包 Buffer.concat 与从头重解 */
+    const parts = [];
+    let bodyLen = 0;
+    let rawTotal = 0;
+    let pending = EMPTY;
+    let inTrailer = false;
     return (fragment) => {
-      if (raw.length + fragment.length > MAX_BODY) return { status: 413 };
-      raw = Buffer.concat([raw, fragment]);
-      const result = decodeChunkedBody(raw);
-      if (result.malformed) return { status: 400 };
-      return result.done ? { body: result.body } : null;
+      rawTotal += fragment.length;
+      if (rawTotal > MAX_BODY) return { status: 413 };
+      pending = pending.length === 0 ? fragment : fragment.length === 0 ? pending : Buffer.concat([pending, fragment]);
+      let at = 0;
+      if (!inTrailer) {
+        for (;;) {
+          const eol = pending.indexOf('\r\n', at);
+          if (eol < 0) break;
+          const size = parseChunkSize(pending, at, eol);
+          if (size < 0) return { status: 400 };
+          const dataStart = eol + 2;
+          if (size === 0) {
+            at = dataStart;
+            inTrailer = true;
+            break;
+          }
+          if (size > pending.length - dataStart - 2) break;
+          if (pending[dataStart + size] !== 13 || pending[dataStart + size + 1] !== 10) return { status: 400 };
+          parts.push(pending.subarray(dataStart, dataStart + size));
+          bodyLen += size;
+          at = dataStart + size + 2;
+        }
+      }
+      if (at > 0) pending = at === pending.length ? EMPTY : pending.subarray(at);
+      if (inTrailer) {
+        const done = (pending.length >= 2 && pending[0] === 13 && pending[1] === 10) || pending.indexOf(HEADER_END) >= 0;
+        if (done) return { body: Buffer.concat(parts, bodyLen) };
+      }
+      return null;
     };
   }
   const parts = [];
