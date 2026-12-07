@@ -29,8 +29,9 @@ const UNJOINABLE_AUTH = new Set(['wpa3-psk', 'wpa3-ext-psk', 'wpa2-enterprise', 
 /* IEEE 802.11i 口令：8..63 个可打印 ASCII 字符；空串 = 不带口令（只能连 open 热点） */
 const PASSPHRASE = /^[\x20-\x7e]{8,63}$/;
 
+const HEX_LOWER = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const macBytes = (text) => Buffer.from(text.split(':').map((h) => parseInt(h, 16)));
-const macText = (b) => [...b.subarray(0, 6)].map((x) => x.toString(16).padStart(2, '0')).join(':');
+const macText = (b) => `${HEX_LOWER[b[0]]}:${HEX_LOWER[b[1]]}:${HEX_LOWER[b[2]]}:${HEX_LOWER[b[3]]}:${HEX_LOWER[b[4]]}:${HEX_LOWER[b[5]]}`;
 const ipNum = (t) => t.split('.').reduce((n, x) => ((n << 8) | Number(x)) >>> 0, 0);
 const sameNet = (a, b, mask) => ((ipNum(a) & ipNum(mask)) >>> 0) === ((ipNum(b) & ipNum(mask)) >>> 0);
 
@@ -50,21 +51,21 @@ export const wifiClient = {
   create(io) {
     const { ssid, password, hostname } = io.params;
     let powered = true; let ap = { ssid: null, password: null, auth: null, started: false, active: false, stations: [] };
-    let mac = null; let associated = false; let joinedAt = null; let leftAt = null;
-    let lease = null; let dhcp = null; let xids = 0;
+    let mac = null; let macBuf = null; let associated = false; let joinedAt = null; let leftAt = null;
+    let lease = null; let leaseIpBuf = null; let dhcp = null; let xids = 0;
     const dhcpLog = []; const arpCache = new Map(); const arpWaits = new Map();
     let arpReplies = 0; let toFirmware = 0; let fromFirmware = 0;
     const us = () => Math.round(io.nowUs());
 
     const sendFrame = (frame) => { if (!associated) return; toFirmware++; link.send(frame); };
-    const ipOut = (dstMac, dst, proto, payload) => sendFrame(ipv4Frame({ dstMac, srcMac: macBytes(mac), src: ipBytes(lease.ip), dst: ipBytes(dst), proto, payload }));
+    const ipOut = (dstMac, dst, proto, payload) => sendFrame(ipv4Frame({ dstMac, srcMac: macBuf, src: leaseIpBuf, dst: ipBytes(dst), proto, payload }));
 
     /* ---------------- DHCP 客户端（RFC 2131 §4.4：INIT → SELECTING → REQUESTING → BOUND） ---------------- */
     const logDhcp = (dir, type, extra = {}) => { const e = { at: us(), dir, type: DHCP_TYPE_NAME[type] ?? `type-${type}`, ...extra }; dhcpLog.push(e); io.emit('dhcp', { ...e }); };
     const dhcpSend = (type, extra = {}) => {
-      const data = dhcpClientMessage({ type, xid: dhcp.xid, mac: macBytes(mac), hostname, ...extra });
+      const data = dhcpClientMessage({ type, xid: dhcp.xid, mac: macBuf, hostname, ...extra });
       logDhcp('out', type, extra.requested ? { ip: extra.requested } : {});
-      sendFrame(ipv4Frame({ dstMac: BROADCAST, srcMac: macBytes(mac), src: ZERO_IP, dst: ALL_IP, proto: PROTO.UDP,
+      sendFrame(ipv4Frame({ dstMac: BROADCAST, srcMac: macBuf, src: ZERO_IP, dst: ALL_IP, proto: PROTO.UDP,
         payload: udpPayload({ src: ZERO_IP, dst: ALL_IP, srcPort: DHCP_CLIENT_PORT, dstPort: DHCP_SERVER_PORT, data }) }));
     };
     /* 一轮 DHCP：每轮一个 xid；没回应时按 RFC 2131 的间隔重发当前这一步 */
@@ -91,6 +92,7 @@ export const wifiClient = {
       } else if (m.type === DHCP.ACK && dhcp.state === 'requesting') {
         dhcp.state = 'bound';
         lease = { ...offered, server: offered.server ?? dhcp.offer.server, at: us() };
+        leaseIpBuf = ipBytes(lease.ip);
         io.emit('lease', { ...lease });
       } else if (m.type === DHCP.NAK && dhcp.state === 'requesting') {
         dhcpStart();
@@ -98,7 +100,7 @@ export const wifiClient = {
     };
 
     /* ---------------- ARP ---------------- */
-    const arpAsk = (ip) => sendFrame(arpFrame({ op: 1, senderMac: macBytes(mac), senderIp: ipBytes(lease.ip), targetIp: ipBytes(ip) }));
+    const arpAsk = (ip) => sendFrame(arpFrame({ op: 1, senderMac: macBuf, senderIp: leaseIpBuf, targetIp: ipBytes(ip) }));
     const resolve = (ip, cb) => {
       const hop = lease.netmask && !sameNet(ip, lease.ip, lease.netmask) ? lease.gateway : ip;
       if (!hop) return;
@@ -121,11 +123,11 @@ export const wifiClient = {
       if (rx.arp.op === 2) { const cbs = arpWaits.get(sender); arpWaits.delete(sender); for (const cb of cbs ?? []) cb(senderMac); return; }
       if (rx.arp.op === 1 && lease && ipText(rx.arp.targetIp) === lease.ip) {
         arpReplies++;
-        sendFrame(arpFrame({ op: 2, senderMac: macBytes(mac), senderIp: ipBytes(lease.ip), targetMac: frame.subarray(22, 28), targetIp: rx.arp.senderIp }));
+        sendFrame(arpFrame({ op: 2, senderMac: macBuf, senderIp: leaseIpBuf, targetMac: frame.subarray(22, 28), targetIp: rx.arp.senderIp }));
       }
     };
 
-    const client = createLanClient({ send: sendFrame, hostMac: () => macBytes(mac), address: () => lease?.ip ?? '0.0.0.0', nowUs: io.nowUs, after: io.after, emit: io.emit });
+    const client = createLanClient({ send: sendFrame, hostMac: () => macBuf, address: () => lease?.ip ?? '0.0.0.0', nowUs: io.nowUs, after: io.after, emit: io.emit });
 
     const onFrame = (frame) => {
       if (!associated) return;
@@ -144,7 +146,7 @@ export const wifiClient = {
         if (client.onSegment(rx, seg, rx.ip.payload)) return;
         /* 手机上没有在听的端口：固件主动连过来就复位（RFC 9293 §3.10.7.1） */
         if (!(seg.flags & TCP_FLAG.RST)) {
-          ipOut(rx.srcMac, ipText(rx.ip.src), PROTO.TCP, tcpPayload({ src: ipBytes(lease.ip), dst: rx.ip.src, srcPort: seg.dstPort, dstPort: seg.srcPort, seq: 0,
+          ipOut(rx.srcMac, ipText(rx.ip.src), PROTO.TCP, tcpPayload({ src: leaseIpBuf, dst: rx.ip.src, srcPort: seg.dstPort, dstPort: seg.srcPort, seq: 0,
             ack: seg.seq + seg.data.length + ((seg.flags & TCP_FLAG.SYN) ? 1 : 0), flags: TCP_FLAG.RST | TCP_FLAG.ACK }));
         }
         return;
@@ -154,14 +156,14 @@ export const wifiClient = {
 
     /* ---------------- 关联：固件软 AP 的事实 → 这台手机此刻能不能用这条链路 ---------------- */
     const leave = () => {
-      associated = false; leftAt = us(); lease = null; dhcp = null; arpCache.clear(); arpWaits.clear(); client.clear();
+      associated = false; leftAt = us(); lease = null; leaseIpBuf = null; dhcp = null; arpCache.clear(); arpWaits.clear(); client.clear();
     };
     const evaluate = () => {
       /* esp-emu 只有一个内建客户端：握手完成的站点就是它（MAC 由模拟器定） */
       const station = ap.stations[0] ?? null;
       const ok = powered && ap.active && ap.ssid === ssid && station !== null;
       if (ok && !associated) {
-        associated = true; mac = station; joinedAt = us(); leftAt = null;
+        associated = true; mac = station; macBuf = macBytes(station); joinedAt = us(); leftAt = null;
         io.emit('association', { associated: true, ssid, mac });
         dhcpStart();
       } else if (!ok && associated) {

@@ -130,46 +130,64 @@ function createBmx(io, chip) {
   const image = new Uint8Array(256);
   const memo = {};
   let words = {}; let filtered = {}; let humLatched = 0; let measuring = false; let conversions = 0; let timer = null; let shadow = null;
-  let active = 0; let pending = false; let published = null;
+  let active = 0; let pending = false; let dirty = true;
 
   const putWord = (reg, width, v) => {
     const n = Math.ceil(width / 8); const aligned = v * 2 ** (n * 8 - width);
     for (let i = 0; i < n; i++) image[reg + i] = (aligned >> (8 * (n - 1 - i))) & 0xff;
   };
-  const setWord = (name, v) => { words[name] = v; putWord(CHANNELS[name].reg, CHANNELS[name].width, v); };
+  const setWord = (name, v) => {
+    if (words[name] !== v) { words[name] = v; dirty = true; }
+    putWord(CHANNELS[name].reg, CHANNELS[name].width, v);
+  };
   const setMeasuring = (on) => { measuring = on; image[REG.STATUS] = on ? MEASURING : 0; };
-  const plan = () => Object.fromEntries(chip.channels.map((n) => [n, CHANNELS[n].osrs(image[REG.CTRL_MEAS], humLatched)]));
+  const plan = () => {
+    const ctrl = image[REG.CTRL_MEAS];
+    const out = {};
+    for (let i = 0; i < chip.channels.length; i++) {
+      const n = chip.channels[i];
+      out[n] = CHANNELS[n].osrs(ctrl, humLatched);
+    }
+    return out;
+  };
   const stop = () => { timer?.(); timer = null; setMeasuring(false); };
 
   const por = () => {
     stop();
     image.fill(0); image[REG.ID] = chip.id;
     for (const [name, reg, kind] of trimFields(chip)) KINDS[kind].bytes(cal[name]).forEach((b, i) => { image[reg + i] |= b; });
-    words = {}; filtered = {}; humLatched = 0; shadow = null; active = 0; pending = false;
+    words = {}; filtered = {}; humLatched = 0; shadow = null; active = 0; pending = false; dirty = true;
     for (const n of chip.channels) setWord(n, 2 ** (CHANNELS[n].width - 1));
   };
 
   /* 设定值在当前码格上的最佳原始码；落在跳过标记上就取更近的相邻格点；设定、码格、t_fine 不变就直接复用 */
   const ideal = (n, step, tFine = 0) => {
-    const key = `${env[n]}|${step}|${tFine}`;
-    if (memo[n]?.key === key) return memo[n].code;
-    const f = (x) => CHANNELS[n].value(cal, x, tFine); const skip = 2 ** (CHANNELS[n].width - 1);
-    let code = nearestCode(f, env[n], 2 * skip, step);
-    if (code === skip) code = Math.abs(f(skip - step) - env[n]) <= Math.abs(f(skip + step) - env[n]) ? skip - step : skip + step;
-    memo[n] = { key, code };
+    const val = env[n];
+    const cached = memo[n];
+    if (cached && cached.val === val && cached.step === step && cached.tFine === tFine) return cached.code;
+    const ch = CHANNELS[n];
+    const f = (x) => ch.value(cal, x, tFine); const skip = 2 ** (ch.width - 1);
+    let code = nearestCode(f, val, 2 * skip, step);
+    if (code === skip) code = Math.abs(f(skip - step) - val) <= Math.abs(f(skip + step) - val) ? skip - step : skip + step;
+    memo[n] = { val, step, tFine, code };
     return code;
   };
 
   /* 一次转换：设定值 → 当前分辨率下的最佳原始码 → IIR（系数 1 即直通）→ 数据寄存器；温度先定，主机由它算出的 t_fine 用于其余通道 */
   const convert = (osrs) => {
     const coef = FILTER[(image[REG.CONFIG] >> 2) & 7];
-    const coefOf = (n) => (CHANNELS[n].filtered ? coef : 1);
-    const stepOf = (n) => 2 ** (CHANNELS[n].width - (coefOf(n) > 1 ? CHANNELS[n].width : Math.min(CHANNELS[n].width, 15 + (osrs[n] || 5))));
-    const codes = { temperature: ideal('temperature', stepOf('temperature')) };
-    const tFine = tFineOf(cal, codes.temperature);
-    for (const n of chip.channels) {
-      if (!osrs[n]) { setWord(n, 2 ** (CHANNELS[n].width - 1)); continue; }
-      const sample = codes[n] ?? ideal(n, stepOf(n), tFine); const c = coefOf(n);
+    const tCh = CHANNELS.temperature;
+    const tCoef = tCh.filtered ? coef : 1;
+    const tStep = 2 ** (tCh.width - (tCoef > 1 ? tCh.width : Math.min(tCh.width, 15 + (osrs.temperature || 5))));
+    const tCode = ideal('temperature', tStep);
+    const tFine = tFineOf(cal, tCode);
+    for (let i = 0; i < chip.channels.length; i++) {
+      const n = chip.channels[i];
+      const ch = CHANNELS[n];
+      const osr = osrs[n];
+      if (!osr) { setWord(n, 2 ** (ch.width - 1)); continue; }
+      const c = ch.filtered ? coef : 1;
+      const sample = n === 'temperature' ? tCode : ideal(n, 2 ** (ch.width - (c > 1 ? ch.width : Math.min(ch.width, 15 + osr))), tFine);
       filtered[n] = filtered[n] === undefined || c === 1 ? sample : (filtered[n] * (c - 1) + sample) / c;
       setWord(n, Math.round(filtered[n]));
     }
@@ -177,7 +195,11 @@ function createBmx(io, chip) {
 
   const measure = () => {
     const osrs = plan();
-    const ms = 1 + chip.channels.reduce((sum, n) => sum + (osrs[n] ? 2 * OVERSAMPLING[osrs[n]] + CHANNELS[n].extraMs : 0), 0);
+    let ms = 1;
+    for (let i = 0; i < chip.channels.length; i++) {
+      const n = chip.channels[i];
+      if (osrs[n]) ms += 2 * OVERSAMPLING[osrs[n]] + CHANNELS[n].extraMs;
+    }
     setMeasuring(true);
     timer = io.after(ms * 1000, () => finish(osrs));
   };
@@ -220,13 +242,12 @@ function createBmx(io, chip) {
       }),
       /* 合并发布：读数或设定变了才出一条 measure */
       publish() {
-        const key = JSON.stringify([env, words]);
-        if (key === published) return null;
-        published = key;
+        if (!dirty) return null;
+        dirty = false;
         return { kind: 'measure', data: { ...env, raw: { ...words }, conversions } };
       },
       power: (on) => { if (on) por(); else { stop(); active = 0; pending = false; } },
-      actions: { set: (a) => { for (const n of chip.channels) if (a[n] !== undefined) env[n] = Number(a[n]); } },
+      actions: { set: (a) => { for (const n of chip.channels) if (a[n] !== undefined) { const v = Number(a[n]); if (env[n] !== v) { env[n] = v; dirty = true; } } } },
     },
   };
 }

@@ -255,41 +255,55 @@ export const hBridge = {
     const used = wiredChannels(io, chip);
     let powered = true; let published = null;
     const { tied } = io.params;
-    const level = (pin) => (pin === undefined ? undefined : io.has(pin) ? io.level(pin) : tied[pin] ?? chip.optional[pin]);
     const { roles: chipRoles, rows } = COMPILED[io.params.chip];
-    /* 每一路：角色序号 -> 引脚名（这一路没有的角色为 undefined）；电平数组复用，边沿路径不分配 */
+    /* 每一路：预计算各角色是否接 MCU 引脚与固定电平，以及输出引脚序号；边沿路径零查找、零分配 */
     const evaluate = (ch) => {
-      const { pins, levels } = ch;
-      for (let i = 0; i < pins.length; i++) levels[i] = level(pins[i]);
-      for (const row of rows) {
+      const { pins, wired, fixed, levels } = ch;
+      for (let i = 0; i < pins.length; i++) levels[i] = wired[i] ? io.level(pins[i]) : fixed[i];
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        const idx = row.index;
+        const val = row.value;
         let match = true;
-        for (let k = 0; k < row.index.length; k++) if (levels[row.index[k]] !== row.value[k]) { match = false; break; }
+        for (let k = 0; k < idx.length; k++) if (levels[idx[k]] !== val[k]) { match = false; break; }
         if (match) return row.out;
       }
       return 'coast';
     };
-    const channels = used.map(([name, roles]) => ({ name, pins: chipRoles.map((role) => (role === 'enable' ? chip.enable : roles[role])), levels: new Array(chipRoles.length), outputs: chip.outputs[name].filter((pin) => io.has(pin)), out: null, meter: new EdgeMeter(), driving: false, lastDrive: null }));
+    const channels = used.map(([name, roles]) => {
+      const pins = chipRoles.map((role) => (role === 'enable' ? chip.enable : roles[role]));
+      const wired = pins.map((pin) => pin !== undefined && io.has(pin));
+      const fixed = pins.map((pin) => (pin === undefined ? undefined : tied[pin] ?? chip.optional[pin]));
+      const allOut = chip.outputs[name];
+      const outputs = [];
+      for (let i = 0; i < allOut.length; i++) if (io.has(allOut[i])) outputs.push({ pin: allOut[i], idx: i });
+      return { name, pins, wired, fixed, levels: new Array(chipRoles.length), outputs, out: null, meter: new EdgeMeter(), driving: false, lastDrive: null };
+    });
     const outputPins = new Set(Object.values(chip.outputs).flat());
     const driveOutputs = (ch, out, us) => {
-      if (!ch.outputs.length || out === ch.out) return;
+      const outs = ch.outputs;
+      if (!outs.length || out === ch.out) return;
       ch.out = out;
       const { levels } = OUTPUTS[out];
-      for (const pin of ch.outputs) io.drive(pin, levels[chip.outputs[ch.name].indexOf(pin)], us);
+      for (let i = 0; i < outs.length; i++) io.drive(outs[i].pin, levels[outs[i].idx], us);
     };
 
-    const onEdge = (us) => {
-      for (const ch of channels) {
+    const updateChannels = (list, us) => {
+      for (let i = 0; i < list.length; i++) {
+        const ch = list[i];
         const out = evaluate(ch);
         driveOutputs(ch, out, us);
-        if (DRIVING.has(out)) ch.lastDrive = out;
-        if (DRIVING.has(out) !== ch.driving) { ch.driving = !ch.driving; ch.meter.edge(ch.driving ? 1 : 0, us); }
+        const isDriving = out === 'forward' || out === 'reverse';
+        if (isDriving) ch.lastDrive = out;
+        if (isDriving !== ch.driving) { ch.driving = isDriving; ch.meter.edge(isDriving ? 1 : 0, us); }
       }
       io.mark();
     };
     for (const pin of Object.keys(io.pins)) {
       if (outputPins.has(pin)) continue;
       if (chip.pulldown) io.wirePull(pin, 0);
-      io.onPin(pin, (_, us) => onEdge(us));
+      const affected = channels.filter((ch) => ch.pins.includes(pin));
+      if (affected.length) io.onPin(pin, (_, us) => updateChannels(affected, us));
     }
     for (const ch of channels) driveOutputs(ch, evaluate(ch), io.nowUs());
 

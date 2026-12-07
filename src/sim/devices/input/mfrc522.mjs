@@ -79,7 +79,16 @@ export const mfrc522 = {
     const picc = iso14443aCard(io, io.params, (detail) => { unmodeled++; io.emit('unmodeled', detail); });
     const version = io.params.version === '1.0' ? 0x91 : 0x92;
     const regs = new Uint8Array(0x40);
-    let fifo = [];
+    const fifoBuf = new Uint8Array(FIFO_SIZE);
+    let fifoHead = 0; let fifoLen = 0;
+    const hasIrq = io.has('irq');
+    const clearFifo = () => { fifoHead = 0; fifoLen = 0; };
+    const drainFifo = () => {
+      const out = new Array(fifoLen);
+      for (let i = 0; i < fifoLen; i++) out[i] = fifoBuf[(fifoHead + i) & 63];
+      fifoHead = 0; fifoLen = 0;
+      return out;
+    };
     let hardPowerDown = false;
     let crcState = null; // CalcCRC 进行中的累积值
     let timer = { running: false, startedUs: 0, cancel: null };
@@ -99,7 +108,7 @@ export const mfrc522 = {
     const fieldOn = () => !hardPowerDown && !(regs[R.command] & 0x10) && (regs[R.txControl] & 0x03) !== 0;
     const irqActive = () => Boolean((regs[R.comIrq] & regs[R.comIEn] & 0x7f) || (regs[R.divIrq] & regs[R.divIEn] & 0x14));
     const updateIrqPin = () => {
-      if (!io.has('irq')) return;
+      if (!hasIrq) return;
       const level = irqActive() !== Boolean(regs[R.comIEn] & 0x80) ? 1 : 0;
       io.drive('irq', regs[R.divIEn] & 0x80 || level === 0 ? level : null);
     };
@@ -107,8 +116,8 @@ export const mfrc522 = {
     const setError = (bits) => { regs[R.error] |= bits; setIrq(IRQ.err); };
     const alerts = () => {
       const water = regs[R.waterLevel] & 0x3f;
-      if (fifo.length <= water) setIrq(IRQ.loAlert);
-      if (FIFO_SIZE - fifo.length <= water) setIrq(IRQ.hiAlert);
+      if (fifoLen <= water) setIrq(IRQ.loAlert);
+      if (FIFO_SIZE - fifoLen <= water) setIrq(IRQ.hiAlert);
     };
 
     const syncCard = () => picc.power(fieldOn());
@@ -138,25 +147,41 @@ export const mfrc522 = {
     /* ---------- FIFO 与 CRC 协处理器 ---------- */
     const crcPreset = () => CRC_PRESET[regs[R.mode] & 0x03];
     const crcFeed = () => {
-      const [lo, hi] = crcA(fifo, crcState);
-      crcState = lo | (hi << 8);
-      fifo = [];
+      let crc = crcState;
+      for (let i = 0; i < fifoLen; i++) {
+        let b = (fifoBuf[(fifoHead + i) & 63] ^ crc) & 0xff;
+        b = (b ^ (b << 4)) & 0xff;
+        crc = ((crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4)) & 0xffff;
+      }
+      const lo = crc & 0xff; const hi = crc >> 8;
+      crcState = crc;
+      clearFifo();
       regs[R.crcResultL] = lo; regs[R.crcResultH] = hi;
       regs[R.divIrq] |= DIV.crc; updateIrqPin();
       alerts();
     };
     const pushFifo = (b) => {
-      if (fifo.length >= FIFO_SIZE) { setError(ERR.bufferOvfl); return; }
-      fifo.push(b);
+      if (fifoLen >= FIFO_SIZE) { setError(ERR.bufferOvfl); return; }
+      fifoBuf[(fifoHead + fifoLen) & 63] = b;
+      fifoLen++;
       if (crcState !== null) crcFeed(); else alerts();
     };
-    const popFifo = () => { const b = fifo.length ? fifo.shift() : 0x00; alerts(); return b; };
+    const popFifo = () => {
+      let b = 0x00;
+      if (fifoLen > 0) {
+        b = fifoBuf[fifoHead];
+        fifoHead = (fifoHead + 1) & 63;
+        fifoLen--;
+      }
+      alerts();
+      return b;
+    };
 
     /* ---------- 射频：PCD 发一帧，卡按 14443-3 应答（iso14443a） ---------- */
     function transmit(receive) {
       const lastBits = regs[R.bitFraming] & 0x07;
       const rxAlign = (regs[R.bitFraming] >> 4) & 0x07;
-      const bytes = fifo; fifo = []; alerts();
+      const bytes = drainFifo(); alerts();
       transceives++;
       const shape = frameShape(bytes, lastBits);
       const txUs = shape.bits * BIT_US;
@@ -190,7 +215,7 @@ export const mfrc522 = {
 
     /* ---------- MFAuthent（10.3.1.9）：MIFARE 三步认证，Crypto1 在芯片与卡两端，固件只看到结果 ---------- */
     function mfAuthent() {
-      const data = fifo; fifo = []; alerts();
+      const data = drainFifo(); alerts();
       const [keyType, block] = data;
       if (data.length !== 12 || (keyType !== MFRC522.picc.authA && keyType !== MFRC522.picc.authB)) {
         unmodeled++; io.emit('unmodeled', { command: CMD.mfAuthent, fifo: data, reason: 'MFAuthent needs 12 FIFO bytes starting with 60h or 61h' });
@@ -230,7 +255,7 @@ export const mfrc522 = {
       cancelRf(); timerStop();
       regs.fill(0);
       for (const [address, value] of Object.entries(RESET)) regs[address] = value;
-      fifo = []; crcState = null;
+      clearFifo(); crcState = null;
       updateIrqPin(); syncCard();
     }
     function startCommand(next) {
@@ -257,7 +282,7 @@ export const mfrc522 = {
           return;
         }
         case R.fifoData: if (command() === CMD.mfAuthent) setError(ERR.wrErr); else pushFifo(value); return;
-        case R.fifoLevel: if (value & 0x80) { fifo = []; regs[R.error] &= ~ERR.bufferOvfl; alerts(); } return;
+        case R.fifoLevel: if (value & 0x80) { clearFifo(); regs[R.error] &= ~ERR.bufferOvfl; alerts(); } return;
         case R.comIrq: regs[R.comIrq] = value & 0x80 ? regs[R.comIrq] | (value & 0x7f) : regs[R.comIrq] & ~value; updateIrqPin(); return;
         case R.divIrq: regs[R.divIrq] = value & 0x80 ? regs[R.divIrq] | (value & 0x14) : regs[R.divIrq] & ~(value & 0x14); updateIrqPin(); return;
         case R.error: case R.status1: case R.version: case R.crcResultH: case R.crcResultL: case R.tCounterH: case R.tCounterL: return;
@@ -282,7 +307,7 @@ export const mfrc522 = {
     function read(address) {
       switch (address) {
         case R.fifoData: return popFifo();
-        case R.fifoLevel: return fifo.length;
+        case R.fifoLevel: return fifoLen;
         case R.version: return version;
         case R.tCounterH: return counter() >> 8;
         case R.tCounterL: return counter() & 0xff;
@@ -291,7 +316,7 @@ export const mfrc522 = {
           const crcReady = crcState !== null || command() !== CMD.calcCrc;
           const crcZero = regs[R.crcResultH] === 0 && regs[R.crcResultL] === 0;
           return (crcZero ? 0x40 : 0) | (crcReady ? 0x20 : 0) | (irqActive() ? 0x10 : 0) | (timer.running ? 0x08 : 0)
-            | (FIFO_SIZE - fifo.length <= water ? 0x02 : 0) | (fifo.length <= water ? 0x01 : 0);
+            | (FIFO_SIZE - fifoLen <= water ? 0x02 : 0) | (fifoLen <= water ? 0x01 : 0);
         }
         default: return regs[address];
       }
