@@ -91,6 +91,31 @@ async function supersededTools(ctx, root) {
   return out;
 }
 
+async function removeTargets(targets) {
+  if (!targets.length) return 0;
+  const sizes = await mapLimit(targets, SCAN_CONCURRENCY, async (t) => {
+    const bytes = await sizeOf(t);
+    await rmrf(t);
+    return bytes;
+  });
+  let total = 0;
+  for (const s of sizes) total += s;
+  return total;
+}
+
+async function evictMany(units, evictFn) {
+  if (!units.length) return { freedBytes: 0, removed: [] };
+  const flags = await mapLimit(units, SCAN_CONCURRENCY, evictFn);
+  let freedBytes = 0;
+  const removed = [];
+  for (let i = 0; i < units.length; i++) {
+    if (!flags[i]) continue;
+    freedBytes += units[i].size;
+    removed.push(units[i].dir);
+  }
+  return { freedBytes, removed };
+}
+
 /** 默认清构建目录（正在用的除外）与残留，并把全局缓存淘汰到容量上限；--all 额外清全局 core 缓存、目标文件缓存、依赖发现缓存与下载缓存；
  *  scope: 'build' 只清编译缓存（clearBuildCaches）。 */
 export async function collectGarbage(ctx, { all = false, scope } = {}) {
@@ -110,14 +135,15 @@ export async function collectGarbage(ctx, { all = false, scope } = {}) {
   const targets = [...pkgStaging, ...libStaging, ...tools];
   if (all) targets.push(path.join(d.cache, 'core'), path.join(d.cache, 'search-index'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
   targets.push(...evictions, ...markers);
-  let freedBytes = 0;
-  for (const t of targets) { freedBytes += await sizeOf(t); await rmrf(t); }
-  const removed = [...targets, ...(await releaseStaleBuildLocks(d.cache))];
+  const [targetFreed, staleLocks, builds] = await Promise.all([
+    removeTargets(targets),
+    releaseStaleBuildLocks(d.cache),
+    buildDirs(d.cache),
+  ]);
   /* 构建目录：gc 显式清理，不看最近使用；正在构建（持有 <buildDir>.lock）或被仿真占用的不动 */
-  for (const u of await buildDirs(d.cache)) {
-    if (!(await evictBuild(u, { anyAge: true }))) continue;
-    freedBytes += u.size; removed.push(u.dir);
-  }
+  const evictedBuilds = await evictMany(builds, (u) => evictBuild(u, { anyAge: true }));
+  const freedBytes = targetFreed + evictedBuilds.freedBytes;
+  const removed = [...targets, ...staleLocks, ...evictedBuilds.removed];
   const trimmed = all ? null : await trimCaches(ctx);
   return { freedBytes: freedBytes + (trimmed?.freedBytes ?? 0), removed: [...removed, ...(trimmed?.removed ?? [])] };
 }
@@ -129,20 +155,23 @@ export async function collectGarbage(ctx, { all = false, scope } = {}) {
  */
 async function clearBuildCaches(ctx) {
   const d = dirs(ctx.env);
-  const leftovers = [...(await staleEvictions(d.cache)), ...(await staleUseMarkers(d.cache))];
-  let freedBytes = 0;
-  for (const t of leftovers) { freedBytes += await sizeOf(t); await rmrf(t); }
-  const removed = [...leftovers, ...(await releaseStaleBuildLocks(d.cache))];
-  for (const u of await buildDirs(d.cache)) {
-    if (!(await evictBuild(u, { anyAge: true }))) continue;
-    freedBytes += u.size; removed.push(u.dir);
-  }
-  const keys = (await Promise.all(LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c))))).flat();
-  for (const u of keys) {
-    if (!(await evictKey(u))) continue;
-    freedBytes += u.size; removed.push(u.dir);
-  }
-  return { freedBytes, removed };
+  const [evictions, markers] = await Promise.all([staleEvictions(d.cache), staleUseMarkers(d.cache)]);
+  const leftovers = [...evictions, ...markers];
+  const [leftoverFreed, staleLocks, builds, ...keyGroups] = await Promise.all([
+    removeTargets(leftovers),
+    releaseStaleBuildLocks(d.cache),
+    buildDirs(d.cache),
+    ...LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c))),
+  ]);
+  const keys = keyGroups.flat();
+  const [evictedBuilds, evictedKeys] = await Promise.all([
+    evictMany(builds, (u) => evictBuild(u, { anyAge: true })),
+    evictMany(keys, evictKey),
+  ]);
+  return {
+    freedBytes: leftoverFreed + evictedBuilds.freedBytes + evictedKeys.freedBytes,
+    removed: [...leftovers, ...staleLocks, ...evictedBuilds.removed, ...evictedKeys.removed],
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -334,11 +363,25 @@ async function trimOnce(d, limit, now) {
   let total = units.reduce((n, u) => n + u.size, 0);
   const removed = []; let freedBytes = 0;
   if (!limit || total <= limit) return { totalBytes: total, freedBytes, removed };
-  for (const u of units.sort((a, b) => a.used - b.used)) {
-    if (total <= limit) break;
-    if (now - u.used < USE_GRACE_MS) break; // 之后的都更新：都在宽限期内
-    if (!(await (u.build ? evictBuild(u) : evictKey(u)))) continue; // 构建目录正在构建、被仿真占用、刚被用过或有文件正被打开：跳过
-    total -= u.size; freedBytes += u.size; removed.push(u.dir);
+  units.sort((a, b) => a.used - b.used);
+  let cursor = 0;
+  while (total > limit && cursor < units.length) {
+    if (now - units[cursor].used < USE_GRACE_MS) break; // 之后的都更新：都在宽限期内
+    /* 按 LRU 顺序精确圈出刚好把 total 压回 limit 以内的最旧一批并发淘汰，不多删一个条目 */
+    const batch = [];
+    let projected = total;
+    while (projected > limit && cursor < units.length) {
+      const u = units[cursor];
+      if (now - u.used < USE_GRACE_MS) break;
+      batch.push(u);
+      projected -= u.size;
+      cursor++;
+    }
+    if (!batch.length) break;
+    const evicted = await evictMany(batch, (u) => (u.build ? evictBuild(u) : evictKey(u)));
+    total -= evicted.freedBytes;
+    freedBytes += evicted.freedBytes;
+    removed.push(...evicted.removed);
   }
   return { totalBytes: total, freedBytes, removed };
 }
