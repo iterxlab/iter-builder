@@ -59,14 +59,16 @@ export const irReceiver = {
   validate: { send: (args) => { const steps = necFrame(args); return Array.isArray(steps) ? null : steps; } },
   create(io) {
     let presses = 0; let repeatsSent = 0; let last = null;
-    let queueEndUs = 0; let pending = new Set();
+    let queueEndUs = 0;
+    const queue = [];
+    let activeCancel = null;
     let airMarking = false;
 
     const idle = () => io.drive('out', SPACE);
     const irRx = io.rfAir?.ir?.rx({
       onMark(active, us) {
         airMarking = active;
-        if (pending.size === 0) io.drive('out', active ? MARK : SPACE, us ?? io.nowUs());
+        if (activeCancel === null && queue.length === 0) io.drive('out', active ? MARK : SPACE, us ?? io.nowUs());
       },
       onFrame(frame) {
         if (frame.repeat) {
@@ -82,34 +84,46 @@ export const irReceiver = {
         io.mark();
       },
     });
-    /* 按绝对时刻排电平：一组波形排在上一组结束之后 */
+    /* 按绝对时刻单闭包链式排电平：一组波形排在上一组结束之后，堆里始终只占 1 条定时器 */
+    const startNext = () => {
+      if (!queue.length) { activeCancel = null; return; }
+      const { first, steps, args } = queue.shift();
+      let at = first;
+      let i = 0;
+      const lastIdx = steps.length - 1;
+      const step = () => {
+        const [level, us] = steps[i];
+        io.drive('out', level);
+        if (i < lastIdx) {
+          i++;
+          at += us;
+          activeCancel = io.at(at, step);
+        } else {
+          /* 最后一个载波段结束即按键发完；其后的空闲只占住帧周期，不算按键的一部分 */
+          presses++; repeatsSent += args.repeats ?? 0;
+          last = { protocol: 'nec', address: args.address, command: args.command, repeats: args.repeats ?? 0, startedAtMs: first / 1000 };
+          io.emit('ir', last);
+          io.mark();
+          startNext();
+        }
+      };
+      activeCancel = io.at(first, step);
+    };
     const schedule = (steps, args) => {
-      let at = Math.max(io.nowUs(), queueEndUs);
-      const first = at;
-      for (const [level, us] of steps) {
-        const cancel = io.at(at, () => { pending.delete(cancel); io.drive('out', level); });
-        pending.add(cancel);
-        at += us;
-      }
-      /* 最后一个载波段结束即按键发完；其后的空闲只占住帧周期，不算按键的一部分 */
-      const [, idleUs] = steps.at(-1);
-      const done = io.at(at - idleUs, () => {
-        pending.delete(done);
-        presses++; repeatsSent += args.repeats ?? 0;
-        last = { protocol: 'nec', address: args.address, command: args.command, repeats: args.repeats ?? 0, startedAtMs: first / 1000 };
-        io.emit('ir', last);
-        io.mark();
-      });
-      pending.add(done);
-      queueEndUs = at;
+      const first = Math.max(io.nowUs(), queueEndUs);
+      let total = 0;
+      for (let i = 0; i < steps.length; i++) total += steps[i][1];
+      queueEndUs = first + total;
+      queue.push({ first, steps, args });
+      if (activeCancel === null) startNext();
     };
     idle();
 
     return {
-      state: () => ({ presses, repeatsSent, busy: pending.size > 0 || airMarking, last }),
+      state: () => ({ presses, repeatsSent, busy: activeCancel !== null || queue.length > 0 || airMarking, last }),
       power(on) {
-        for (const cancel of [...pending]) cancel();
-        pending = new Set(); queueEndUs = 0;
+        activeCancel?.(); activeCancel = null;
+        queue.length = 0; queueEndUs = 0;
         airMarking = false;
         irRx?.reset();
         if (on) idle();

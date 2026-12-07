@@ -138,12 +138,21 @@ export function dcSpi(io, { command, data, reset }) {
   if (io.has('rst')) io.onPin('rst', (level) => { if (level === 0) reset(); });
 }
 
-/* 按 [电平, 持续微秒] 序列驱动一个引脚，结束后释放 */
+/* 按 [电平, 持续微秒] 序列驱动一个引脚，结束后释放（单闭包链式排期，避免一次向定时器堆塞入数十条定时器） */
 export function playLevels(io, key, steps, done) {
+  const base = io.nowUs();
   let at = 0;
-  for (const [level, us] of steps) {
-    io.after(at, () => io.drive(key, level));
-    at += us;
-  }
-  io.after(at, () => { io.drive(key, null); done?.(); });
+  let i = 0;
+  const step = () => {
+    if (i < steps.length) {
+      const [level, us] = steps[i++];
+      io.drive(key, level);
+      at += us;
+      io.at(base + at, step);
+    } else {
+      io.drive(key, null);
+      done?.();
+    }
+  };
+  io.at(base, step);
 }

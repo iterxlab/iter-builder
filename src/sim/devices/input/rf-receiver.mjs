@@ -19,7 +19,8 @@ export const rfReceiver = {
   observations: observe({ number: 'sends', boolean: 'busy', object: 'last' }),
   validate: { send: (args) => { const w = rcWaveform(args); return Array.isArray(w) ? null : w; } },
   create(io) {
-    let sends = 0; let last = null; let queueEndUs = 0; let pending = new Set();
+    let sends = 0; let last = null; let queueEndUs = 0;
+    const queue = []; let activeCancel = null;
     let airCarrier = 0; let airOpen = null; let airIdleTimer = null;
     const airDecoder = createRcDecoder((f) => {
       if (!f) return;
@@ -38,7 +39,7 @@ export const rfReceiver = {
     const ookRx = io.rfAir?.ook?.rx(io.params.freqMhz ?? 433, (level, us) => {
       const t = us ?? io.nowUs();
       airCarrier = level;
-      if (pending.size === 0) io.drive('data', level, t);
+      if (activeCancel === null && queue.length === 0) io.drive('data', level, t);
       airDecoder.edge(t);
       airIdleTimer?.();
       airIdleTimer = io.after((airDecoder.gap() ?? OOK_SEPARATION_US) + OOK_SAME_GAP_US + 1, () => {
@@ -48,12 +49,32 @@ export const rfReceiver = {
         io.mark();
       });
     });
+    const startNext = () => {
+      if (!queue.length) { activeCancel = null; return; }
+      const { first, steps, args } = queue.shift();
+      let at = first;
+      let i = 0;
+      const step = () => {
+        if (i < steps.length) {
+          const [level, us] = steps[i++];
+          io.drive('data', level);
+          at += us;
+          activeCancel = io.at(at, step);
+        } else {
+          sends++;
+          last = { protocol: args.protocol ?? 1, code: args.code, bits: args.bits ?? 24, repeats: args.repeats ?? 10, startedAtMs: first / 1000 };
+          io.emit('rf', last); io.mark();
+          startNext();
+        }
+      };
+      activeCancel = io.at(first, step);
+    };
     io.drive('data', 0);
     return {
-      state: () => ({ sends, busy: pending.size > 0 || airCarrier === 1 || airIdleTimer !== null, last }),
+      state: () => ({ sends, busy: activeCancel !== null || queue.length > 0 || airCarrier === 1 || airIdleTimer !== null, last }),
       power(on) {
-        for (const c of [...pending]) c();
-        pending = new Set(); queueEndUs = 0;
+        activeCancel?.(); activeCancel = null;
+        queue.length = 0; queueEndUs = 0;
         airIdleTimer?.(); airIdleTimer = null;
         airDecoder.reset(); airOpen = null; airCarrier = 0;
         ookRx?.reset();
@@ -62,19 +83,12 @@ export const rfReceiver = {
       actions: {
         send(args) {
           const steps = rcWaveform(args);
-          let at = Math.max(io.nowUs(), queueEndUs); const first = at;
-          for (const [level, us] of steps) {
-            const cancel = io.at(at, () => { pending.delete(cancel); io.drive('data', level); });
-            pending.add(cancel);
-            at += us;
-          }
-          const done = io.at(at, () => {
-            pending.delete(done); sends++;
-            last = { protocol: args.protocol ?? 1, code: args.code, bits: args.bits ?? 24, repeats: args.repeats ?? 10, startedAtMs: first / 1000 };
-            io.emit('rf', last); io.mark();
-          });
-          pending.add(done);
-          queueEndUs = at;
+          const first = Math.max(io.nowUs(), queueEndUs);
+          let total = 0;
+          for (let i = 0; i < steps.length; i++) total += steps[i][1];
+          queueEndUs = first + total;
+          queue.push({ first, steps, args });
+          if (activeCancel === null) startNext();
         },
       },
     };

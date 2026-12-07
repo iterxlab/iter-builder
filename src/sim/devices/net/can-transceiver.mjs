@@ -103,7 +103,7 @@ export const canTransceiver = {
     let unmodeled = 0;
     let busActive = false;
 
-    const rxTimers = new Set();
+    let rxCancel = null;
     let txSampler = null;
     let wakePulseTimer = null;
     let shdnWarned = false;
@@ -146,8 +146,7 @@ export const canTransceiver = {
     };
 
     function clearRxTimers() {
-      for (const cancel of [...rxTimers]) cancel();
-      rxTimers.clear();
+      if (rxCancel) { rxCancel(); rxCancel = null; }
       wakePulseTimer?.();
       wakePulseTimer = null;
       busActive = false;
@@ -170,25 +169,28 @@ export const canTransceiver = {
       clearRxTimers();
       busActive = true;
       const { bits } = encodeCanBitStream(frame, { ack: 0 });
-      let lastLevel = null;
-      for (let i = 0; i < bits.length; i++) {
-        const bit = bits[i];
-        if (bit === lastLevel) continue;
-        lastLevel = bit;
-        const atUs = info.startUs + i * info.bitUs;
-        const cancel = io.at(atUs, () => {
-          rxTimers.delete(cancel);
-          if (!powered || effectiveMode() === 'shutdown') return;
-          io.drive('rxd', bit, atUs);
-        });
-        rxTimers.add(cancel);
-      }
-      const endCancel = io.at(info.endUs, () => {
-        rxTimers.delete(endCancel);
+      const onEnd = () => {
+        rxCancel = null;
         busActive = false;
         driveIdleRxd(info.endUs);
-      });
-      rxTimers.add(endCancel);
+      };
+      if (!bits.length) { rxCancel = io.at(info.endUs, onEnd); return; }
+      let idx = 1;
+      let curBit = bits[0];
+      let curAtUs = info.startUs;
+      const step = () => {
+        if (powered && effectiveMode() !== 'shutdown') io.drive('rxd', curBit, curAtUs);
+        while (idx < bits.length && bits[idx] === curBit) idx++;
+        if (idx < bits.length) {
+          curBit = bits[idx];
+          curAtUs = info.startUs + idx * info.bitUs;
+          idx++;
+          rxCancel = io.at(curAtUs, step);
+        } else {
+          rxCancel = io.at(info.endUs, onEnd);
+        }
+      };
+      rxCancel = io.at(curAtUs, step);
     }
 
     function pulseStandbyWake(startUs, bitUs) {
@@ -278,7 +280,7 @@ export const canTransceiver = {
           io.mark();
         },
         onRawBit(level, us) {
-          if (rxTimers.size || txSampler) return;
+          if (rxCancel || txSampler) return;
           if (!powered || effectiveMode() === 'shutdown') return;
           io.drive('rxd', level, us);
         },
@@ -324,7 +326,7 @@ export const canTransceiver = {
       };
       txSampler = sampler;
 
-      if (!sampler.muted && !rxTimers.size) {
+      if (!sampler.muted && !rxCancel) {
         io.drive('rxd', 0, startUs);
         if (!sampler.loopback) busHandle.driveRawBit(0, startUs);
       }
@@ -441,7 +443,7 @@ export const canTransceiver = {
         if (level === 0) startTxBitStream(t);
         return;
       }
-      if (!txSampler.muted && !txSampler.ackDriving && !rxTimers.size && (level === 0 || level === 1)) {
+      if (!txSampler.muted && !txSampler.ackDriving && !rxCancel && (level === 0 || level === 1)) {
         io.drive('rxd', level, t);
         if (!txSampler.loopback) busHandle.driveRawBit(level, t);
       }
@@ -451,7 +453,7 @@ export const canTransceiver = {
       if (!io.has(pin)) continue;
       io.onPin(pin, (_, us) => {
         if (effectiveMode() === 'shutdown') clearRxTimers();
-        if (!rxTimers.size && !txSampler) driveIdleRxd(us ?? io.nowUs());
+        if (!rxCancel && !txSampler) driveIdleRxd(us ?? io.nowUs());
         busHandle.kick();
         io.mark();
       });
@@ -523,7 +525,7 @@ export const canTransceiver = {
             configMode = args.mode;
           }
           if (effectiveMode() === 'shutdown') clearRxTimers();
-          if (!rxTimers.size && !txSampler) driveIdleRxd(io.nowUs());
+          if (!rxCancel && !txSampler) driveIdleRxd(io.nowUs());
           busHandle.kick();
           io.mark();
         },
