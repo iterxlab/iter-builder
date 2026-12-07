@@ -12,9 +12,12 @@
 
 /* avr8js 内部 TimerMode 枚举里 FastPWM 的值（timer.ts：Normal 0, PWMPhaseCorrect 1, CTC 2, FastPWM 3） */
 const FAST_PWM = 3;
+const TIMER_CLASSES = new WeakMap();
 
 export function avrTimerClass(avr) {
-  return class DatasheetTimer extends avr.AVRTimer {
+  let cached = TIMER_CLASSES.get(avr);
+  if (cached) return cached;
+  cached = class DatasheetTimer extends avr.AVRTimer {
     constructor(cpu, config) {
       super(cpu, config);
       /* 刚被 CPU 写入的 TCNT 值；从这个值迈出的第一步不产生比较匹配。-1 = 无屏蔽 */
@@ -43,15 +46,17 @@ export function avrTimerClass(avr) {
       /* TOP 被改到当前计数值之下（CTC 立即更新 OCRA / ICR）时 avr8js 直接跳到 (prev+n) mod (TOP+1)，离开的只有 prev，它大于 TOP，不可能等于有效的比较值 */
       if (prev > top) return;
       const span = top + 1;
-      const steps = (value - prev + span) % span || span;
-      this.matchUnit('A', this.ocrA, this.OCFA, this.compA, prev, top, steps, blocked);
-      this.matchUnit('B', this.ocrB, this.OCFB, this.compB, prev, top, steps, blocked);
-      if (this.hasOCRC) this.matchUnit('C', this.ocrC, this.OCFC, this.compC, prev, top, steps, blocked);
+      const diff = value - prev;
+      const steps = diff > 0 ? diff : diff + span;
+      this.matchUnit('A', this.ocrA, this.OCFA, this.compA, prev, top, span, steps, blocked);
+      this.matchUnit('B', this.ocrB, this.OCFB, this.compB, prev, top, span, steps, blocked);
+      if (this.hasOCRC) this.matchUnit('C', this.ocrC, this.OCFC, this.compC, prev, top, span, steps, blocked);
     }
 
-    matchUnit(unit, ocr, flag, comp, prev, top, steps, blocked) {
+    matchUnit(unit, ocr, flag, comp, prev, top, span, steps, blocked) {
       if (ocr > top) return;
-      const ahead = (ocr - prev + top + 1) % (top + 1);
+      const d = ocr - prev;
+      const ahead = d >= 0 ? d : d + span;
       if (ahead >= steps || (blocked && ahead === 0)) return;
       this.cpu.setInterruptFlag(flag);
       if (!comp) return;
@@ -63,4 +68,6 @@ export function avrTimerClass(avr) {
       this.updateCompPin(comp, unit);
     }
   };
+  TIMER_CLASSES.set(avr, cached);
+  return cached;
 }

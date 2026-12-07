@@ -150,11 +150,17 @@ function attachTwi(avr, cpu, v, fCpu, bus) {
 
 /* 总线上的字节是线上顺序（先出线的位在最高位）：SPCR.DORD = 1（LSB 先行）时 SPDR 的值按位倒序上线、收回的线上字节同样倒序进 SPDR；
    CPOL/CPHA 给出的模式随每个字节报给总线 */
-const reverse8 = (b) => { let r = 0; for (let i = 0; i < 8; i++) r |= ((b >> i) & 1) << (7 - i); return r; };
+const REV8 = new Uint8Array(256);
+for (let i = 0; i < 256; i++) {
+  let r = 0;
+  for (let b = 0; b < 8; b++) r |= ((i >> b) & 1) << (7 - b);
+  REV8[i] = r;
+}
+const reverse8 = (b) => REV8[b & 0xff];
 
 /* SPI 模式 = CPOL × 2 + CPHA，CPOL 是 SPCR bit 3、CPHA 是 bit 2（ATmega328P 数据手册 SPCR 寄存器节、表“CPOL / CPHA 功能”）。
    avr8js 0.21.1 的 AVRSPI.spiMode 把两位对调了（CPHA × 2 + CPOL），模式 1 与 2 互换，这里直接按寄存器位计算 */
-export const spiModeOf = (cpu, config) => { const spcr = cpu.data[config.SPCR]; return ((spcr >> 3) & 1) * 2 + ((spcr >> 2) & 1); };
+export const spiModeOf = (cpu, config) => (cpu.data[config.SPCR] >> 2) & 3;
 
 const SPI_DUPLEX_OPTS = [0, 1, 2, 3].map((mode) => Object.freeze({ mode, duplex: true }));
 
@@ -216,6 +222,7 @@ function createAvrPort({ avr, flash, profile, fCpu, onCdc, eeprom, aliases, star
   const releases = [];
   const { twi, spi, usart, adc } = profile.buses;
   const toCycles = (us) => ((us - baseUs) / 1e6) * fCpu;
+  const avrInstruction = avr.avrInstruction;
   const hw = {
     nowUs: () => (m && releaseUs === null ? baseUs + (m.cpu.cycles / fCpu) * 1e6 : idleUs),
     input: (pin, level) => m?.inputs.get(pin)?.(level),
@@ -245,7 +252,7 @@ function createAvrPort({ avr, flash, profile, fCpu, onCdc, eeprom, aliases, star
       }
       const { cpu } = m;
       endCycles = toCycles(targetUs);
-      while (cpu.cycles < endCycles) { avr.avrInstruction(cpu); cpu.tick(); }
+      while (cpu.cycles < endCycles) { avrInstruction(cpu); cpu.tick(); }
     },
     retarget: (us) => { endCycles = Math.min(endCycles, toCycles(us)); },
   };
