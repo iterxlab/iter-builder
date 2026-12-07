@@ -24,7 +24,6 @@ export const TIME_EPSILON_US = 0.0005;
  *   settled：本时刻的输入及其同刻连锁都生效之后（时间窗的窗首采样）。
  * 于是时间窗是半开区间 [from, to)：窗首看到 from 时刻的输入生效之后，窗末看到 to 时刻的输入生效之前。 */
 export const PHASE = Object.freeze({ observe: 0, input: 1, settled: 2 });
-const PHASE_ORDER = new Set(Object.values(PHASE));
 
 /* 最小二叉堆：按 (due, phase, seq) 升序，保证同 (due, phase) 严格 FIFO；取消与触发均以 timer.done 懒跳过，O(1) 取消、O(log N) 入/出堆。 */
 function timerBefore(a, b) {
@@ -84,6 +83,7 @@ export class McuPort {
     this.anyPin = [];
     this.timers = [];
     this.inputTimers = [];
+    this.hasInputHeap = Boolean(hw.observeAcross);
     this.timerSeq = 0;
     this.timeline = [];
     this.timelineTruncated = false;
@@ -217,8 +217,13 @@ export class McuPort {
   /* 设备侧：外部强驱动，null = 释放；us 是边沿的理想时刻（器件转发上游波形时用），省略为当前时刻 */
   drive(pin, level, us = this.nowUs(), owner = null) {
     const r = this.record(pin);
-    if (level === null) r.drivers.delete(owner); else r.drivers.set(owner, level);
-    r.ext = this.resolveDrives(pin, r.drivers);
+    if (level === null) {
+      r.drivers.delete(owner);
+      r.ext = r.drivers.size === 0 ? null : r.drivers.size === 1 ? r.drivers.values().next().value : this.resolveDrives(pin, r.drivers);
+    } else {
+      r.drivers.set(owner, level);
+      r.ext = r.drivers.size === 1 ? level : this.resolveDrives(pin, r.drivers);
+    }
     this.settle(pin, r, us);
   }
 
@@ -236,8 +241,13 @@ export class McuPort {
   /* 设备侧：外部上拉/下拉（如模块自带的上拉电阻），优先级低于任何强驱动 */
   wirePull(pin, level, owner = null) {
     const r = this.record(pin);
-    if (level === null) r.pulls.delete(owner); else r.pulls.set(owner, level);
-    r.wire = this.resolveDrives(pin, r.pulls);
+    if (level === null) {
+      r.pulls.delete(owner);
+      r.wire = r.pulls.size === 0 ? null : r.pulls.size === 1 ? r.pulls.values().next().value : this.resolveDrives(pin, r.pulls);
+    } else {
+      r.pulls.set(owner, level);
+      r.wire = r.pulls.size === 1 ? level : this.resolveDrives(pin, r.pulls);
+    }
     this.settle(pin, r);
   }
 
@@ -274,10 +284,10 @@ export class McuPort {
   /* 绝对时刻定时：已过去的时刻在下一次 fireDue 立即补上，确定性波形因此不会累积漂移。
    * 队列按 (时刻, 阶段, 序号) 排序，同键先排先跑；到点回调里新排的同刻同阶段定时器（如 after(0)）仍在更晚阶段之前跑完 */
   at(dueUs, fn, phase = PHASE.input) {
-    if (!PHASE_ORDER.has(phase)) throw new Error(`invalid timer phase: ${phase}`);
+    if (phase !== 0 && phase !== 1 && phase !== 2) throw new Error(`invalid timer phase: ${phase}`);
     const timer = { due: dueUs, phase, seq: ++this.timerSeq, fn, done: false };
     heapPush(this.timers, timer);
-    if (phase === PHASE.input) heapPush(this.inputTimers, timer);
+    if (phase === PHASE.input && this.hasInputHeap) heapPush(this.inputTimers, timer);
     /* 固件运行途中排进来的定时器：立刻收紧引擎这一步的终点，否则会迟到一整个时间片（带阶段：observeAcross 的引擎只让输入阶段收紧） */
     this.hw.retarget?.(timer.due, timer.phase);
     return () => { timer.done = true; timer.fn = null; };
@@ -286,7 +296,17 @@ export class McuPort {
   nextDueUs() { return this.stopped ? Infinity : heapPeek(this.timers)?.due ?? Infinity; }
 
   /* 下一个输入阶段的定时器（刺激、设备定时器、发布、总线节拍——可能改变固件看到的东西）；观测阶段（observe、settled）不算 */
-  nextInputDueUs() { return this.stopped ? Infinity : heapPeek(this.inputTimers)?.due ?? Infinity; }
+  nextInputDueUs() {
+    if (this.stopped) return Infinity;
+    if (!this.hasInputHeap) {
+      this.hasInputHeap = true;
+      for (let i = 0; i < this.timers.length; i++) {
+        const t = this.timers[i];
+        if (!t.done && t.phase === PHASE.input) heapPush(this.inputTimers, t);
+      }
+    }
+    return heapPeek(this.inputTimers)?.due ?? Infinity;
+  }
 
   /* 补读观测（hw.observeAcross 的引擎在每批指令之后调用，us 是 CPU 此刻的时刻）：队首早于 us 的观测阶段定时器按各自的时刻依次触发，
    * 触发期间 nowUs() 是那个定时器自己的时刻。这些引擎上世界状态只在网格点与输入时刻变化（esp-emu：主机只在批网格点处理固件输出），
