@@ -32,19 +32,30 @@ function language(file) {
 /* GCC 系编译器驱动（avr-gcc、riscv32-esp-elf-g++、clang…）；SDCC 之类不认 GCC 选项 */
 const GCC_FAMILY = /(^|[-_/\\])(gcc|g\+\+|c\+\+|cc|clang|clang\+\+)(-\d[\d.]*)?(\.exe)?$/i;
 
-/** 单个编译单元的配方命令（按语言选 c/cpp/S 配方）。 */
-export function unitCommand(props, u) {
-  const context = buildRecipeContext(props);
-  const render = (includes) => recipeCommand(context.props, RECIPE[language(u.source)], {
-    source_file: context.file(u.source), object_file: context.file(u.object), includes: quoteList(includes.map(context.file), '-I'),
+function buildUnitCommand(props, u, ctx) {
+  const context = ctx ? ctx.context : buildRecipeContext(props);
+  const langKey = RECIPE[language(u.source)];
+  const srcFile = context.file(u.source);
+  const objFile = context.file(u.object);
+  const quotedInc = u.includes.length === 0
+    ? ''
+    : ctx
+      ? ctx.quoteIncludes(u.includes)
+      : quoteList(context.relative ? u.includes.map(context.file) : u.includes, '-I');
+  const render = (includesStr) => recipeCommand(context.props, langKey, {
+    source_file: srcFile, object_file: objFile, includes: includesStr,
   });
   /* {includes} 是本项目导入的全部库目录（Arduino 语义），随项目而变：shared 是同一配方 {includes} 为空的渲染，
    * 全局目标文件缓存以它为键，includeDirs 对结果的影响由条目里的 include 解析事实核对（objcache 的 resolution） */
-  const withTransforms = (c) => (GCC_FAMILY.test(c.argv[0]) ? fullDepfile(c) : c);
-  const rendered = withTransforms(render(u.includes));
+  const rawRendered = render(quotedInc);
+  const isGcc = GCC_FAMILY.test(rawRendered.argv[0]);
+  const rendered = isGcc ? fullDepfile(rawRendered) : rawRendered;
+  const sharedRaw = quotedInc === '' ? rendered : (isGcc ? fullDepfile(render('')) : render(''));
   /* search：GCC 系编译器执行时按静态闭包缩短 include 搜索链（./search；命令、键与指纹仍是这条命令） */
-  const search = GCC_FAMILY.test(rendered.argv[0]) ? { search: searchScope(context.props, context.file(u.source)) } : {};
-  const cmd = { ...rendered, ...search, includeDirs: u.includes, shared: pick(withTransforms(render([]))) };
+  const search = isGcc
+    ? { search: ctx ? ctx.scopeFor(srcFile) : searchScope(context.props, srcFile) }
+    : {};
+  const cmd = { ...rendered, ...search, includeDirs: u.includes, shared: pick(sharedRaw) };
   const { cwd } = context.opts;
   if (!cwd) return cmd;
   /* 固定工作目录（recipe 的 RECIPE_CWD）：命令里全是绝对路径，cwd 只进 DW_AT_comp_dir，且与调用方无关，不必映射 */
@@ -54,10 +65,36 @@ export function unitCommand(props, u) {
    * 把它映射成 .：只改调试信息里的 cwd（源与输出路径本就相对 cwd），__FILE__ 与烧录镜像不变。
    * 这是 argv 里唯一的非 ASCII 参数：它不是 GCC 要打开的文件，只与 GCC 自己的 getcwd 比较前缀，两者经同一次 ANSI 代码页转换
    * （代码页外的字符两边都是 ?，实测 riscv32-esp-elf-gcc 14.2）；万一对不上只是不映射，目标文件缓存会查出嵌入的 cwd、不共用 */
-  if (!GCC_FAMILY.test(cmd.argv[0])) return { ...cmd, cwd };
+  if (!isGcc) return { ...cmd, cwd };
   const map = `-fdebug-prefix-map=${cwd}=.`;
   const mapped = (c) => ({ line: `${c.line} "${map}"`, argv: [...c.argv, map] });
   return { ...cmd, ...mapped(cmd), shared: mapped(cmd.shared), cwd };
+}
+
+/** 单个编译单元的配方命令（按语言选 c/cpp/S 配方）。 */
+export function unitCommand(props, u) {
+  return buildUnitCommand(props, u, null);
+}
+
+function createUnitCommandBatch(props) {
+  const context = buildRecipeContext(props);
+  let scopeBase = null;
+  const incMemo = new Map();
+  return {
+    context,
+    quoteIncludes(includes) {
+      let q = incMemo.get(includes);
+      if (q === undefined) {
+        q = quoteList(context.relative ? includes.map(context.file) : includes, '-I');
+        incMemo.set(includes, q);
+      }
+      return q;
+    },
+    scopeFor(srcFile) {
+      scopeBase ??= searchScope(context.props, '');
+      return { ...scopeBase, source: srcFile };
+    },
+  };
 }
 
 const pick = ({ line, argv }) => ({ line, argv });
@@ -75,16 +112,119 @@ export function objectPath(buildDir, group, root, source) {
   return path.join(buildDir, group, `${path.relative(root, source)}.o`);
 }
 
-/** gcc -MMD 输出（Makefile 语法）→ 依赖文件列表；兼容 `\ ` 转义与 Windows 盘符。 */
+const isDepSpace = (c) => (c <= 32 ? (c === 32 || (c >= 9 && c <= 13)) : (c >= 160 && /\s/.test(String.fromCharCode(c))));
+
+/** gcc -MMD 输出（Makefile 语法）→ 依赖文件列表；兼容 `\ ` 转义与 Windows 盘符（无转义空格时走 indexOf 快路径，否则单遍字符扫描）。 */
 export function parseDepfile(text) {
-  const body = text.replace(/\\\r?\n/g, ' ');
-  const sep = body.search(/:\s/);
+  const len = text.length;
+  /* 找首个 `:\s`（含 `:\\\r?\n` 续行），跳过 Windows 盘符 `C:\` */
+  let sep = -1;
+  let i = 0;
+  while (i < len) {
+    const colon = text.indexOf(':', i);
+    if (colon < 0 || colon + 1 >= len) return [];
+    const next = text.charCodeAt(colon + 1);
+    if (isDepSpace(next)) { sep = colon; break; }
+    if (next === 92 && colon + 2 < len) {
+      const c2 = text.charCodeAt(colon + 2);
+      if (c2 === 10 || (c2 === 13 && colon + 3 < len && text.charCodeAt(colon + 3) === 10)) { sep = colon; break; }
+    }
+    i = colon + 1;
+  }
   if (sep < 0) return [];
-  return body.slice(sep + 1).trim().split(/(?<!\\)\s+/).filter(Boolean).map((p) => p.replace(/\\ /g, ' '));
+  const out = [];
+  /* 快路径：绝大多数 GCC .d 不含转义空格 `\ ` 与制表符，按行 + indexOf(' ') 切分（全走 V8 原生 SIMD 扫描） */
+  if (text.indexOf('\\ ', sep + 1) < 0 && text.indexOf('\t', sep + 1) < 0
+    && text.indexOf('\r', sep + 1) < 0 && text.indexOf('\f', sep + 1) < 0
+    && text.indexOf('\v', sep + 1) < 0 && text.indexOf('\u00a0', sep + 1) < 0) {
+    let pos = sep + 1;
+    while (pos < len) {
+      let nl = text.indexOf('\n', pos);
+      const hasNl = nl >= 0;
+      if (!hasNl) nl = len;
+      let end = nl;
+      if (hasNl && end > pos && text.charCodeAt(end - 1) === 92) end--;
+      let p = pos;
+      while (p < end) {
+        while (p < end && text.charCodeAt(p) === 32) p++;
+        if (p >= end) break;
+        const sp = text.indexOf(' ', p);
+        const tokEnd = sp >= 0 && sp < end ? sp : end;
+        out.push(text.slice(p, tokEnd));
+        p = tokEnd + 1;
+      }
+      pos = nl + 1;
+    }
+    return out;
+  }
+  i = sep + 1;
+  while (i < len) {
+    /* 跳过空白与 `\\\r?\n` 续行 */
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (isDepSpace(c)) { i++; continue; }
+      if (c === 92 && i + 1 < len) {
+        const n = text.charCodeAt(i + 1);
+        if (n === 10) { i += 2; continue; }
+        if (n === 13 && i + 2 < len && text.charCodeAt(i + 2) === 10) { i += 3; continue; }
+      }
+      break;
+    }
+    if (i >= len) break;
+    const start = i;
+    let hasEscapedSpace = false;
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c > 32) {
+        if (c === 92) {
+          if (i + 1 < len) {
+            const n = text.charCodeAt(i + 1);
+            if (n === 10 || (n === 13 && i + 2 < len && text.charCodeAt(i + 2) === 10)) break;
+            if (n === 32) { hasEscapedSpace = true; i += 2; continue; }
+            if (isDepSpace(n)) { i += 2; continue; }
+          }
+          i++;
+          continue;
+        }
+        if (c < 160 || !isDepSpace(c)) { i++; continue; }
+        break;
+      }
+      if (c === 32 || (c >= 9 && c <= 13)) break;
+      i++;
+    }
+    const token = text.slice(start, i);
+    out.push(hasEscapedSpace ? token.replace(/\\ /g, ' ') : token);
+  }
+  return out;
 }
 
-/* stat：同一次 compileUnits 里各单元共用的依赖时间戳记忆（-MD 的 .d 含数百个共同的 SDK / 工具链头文件，每个只 stat 一次） */
-async function upToDate(object, fingerprint, cwd = process.cwd(), stat = (p) => fs.stat(p).catch(() => null)) {
+/* 同一次 compileUnits 共用的依赖 mtime 缓存：已落定的条目直接同步读数值（免 7 万次 path.resolve 与 Promise.all） */
+function createStatCache(defaultCwd) {
+  const resolved = new Map();
+  const pending = new Map();
+  return {
+    defaultCwd,
+    resolved,
+    get(d, cwd) {
+      const key = cwd === defaultCwd ? d : path.resolve(cwd, d);
+      if (resolved.has(key)) return resolved.get(key);
+      let p = pending.get(key);
+      if (!p) {
+        const abs = cwd === defaultCwd ? path.resolve(defaultCwd, d) : key;
+        p = fs.stat(abs).then((st) => st.mtimeMs, () => null).then((mtime) => {
+          resolved.set(key, mtime);
+          pending.delete(key);
+          return mtime;
+        });
+        pending.set(key, p);
+      }
+      return p;
+    },
+  };
+}
+
+/* statCache：同一次 compileUnits 里各单元共用的依赖时间戳记忆（-MD 的 .d 含数百个共同的 SDK / 工具链头文件，每个只 stat 一次） */
+async function upToDate(object, fingerprint, cwd = process.cwd(), statCache = null) {
   const [st, fp, dep] = await Promise.all([
     fs.stat(object).catch(() => null),
     fs.readFile(`${object}.cmd`, 'utf8').catch(() => ''),
@@ -92,15 +232,44 @@ async function upToDate(object, fingerprint, cwd = process.cwd(), stat = (p) => 
   ]);
   if (!st || fp !== fingerprint || dep === null) return false;
   const deps = parseDepfile(dep);
-  const depStats = await Promise.all(deps.map((d) => stat(path.resolve(cwd, d))));
-  for (const ds of depStats) {
-    if (!ds || ds.mtimeMs > st.mtimeMs) return false;
+  const objMtime = st.mtimeMs;
+  if (!statCache) {
+    const depStats = await Promise.all(deps.map((d) => fs.stat(path.resolve(cwd, d)).catch(() => null)));
+    for (let i = 0; i < depStats.length; i++) {
+      const ds = depStats[i];
+      if (!ds || ds.mtimeMs > objMtime) return false;
+    }
+    return true;
+  }
+  const sameCwd = cwd === statCache.defaultCwd;
+  const { resolved } = statCache;
+  let waiting = null;
+  for (let i = 0; i < deps.length; i++) {
+    const d = deps[i];
+    const mtime = sameCwd ? resolved.get(d) : resolved.get(path.resolve(cwd, d));
+    if (mtime !== undefined) {
+      if (mtime === null || mtime > objMtime) return false;
+    } else {
+      const p = statCache.get(d, cwd);
+      if (typeof p === 'number' || p === null) {
+        if (p === null || p > objMtime) return false;
+      } else {
+        (waiting ??= []).push(p);
+      }
+    }
+  }
+  if (!waiting) return true;
+  const mtimes = await Promise.all(waiting);
+  for (let i = 0; i < mtimes.length; i++) {
+    const m = mtimes[i];
+    if (m === null || m > objMtime) return false;
   }
   return true;
 }
 
 /* 命令指纹：命令文本 + @参数文件内容 + 工作目录（GCC -g 把 cwd 写进目标文件：同一命令换了 cwd，旧目标文件不是这次的产物） */
-const fingerprintOf = (cmd, digests) => sha256([cmd.line, ...digests.map((d) => d.join('=')), `cwd=${path.resolve(cmd.cwd ?? process.cwd())}`].join('\n'));
+const fingerprintTail = (digests, cwd) => [...digests.map((d) => d.join('=')), `cwd=${path.resolve(cwd ?? process.cwd())}`].join('\n');
+const fingerprintOf = (cmd, digests) => sha256(`${cmd.line}\n${fingerprintTail(digests, cmd.cwd)}`);
 
 /** 单元在构建目录里是否已是这条命令（u.includes 渲染）的最新产物：与 compileUnits 的增量判定相同（命令指纹 + .d 依赖时间戳）。 */
 export async function unitUpToDate(props, u) {
@@ -125,14 +294,18 @@ export async function unitUpToDate(props, u) {
 export async function compileUnits(units, props, opts) {
   let compiled = 0; let restored = 0; let shared = 0;
   const { cache, units: progress = NO_UNITS } = opts;
-  const commands = units.map((u) => unitCommand(props, u));
+  const batch = createUnitCommandBatch(props);
+  const commands = units.map((u) => buildUnitCommand(props, u, batch));
+  const defaultCwd = commands[0]?.cwd ?? process.cwd();
   const digests = await responseFileDigests(commands.map((c) => c.line), commands[0]?.cwd);
-  const stats = new Map();
-  const stat = (p) => { if (!stats.has(p)) stats.set(p, fs.stat(p).catch(() => null)); return stats.get(p); };
+  const fpTail = fingerprintTail(digests, defaultCwd);
+  const statCache = createStatCache(defaultCwd);
   await pool(units.map((u, i) => async () => {
-    const fingerprint = fingerprintOf(commands[i], digests);
+    const cmd = commands[i];
+    const cmdCwd = cmd.cwd ?? process.cwd();
+    const fingerprint = cmdCwd === defaultCwd ? sha256(`${cmd.line}\n${fpTail}`) : fingerprintOf(cmd, digests);
     const name = u.name ?? path.basename(u.source);
-    if (await upToDate(u.object, fingerprint, commands[i].cwd, stat)) { progress.end(name, 'upToDate'); return; }
+    if (await upToDate(u.object, fingerprint, cmdCwd, statCache)) { progress.end(name, 'upToDate'); return; }
     await fs.mkdir(path.dirname(u.object), { recursive: true });
     const compile = async () => {
       /* 旧 .d 先删：之后读到的 .d 必然出自这次编译（不产 .d 的配方不入缓存，也不会被旧 .d 判成最新） */

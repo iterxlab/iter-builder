@@ -61,7 +61,28 @@ export function buildRecipeContext(props, opts = {}) {
 
 /** 命令里 @file 引用的响应文件及其内容摘要：编译选项可能藏在文件里（STM32 的 build_opt.h），命令文本不变也算变了。 */
 export async function responseFileDigests(lines, cwd = process.cwd()) {
-  const files = [...new Set(lines.join(' ').match(/@"?[^\s"]+/g) ?? [])].map((a) => a.replace(/^@"?/, ''));
+  const seen = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.includes('@')) continue;
+    let pos = 0;
+    while (true) {
+      const at = line.indexOf('@', pos);
+      if (at < 0) break;
+      let start = at + 1;
+      if (start < line.length && line.charCodeAt(start) === 34) start++; /* '"' */
+      let end = start;
+      while (end < line.length) {
+        const c = line.charCodeAt(end);
+        if (c === 34 || c <= 32 || (c >= 160 && /\s/.test(line[end]))) break;
+        end++;
+      }
+      if (end > start) seen.add(line.slice(start, end));
+      pos = end;
+    }
+  }
+  if (seen.size === 0) return [];
+  const files = [...seen];
   return Promise.all(files.map(async (file) => [file, sha256(await fs.readFile(path.resolve(cwd, file)).catch(() => ''))]));
 }
 
