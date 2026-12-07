@@ -192,28 +192,53 @@ async function getRootStore(cacheDir, rootReal) {
  *  各版本对引号里的反斜杠、反斜杠换行、未闭合引号的处理不同：遇到这些写法返回 null（无法确定），只认各版本一致的部分。
  *  按字节处理（latin1 与字节一一对应），改写时原样写回。
  * ------------------------------------------------------------------ */
-const SPACE = new Set([' ', '\t', '\n', '\r', '\f', '\v']);
+const isSpace = (cc) => cc === 32 || cc === 9 || cc === 10 || cc === 13 || cc === 12 || cc === 11;
 
 export function parseResponseFile(text) {
   const args = [];
+  const n = text.length;
   let i = 0;
-  while (i < text.length) {
-    while (i < text.length && SPACE.has(text[i])) i++;
-    if (i >= text.length) break;
-    let arg = ''; let sq = false; let dq = false;
-    for (; i < text.length; i++) {
-      const c = text[i];
-      if (SPACE.has(c) && !sq && !dq) break;
-      if (c === '\\') {
-        if (sq || dq || i + 1 >= text.length || text[i + 1] === '\n' || text[i + 1] === '\r') return null;
+  while (i < n) {
+    while (i < n && isSpace(text.charCodeAt(i))) i++;
+    if (i >= n) break;
+    let arg = '';
+    let segStart = i;
+    let sq = false;
+    let dq = false;
+    for (; i < n; i++) {
+      const cc = text.charCodeAt(i);
+      if (!sq && !dq && isSpace(cc)) break;
+      if (cc === 92) { // '\\'
+        if (sq || dq || i + 1 >= n) return null;
+        const next = text.charCodeAt(i + 1);
+        if (next === 10 || next === 13) return null;
+        if (i > segStart) arg += text.slice(segStart, i);
         arg += text[++i];
-      } else if (sq) { if (c === "'") sq = false; else arg += c; }
-      else if (dq) { if (c === '"') dq = false; else arg += c; }
-      else if (c === "'") sq = true;
-      else if (c === '"') dq = true;
-      else arg += c;
+        segStart = i + 1;
+      } else if (sq) {
+        if (cc === 39) {
+          if (i > segStart) arg += text.slice(segStart, i);
+          sq = false;
+          segStart = i + 1;
+        }
+      } else if (dq) {
+        if (cc === 34) {
+          if (i > segStart) arg += text.slice(segStart, i);
+          dq = false;
+          segStart = i + 1;
+        }
+      } else if (cc === 39) {
+        if (i > segStart) arg += text.slice(segStart, i);
+        sq = true;
+        segStart = i + 1;
+      } else if (cc === 34) {
+        if (i > segStart) arg += text.slice(segStart, i);
+        dq = true;
+        segStart = i + 1;
+      }
     }
     if (sq || dq) return null;
+    if (i > segStart) arg += text.slice(segStart, i);
     args.push(arg);
   }
   return args;
@@ -225,20 +250,32 @@ export function responseFileText(args) {
   return `${args.map((a) => (a === '' ? "''" : a.replace(/[\s'"\\]/g, (c) => `\\${c}`))).join(' ')}\n`;
 }
 
+/* 按 (file, size, mtimeMs, ctimeMs) 记忆已解析的 @参数文件（仍每次 stat 并登记 watch，确保 stale 核对语义不变） */
+const rspParsedCache = new Map();
+
 /* 参数树：{value} 或 {ref（原 @参数）, file, items}；按原顺序展开。读不到的 @file GCC 当普通参数——不去猜，返回 null */
 async function expandArgs(args, cwd, depth, watch) {
   const items = [];
-  for (const value of args) {
+  for (let idx = 0; idx < args.length; idx++) {
+    const value = args[idx];
     if (!value.startsWith('@') || value.length === 1) { items.push({ value }); continue; }
     if (depth >= 8) return null;
     const file = path.resolve(cwd, value.slice(1));
     const st = await statOf(file);
-    const bytes = st?.isFile() ? await fs.readFile(file).catch(() => null) : null;
-    if (!bytes) return null;
+    if (!st?.isFile()) return null;
     watch(file, st);
-    const text = bytes.toString('latin1');
-    if (nonAscii(text)) return null; // 非 ASCII 字节：GCC 按 ANSI 代码页理解其中的路径，这里对应不上
-    const parsed = parseResponseFile(text);
+    const stamp = stampOf(st);
+    const cached = rspParsedCache.get(file);
+    let parsed;
+    if (cached && cached.stamp === stamp) {
+      parsed = cached.parsed;
+    } else {
+      const bytes = await fs.readFile(file).catch(() => null);
+      if (!bytes) return null;
+      const text = bytes.toString('latin1');
+      parsed = nonAscii(text) ? null : parseResponseFile(text); // 非 ASCII 字节：GCC 按 ANSI 代码页理解其中的路径，这里对应不上
+      rspParsedCache.set(file, { stamp, parsed });
+    }
     const sub = parsed && await expandArgs(parsed, cwd, depth + 1, watch);
     if (!sub) return null;
     items.push({ ref: value, file, items: sub });
@@ -459,13 +496,45 @@ const readNames = (file) => fs.readFile(file).then((b) => ({ ok: true, names: in
 const namesIn = (file) => readNames(file).then((r) => r.names);
 const entriesOf = (dir) => fs.readdir(dir).then((names) => new Set(names.map(fold)), () => null);
 
+const shapeMemo = new Map();
 /* 查找名的形状：普通相对名（清单里的键）、开头若干个 .. 再接普通路径（逐段走）、其余（中间夹 ..）无法证明 */
 function shapeOf(n) {
-  const parts = n.replace(/\\/g, '/').split('/').filter((p) => p !== '' && p !== '.');
+  let hit = shapeMemo.get(n);
+  if (hit !== undefined) return hit;
+  const parts = (n.includes('\\') ? n.replace(/\\/g, '/') : n).split('/').filter((p) => p !== '' && p !== '.');
   const up = parts.findIndex((p) => p !== '..');
-  if (up < 0 || parts.slice(up).includes('..')) return null;
+  if (up < 0 || parts.slice(up).includes('..')) {
+    shapeMemo.set(n, null);
+    return null;
+  }
   const rest = parts.slice(up).join('/');
-  return up === 0 ? { key: fold(rest) } : { up, rest };
+  hit = up === 0 ? { key: fold(rest) } : { up, rest };
+  shapeMemo.set(n, hit);
+  return hit;
+}
+
+const gchMemo = new WeakMap();
+function hasGch(list) {
+  let hit = gchMemo.get(list);
+  if (hit !== undefined) return hit;
+  hit = false;
+  for (const f of list) {
+    if (f.endsWith('.gch') || f.includes('.gch/')) { hit = true; break; }
+  }
+  gchMemo.set(list, hit);
+  return hit;
+}
+
+const fixedLocs = new Map(); // 已解完的不可变目录位置（raw → {raw, real, fixed: true, exists, list, folded}），跨计划同步快路径
+
+function stripTrailingSep(s) {
+  let end = s.length;
+  while (end > 0) {
+    const cc = s.charCodeAt(end - 1);
+    if (cc !== 47 && cc !== 92) break;
+    end--;
+  }
+  return end === s.length ? s : s.slice(0, end);
 }
 
 /* ------------------------------------------------------------------ *
@@ -482,7 +551,7 @@ export async function searchPlan(cmd, opts = {}) {
   const roots = (await Promise.all(scope.roots.map(realOf))).filter(Boolean);
   const cacheDir = resolveCacheDir(scope, opts);
   const rootInfos = [...new Set(roots)].map((r) => {
-    const norm = normPath(r).replace(/[\\/]+$/, '');
+    const norm = stripTrailingSep(normPath(r));
     let storePromise = null;
     return {
       real: r,
@@ -500,11 +569,16 @@ export async function searchPlan(cmd, opts = {}) {
   const owners = new Map();
   const ownerRoot = (r) => {
     if (!r) return null;
-    if (!owners.has(r)) {
-      const k = normPath(r).replace(/[\\/]+$/, '') + path.sep;
-      owners.set(r, rootInfos.find((info) => k.startsWith(info.prefix)) ?? null);
+    let hit = owners.get(r);
+    if (hit === undefined) {
+      const k = stripTrailingSep(normPath(r)) + path.sep;
+      hit = null;
+      for (let i = 0; i < rootInfos.length; i++) {
+        if (k.startsWith(rootInfos[i].prefix)) { hit = rootInfos[i]; break; }
+      }
+      owners.set(r, hit);
     }
-    return owners.get(r);
+    return hit;
   };
   const fixed = (r) => Boolean(ownerRoot(r));
   const flushStores = async () => {
@@ -541,6 +615,8 @@ export async function searchPlan(cmd, opts = {}) {
     const mutableListings = new Map();
     const locations = new Map();
     const location = (raw) => {
+      const fast = fixedLocs.get(raw);
+      if (fast && ownerRoot(fast.real)) return fast;
       if (!locations.has(raw)) {
         locations.set(raw, (async () => {
           const r = await real(raw);
@@ -568,20 +644,30 @@ export async function searchPlan(cmd, opts = {}) {
               memo.set(raw, listDir(raw));
             }
           }
-          return { raw, real: r, fixed: isFixed, exists, list: await memo.get(raw) };
+          const loc = { raw, real: r, fixed: isFixed, exists, list: await memo.get(raw), folded: fold(raw) };
+          if (isFixed) fixedLocs.set(raw, loc);
+          return loc;
         })());
       }
       return locations.get(raw);
     };
     const chain = [];
     const seen = new Set();
-    for (const raw of [...info.dirs.map((d) => d.raw), ...builtin]) {
-      if (seen.has(fold(raw))) continue;
-      seen.add(fold(raw));
-      chain.push(location(raw));
-    }
-    const chainLocs = await Promise.all(chain);
-    if (chainLocs.some((l) => l.list === null)) return identity(cmd);
+    let hasPendingLoc = false;
+    const addChainDir = (raw) => {
+      const fast = fixedLocs.get(raw);
+      const key = fast ? fast.folded : fold(raw);
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (fast && ownerRoot(fast.real)) { chain.push(fast); return; }
+      const entry = location(raw);
+      if (typeof entry?.then === 'function') hasPendingLoc = true;
+      chain.push(entry);
+    };
+    for (let i = 0; i < info.dirs.length; i++) addChainDir(info.dirs[i].raw);
+    for (let i = 0; i < builtin.length; i++) addChainDir(builtin[i]);
+    const chainLocs = hasPendingLoc ? await Promise.all(chain) : chain;
+    for (let i = 0; i < chainLocs.length; i++) if (chainLocs[i].list === null) return identity(cmd);
 
     /* 含 .. 的名字：Windows 按字面规范化路径（Win32 的语义），POSIX 从目录的实际路径往上；之后逐段在一层清单里找，不逐个目录试打开 */
     /* 锚点 = 位置往上 up 层（同一位置、同一层数本计划内只算一次）；不可变锚点下的结论进程级记忆 */
@@ -740,20 +826,27 @@ export async function searchPlan(cmd, opts = {}) {
     /* 拿掉：命令里来自不可变目录、存在、没有任何闭包名字（含 .. 的按拼出的路径问）、也没有预编译头的目录 */
     const keys = [...names.keys()];
     const needed = (loc) => {
-      if (keys.some((k) => loc.list.has(k))) return true;
-      for (const f of loc.list) if (f.endsWith('.gch') || f.includes('.gch/')) return true;
+      const list = loc.list;
+      if (list.size > 0) {
+        for (let i = 0; i < keys.length; i++) if (list.has(keys[i])) return true;
+        if (hasGch(list)) return true;
+      }
       return dottedHolders.has(loc.raw);
     };
     const needs = new Map();
     let dropped = 0;
-    const byRaw = new Map(chainLocs.map((l) => [fold(l.raw), l]));
-    for (const d of info.dirs) {
-      const loc = byRaw.get(fold(d.raw));
+    const byRaw = new Map();
+    for (let i = 0; i < chainLocs.length; i++) byRaw.set(chainLocs[i].folded, chainLocs[i]);
+    for (let i = 0; i < info.dirs.length; i++) {
+      const d = info.dirs[i];
+      const fast = fixedLocs.get(d.raw);
+      const key = fast ? fast.folded : fold(d.raw);
+      const loc = byRaw.get(key);
       if (!loc.fixed || !loc.exists) continue; // 可变目录不动；不存在的留给 GCC 照常忽略（-Wmissing-include-dirs 等诊断不变）
-      const key = fold(loc.raw);
-      if (!needs.has(key)) needs.set(key, needed(loc));
-      if (needs.get(key)) continue;
-      for (const it of d.items) it.dropped = true;
+      let isNeeded = needs.get(key);
+      if (isNeeded === undefined) { isNeeded = needed(loc); needs.set(key, isNeeded); }
+      if (isNeeded) continue;
+      for (let j = 0; j < d.items.length; j++) d.items[j].dropped = true;
       dropped++;
     }
     if (!dropped) return identity(cmd);
