@@ -221,7 +221,7 @@ export const mcp2515 = {
     let canctrl = 0x87; let opmod = MODE.config;
     let readyAt = 0; let inReset = false; let badTiming = false; let waking = null; let deferred = false;
     let current = null; let busFreeAt = 0; let busWait = null;
-    const injected = [];
+    let injected = []; let injectedHead = 0;
     const sent = []; const received = []; let sentCount = 0; let receivedCount = 0; let dropped = 0; let overflows = 0; let ignored = 0; let unmodeled = 0;
     const rxInfo = [null, null];
     /* 每个 SPI 事务的状态 */
@@ -269,7 +269,7 @@ export const mcp2515 = {
       image.fill(0);
       unknown.clear(); for (const a of UNKNOWN_AT_RESET) unknown.add(a);
       canctrl = 0x87; opmod = MODE.config; deferred = false;
-      injected.length = 0; rxInfo[0] = null; rxInfo[1] = null;
+      injected.length = 0; injectedHead = 0; rxInfo[0] = null; rxInfo[1] = null;
       busFreeAt = io.nowUs();
       readyAt = io.nowUs() + OST_CYCLES * tosc;
       updatePins();
@@ -300,16 +300,24 @@ export const mcp2515 = {
     /* ---- 发送（第 3 节） ---- */
     function txFrame(n) {
       const b = REG.TXB[n];
-      const needed = [b + 1, b + 2, b + 5];
       const sidl = image[b + 2]; const ext = (sidl & 0x08) !== 0;
-      if (ext) needed.push(b + 3, b + 4);
       const dlcReg = image[b + 5]; const rtr = (dlcReg & 0x40) !== 0; const dlc = dlcReg & 0x0f;
-      const count = rtr ? 0 : Math.min(dlc, 8);
-      for (let i = 0; i < count; i++) needed.push(b + 6 + i);
-      if (needed.some((a) => unknown.has(a))) report('transmit buffer holds registers never written since reset (x values)', { buffer: n });
+      const count = rtr ? 0 : dlc < 8 ? dlc : 8;
+      if (unknown.size > 0) {
+        let missing = unknown.has(b + 1) || unknown.has(b + 2) || unknown.has(b + 5)
+          || (ext && (unknown.has(b + 3) || unknown.has(b + 4)));
+        if (!missing) {
+          for (let i = 0; i < count; i++) {
+            if (unknown.has(b + 6 + i)) { missing = true; break; }
+          }
+        }
+        if (missing) report('transmit buffer holds registers never written since reset (x values)', { buffer: n });
+      }
       const sid = (image[b + 1] << 3) | (sidl >> 5);
       const id = ext ? sid * 2 ** 18 + (sidl & 3) * 65536 + image[b + 3] * 256 + image[b + 4] : sid;
-      return { id, ext, rtr, dlc, data: Array.from(image.subarray(b + 6, b + 6 + count)), bitrate: null };
+      const data = new Array(count);
+      for (let i = 0; i < count; i++) data[i] = image[b + 6 + i];
+      return { id, ext, rtr, dlc, data, bitrate: null };
     }
     /* 优先级最高的待发缓冲：TXP 大者优先，同级缓冲号大的优先（3.2 节） */
     function nextTx() {
@@ -349,7 +357,7 @@ export const mcp2515 = {
         if (!badTiming) { badTiming = true; report('bit timing violates the datasheet section 5.5 rules; nothing is transmitted', { problems: timing.problems }); }
         return;
       }
-      const ext = injected[0] ?? null;
+      const ext = injectedHead < injected.length ? injected[injectedHead] : null;
       if (own === null && !ext) return;
       let frame; let kind; let buffer = null;
       if (own !== null) {
@@ -362,7 +370,13 @@ export const mcp2515 = {
           if (canctrl & OSM) image[b] = (image[b] & ~TXREQ) | ABTF;
         } else { frame = mine; kind = 'tx'; buffer = own; }
       }
-      if (!frame) { frame = injected.shift(); kind = 'rx'; }
+      if (!frame) {
+        frame = injected[injectedHead];
+        injected[injectedHead++] = undefined;
+        if (injectedHead === injected.length) { injected.length = 0; injectedHead = 0; }
+        else if (injectedHead >= 64 && injectedHead * 2 >= injected.length) { injected = injected.slice(injectedHead); injectedHead = 0; }
+        kind = 'rx';
+      }
       const bitUs = kind === 'rx' && frame.bitrate ? 1e6 / frame.bitrate : timing.bitUs;
       const { bits } = canFrameBits(frame);
       const endUs = now + bits * bitUs;
@@ -637,7 +651,7 @@ export const mcp2515 = {
           masks: [0, 1].map((n) => { const w = word(REG.RXM[n]); return { mask: n, sid: w.sid, eid: w.eid }; }),
           sent: sent.slice(), sentCount, lastSent: sent.at(-1) ?? null,
           received: received.slice(), receivedCount, lastReceived: received.at(-1) ?? null,
-          dropped, overflows, queued: injected.length,
+          dropped, overflows, queued: injected.length - injectedHead,
           canintf: image[REG.CANINTF], caninte: image[REG.CANINTE], intAsserted: pending() !== 0,
           eflg: image[REG.EFLG], tec: image[REG.TEC], rec: image[REG.REC],
           ignored, unmodeled,
@@ -645,7 +659,7 @@ export const mcp2515 = {
       },
       power(on) {
         if (on) { inReset = false; reset(); if (io.has('reset') && io.level('reset') === 0) inReset = true; return; }
-        busWait?.(); busWait = null; current?.cancel(); current = null; waking?.cancel(); waking = null; injected.length = 0; txn = null;
+        busWait?.(); busWait = null; current?.cancel(); current = null; waking?.cancel(); waking = null; injected.length = 0; injectedHead = 0; txn = null;
       },
       actions: {
         frame(args) {

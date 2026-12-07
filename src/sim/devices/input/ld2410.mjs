@@ -167,8 +167,9 @@ export const ld2410 = {
     /* OUT：LD2410B/C 的光感辅助开启时，有人还须光感条件成立；空闲电平按辅助配置第 3 字节 */
     const lightOk = () => { const [fn, threshold] = saved.aux; return !model.extras || fn === 0 || (fn === 1 ? scene.light < threshold : fn === 2 ? scene.light > threshold : true); };
     const outActive = () => presence && lightOk();
+    const hasOut = io.has('out');
     const outLevel = () => { const idle = model.extras ? saved.aux[2] : 0; return outActive() ? 1 - idle : idle; };
-    const driveOut = () => { if (io.has('out')) io.drive('out', outLevel()); };
+    const driveOut = () => { if (hasOut) io.drive('out', outLevel()); };
     const setPresence = (on) => {
       presence = on;
       driveOut();
@@ -187,17 +188,38 @@ export const ld2410 = {
       if (saved.noOneS === 0) expire();
       else holdCancel = later(saved.noOneS * 1e6, expire);
     };
-    const reported = () => held ?? { targetState: 0, movingCm: 0, movingEnergy: 0, stationaryCm: 0, stationaryEnergy: 0, detectionCm: 0 };
+    const NO_TARGET = { targetState: 0, movingCm: 0, movingEnergy: 0, stationaryCm: 0, stationaryEnergy: 0, detectionCm: 0 };
+    const reported = () => held ?? NO_TARGET;
 
-    const gateEnergies = (cm, energy) => Array.from({ length: GATES }, (_, gate) => (gate === gateOf(cm) ? energy : 0));
     const report = () => {
       const r = reported();
-      const basic = [r.targetState, ...le16(r.movingCm), r.movingEnergy, ...le16(r.stationaryCm), r.stationaryEnergy, ...le16(r.detectionCm)];
-      const extra = engineering
-        ? [MAX_GATE, MAX_GATE, ...gateEnergies(scene.movingCm, scene.movingEnergy), ...gateEnergies(scene.stationaryCm, scene.stationaryEnergy), ...(model.extras ? [scene.light, outActive() ? 1 : 0] : new Array(RESERVED_BYTES).fill(0))]
-        : [];
-      const data = [engineering ? 0x01 : 0x02, 0xaa, ...basic, ...extra, 0x55, 0x00];
-      wire([...DATA_HEAD, ...le16(data.length), ...data, ...DATA_TAIL]);
+      const extraLen = engineering ? 2 + GATES * 2 + (model.extras ? 2 : RESERVED_BYTES) : 0;
+      const dataLen = 13 + extraLen;
+      const out = new Uint8Array(10 + dataLen);
+      out[0] = DATA_HEAD[0]; out[1] = DATA_HEAD[1]; out[2] = DATA_HEAD[2]; out[3] = DATA_HEAD[3];
+      out[4] = dataLen & 0xff; out[5] = (dataLen >> 8) & 0xff;
+      out[6] = engineering ? 0x01 : 0x02; out[7] = 0xaa;
+      out[8] = r.targetState;
+      out[9] = r.movingCm & 0xff; out[10] = (r.movingCm >> 8) & 0xff;
+      out[11] = r.movingEnergy;
+      out[12] = r.stationaryCm & 0xff; out[13] = (r.stationaryCm >> 8) & 0xff;
+      out[14] = r.stationaryEnergy;
+      out[15] = r.detectionCm & 0xff; out[16] = (r.detectionCm >> 8) & 0xff;
+      let pos = 17;
+      if (engineering) {
+        out[pos++] = MAX_GATE; out[pos++] = MAX_GATE;
+        const mg = gateOf(scene.movingCm);
+        if (mg >= 0 && mg < GATES) out[pos + mg] = scene.movingEnergy;
+        pos += GATES;
+        const sg = gateOf(scene.stationaryCm);
+        if (sg >= 0 && sg < GATES) out[pos + sg] = scene.stationaryEnergy;
+        pos += GATES;
+        if (model.extras) { out[pos++] = scene.light; out[pos++] = outActive() ? 1 : 0; }
+        else pos += RESERVED_BYTES;
+      }
+      out[pos++] = 0x55; out[pos++] = 0x00;
+      out[pos++] = DATA_TAIL[0]; out[pos++] = DATA_TAIL[1]; out[pos++] = DATA_TAIL[2]; out[pos] = DATA_TAIL[3];
+      wire(out);
       frames++;
     };
     const tick = (k, startUs) => {

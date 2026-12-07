@@ -17,7 +17,13 @@ const W_TX_PAYLOAD = 0xa0, W_ACK_PAYLOAD = 0xa8, W_TX_PAYLOAD_NOACK = 0xb0;
 const FLUSH_TX = 0xe1, FLUSH_RX = 0xe2, REUSE_TX_PL = 0xe3, NOP = 0xff;
 const writesPayload = (cmd) => cmd === W_TX_PAYLOAD || cmd === W_TX_PAYLOAD_NOACK;
 const writesAck = (cmd) => cmd >= W_ACK_PAYLOAD && cmd <= W_ACK_PAYLOAD + 5;
-const hex = (bytes) => Buffer.from(bytes).toString('hex');
+const HEX_LOWER = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const hexSlice = (bytes, start, end) => {
+  let out = '';
+  for (let i = start; i < end; i++) out += HEX_LOWER[bytes[i] & 0xff];
+  return out;
+};
+const hex = (bytes) => hexSlice(bytes, 0, bytes.length);
 
 // Table 28 in register address order. Dynamic and read-only registers have zero write masks.
 const masks = [
@@ -49,19 +55,23 @@ export const nrf24l01 = {
   create(io) {
     let { ack, rpd } = io.params;
     const reg = new Uint8Array(0x1e);
-    const addresses = new Map([[0x0a, new Uint8Array(5)], [0x0b, new Uint8Array(5)], [TX_ADDR, new Uint8Array(5)]]);
+    const addr0 = new Uint8Array(5);
+    const addr1 = new Uint8Array(5);
+    const txAddr = new Uint8Array(5);
+    const addresses = new Map([[0x0a, addr0], [0x0b, addr1], [TX_ADDR, txAddr]]);
     const tx = [], rx = [], txFrames = [];
     let txCount = 0, txFailed = 0, rxCount = 0, unmodeled = 0, lastRxHex = '';
     let flags = 0, reuse = false, previousTx = null, cancelTx = null;
     let cmd = null, offset = 0, data = [];
     let readFrame;
+    const hasIrq = io.has('irq');
     const ceHigh = () => io.level('ce') === 1;
     const status = () => flags | ((rx[0]?.pipe ?? 7) << 1) | Number(tx.length === 3);
     const fifoStatus = () => (reuse ? 0x40 : 0) | (tx.length === 3 ? 0x20 : 0) | (tx.length ? 0 : 0x10)
       | (rx.length === 3 ? 2 : 0) | (rx.length ? 0 : 1);
     const irqLow = () => Boolean(flags & ~reg[CONFIG] & IRQ_FLAGS);
     function updateIrq() {
-      if (io.has('irq')) io.drive('irq', irqLow() ? 0 : 1);
+      if (hasIrq) io.drive('irq', irqLow() ? 0 : 1);
     }
     function stopTx() {
       cancelTx?.();
@@ -85,12 +95,9 @@ export const nrf24l01 = {
     }
 
     function pipeAddress(pipe, aw) {
-      if (pipe === 0) return hex(addresses.get(0x0a).subarray(0, aw));
-      if (pipe === 1) return hex(addresses.get(0x0b).subarray(0, aw));
-      const full = new Uint8Array(aw);
-      full[0] = reg[0x0a + pipe];
-      full.set(addresses.get(0x0b).subarray(1, aw), 1);
-      return hex(full);
+      if (pipe === 0) return hexSlice(addr0, 0, aw);
+      if (pipe === 1) return hexSlice(addr1, 0, aw);
+      return HEX_LOWER[reg[0x0a + pipe]] + hexSlice(addr1, 1, aw);
     }
     function deliverRx(pipe, bytes, { withAck = true } = {}) {
       if (rx.length === 3) return null;
@@ -137,7 +144,7 @@ export const nrf24l01 = {
       if (cancelTx || !pkt || pkt.pipe !== undefined || !ceHigh() || (reg[CONFIG] & 3) !== 2 || (flags & MAX_RT)) return;
       const autoAck = !pkt.noAck && Boolean(reg[EN_AA] & 1);
       const aw = 2 + reg[SETUP_AW];
-      const address = hex(addresses.get(TX_ADDR).subarray(0, aw));
+      const address = hexSlice(txAddr, 0, aw);
       const channel = reg[RF_CH];
       if (pkt !== previousTx) reg[OBSERVE_TX] &= 0xf0;
       previousTx = pkt;

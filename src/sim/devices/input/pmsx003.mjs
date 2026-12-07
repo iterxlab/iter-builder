@@ -67,10 +67,32 @@ const EXTRA = {
 };
 
 const be16 = (v) => [(v >> 8) & 0xff, v & 0xff];
-const sum16 = (bytes) => bytes.reduce((s, b) => s + b, 0) & 0xffff;
+const sum16 = (bytes) => {
+  let s = 0;
+  for (let i = 0; i < bytes.length; i++) s += bytes[i];
+  return s & 0xffff;
+};
 const withSum = (bytes) => [...bytes, ...be16(sum16(bytes))];
 const wordOf = (v, name) => (name === 'reserved' ? 0 : name === 'versionError' ? (v.version << 8) | v.error : name in EXTRA ? EXTRA[name].word(v[name]) : v[name]);
-const frameOf = (model, v) => withSum([...START, ...be16(2 * model.words.length + 2), ...model.words.flatMap((name) => be16(wordOf(v, name)))]);
+const frameOf = (model, v) => {
+  const words = model.words;
+  const nWords = words.length;
+  const lenField = nWords * 2 + 2;
+  const out = new Uint8Array(nWords * 2 + 6);
+  out[0] = 0x42; out[1] = 0x4d;
+  out[2] = (lenField >> 8) & 0xff; out[3] = lenField & 0xff;
+  let sum = out[0] + out[1] + out[2] + out[3];
+  let pos = 4;
+  for (let i = 0; i < nWords; i++) {
+    const w = wordOf(v, words[i]);
+    const hi = (w >> 8) & 0xff; const lo = w & 0xff;
+    out[pos++] = hi; out[pos++] = lo;
+    sum += hi + lo;
+  }
+  out[pos++] = (sum >> 8) & 0xff;
+  out[pos] = sum & 0xff;
+  return out;
+};
 const ackOf = (cmd, data) => withSum([...START, ...be16(ACK_LENGTH), cmd, data]);
 
 const paramsOf = (model) => ({
@@ -106,7 +128,8 @@ const pmsx003 = (type) => { const model = MODELS[type]; const PARAMS = paramsOf(
     const values = Object.fromEntries(Object.keys(PARAMS).filter((k) => k !== 'intervalMs').map((k) => [k, io.params[k]]));
     const intervalUs = io.params.intervalMs * 1000;
     let active = true; let slept = false; let setLow = false; let held = false;
-    let rx = []; let outbox = []; let sending = null; let stream = null; let t0 = 0; let k = 0;
+    let rx = []; let outbox = []; let outHead = 0; let sending = null; let stream = null; let t0 = 0; let k = 0;
+    const oneByte = [0];
     let frames = 0; let reads = 0; let ignored = 0; let unmodeled = 0;
     const timers = new Set();
 
@@ -118,7 +141,7 @@ const pmsx003 = (type) => { const model = MODELS[type]; const PARAMS = paramsOf(
       return cancel;
     };
     const wire = replyPort(io, BAUD, (byte) => receive(byte), later);
-    const halt = () => { for (const cancel of [...timers]) cancel(); wire.cancel(); sending = null; stream = null; outbox = []; rx = []; };
+    const halt = () => { for (const cancel of [...timers]) cancel(); wire.cancel(); sending = null; stream = null; outbox = []; outHead = 0; rx = []; };
 
     const pinLow = (key) => io.has(key) && io.level(key) === 0;
     const asleep = () => slept || setLow;
@@ -127,11 +150,18 @@ const pmsx003 = (type) => { const model = MODELS[type]; const PARAMS = paramsOf(
     /* 逐字节送出：每个字节占一个 8N1 字节时间 */
     const pump = () => {
       sending = null;
-      if (!outbox.length) return;
-      wire([outbox.shift()]);
+      const len = outbox.length;
+      if (outHead >= len) return;
+      oneByte[0] = outbox[outHead++];
+      if (outHead === len) { outbox.length = 0; outHead = 0; }
+      else if (outHead >= 64 && outHead * 2 >= len) { outbox = outbox.slice(outHead); outHead = 0; }
+      wire(oneByte);
       sending = later(BYTE_US, pump);
     };
-    const transmit = (bytes) => { outbox.push(...bytes); if (!sending) pump(); };
+    const transmit = (bytes) => {
+      for (let i = 0; i < bytes.length; i++) outbox.push(bytes[i]);
+      if (!sending) pump();
+    };
     const sendFrame = (source) => {
       frames++; io.mark();
       transmit(frameOf(model, values));
