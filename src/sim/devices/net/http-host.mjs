@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 虚拟局域网 TCP 收到的 HTTP/1.1 请求与电路声明的路由。
- * [OUTPUT]: 请求头、正文分帧、路由校验及最终应答。正文观测由路由显式开启。
+ * [OUTPUT]: 请求头、正文分帧（含共享增量 chunked 解码器 createChunkedDecoder）、路由校验及最终应答。正文观测由路由显式开启。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { STATUS_CODES } from 'node:http';
@@ -111,26 +111,32 @@ export function httpRequestHead(bytes) {
   return { ...request, chunked: coding === 'chunked', length, continue: expectation === '100-continue' && match[0].endsWith('HTTP/1.1') };
 }
 
-export function createHttpRequestBody(request) {
-  if (request.status) return () => ({ status: request.status });
-  if (request.chunked) {
-    /* 增量 O(N) 分块解码：只保留未消费尾段，避免每片 TCP 到达时整包 Buffer.concat 与从头重解 */
-    const parts = [];
-    let bodyLen = 0;
-    let rawTotal = 0;
-    let pending = EMPTY;
-    let inTrailer = false;
-    return (fragment) => {
-      rawTotal += fragment.length;
-      if (rawTotal > MAX_BODY) return { status: 413 };
-      pending = pending.length === 0 ? fragment : fragment.length === 0 ? pending : Buffer.concat([pending, fragment]);
+/* 增量 O(N) 分块解码器：服务端（限长 MAX_BODY）与虚拟客户端共用，只保留未消费尾段，避免每片到达整包拼接重解 */
+export function createChunkedDecoder({ maxBytes = Infinity } = {}) {
+  const parts = [];
+  let bodyLen = 0;
+  let rawTotal = 0;
+  let pending = EMPTY;
+  let inTrailer = false;
+  let done = false;
+  let malformed = false;
+  let overflow = false;
+
+  return {
+    push(fragment) {
+      if (done || malformed || overflow) return { done, malformed, overflow };
+      if (fragment.length) {
+        rawTotal += fragment.length;
+        if (rawTotal > maxBytes) { overflow = true; return { done: false, malformed: false, overflow: true }; }
+        pending = pending.length === 0 ? fragment : Buffer.concat([pending, fragment]);
+      }
       let at = 0;
       if (!inTrailer) {
         for (;;) {
           const eol = pending.indexOf('\r\n', at);
           if (eol < 0) break;
           const size = parseChunkSize(pending, at, eol);
-          if (size < 0) return { status: 400 };
+          if (size < 0) { malformed = true; return { done: false, malformed: true, overflow: false }; }
           const dataStart = eol + 2;
           if (size === 0) {
             at = dataStart;
@@ -138,7 +144,10 @@ export function createHttpRequestBody(request) {
             break;
           }
           if (size > pending.length - dataStart - 2) break;
-          if (pending[dataStart + size] !== 13 || pending[dataStart + size + 1] !== 10) return { status: 400 };
+          if (pending[dataStart + size] !== 13 || pending[dataStart + size + 1] !== 10) {
+            malformed = true;
+            return { done: false, malformed: true, overflow: false };
+          }
           parts.push(pending.subarray(dataStart, dataStart + size));
           bodyLen += size;
           at = dataStart + size + 2;
@@ -146,10 +155,26 @@ export function createHttpRequestBody(request) {
       }
       if (at > 0) pending = at === pending.length ? EMPTY : pending.subarray(at);
       if (inTrailer) {
-        const done = (pending.length >= 2 && pending[0] === 13 && pending[1] === 10) || pending.indexOf(HEADER_END) >= 0;
-        if (done) return { body: Buffer.concat(parts, bodyLen) };
+        if ((pending.length >= 2 && pending[0] === 13 && pending[1] === 10) || pending.indexOf(HEADER_END) >= 0) {
+          done = true;
+          pending = EMPTY;
+        }
       }
-      return null;
+      return { done, malformed, overflow };
+    },
+    body: () => (parts.length === 1 ? parts[0] : Buffer.concat(parts, bodyLen)),
+  };
+}
+
+export function createHttpRequestBody(request) {
+  if (request.status) return () => ({ status: request.status });
+  if (request.chunked) {
+    const decoder = createChunkedDecoder({ maxBytes: MAX_BODY });
+    return (fragment) => {
+      const state = decoder.push(fragment);
+      if (state.overflow) return { status: 413 };
+      if (state.malformed) return { status: 400 };
+      return state.done ? { body: decoder.body() } : null;
     };
   }
   const parts = [];

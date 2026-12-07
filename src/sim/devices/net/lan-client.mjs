@@ -8,8 +8,8 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { parseDuration } from '../../../device/monitor.mjs';
-import { decodeChunkedBody } from './http-host.mjs';
-import { ipBytes, ipText, ipv4Frame, mssOption, PROTO, TCP_FLAG, tcpPayload } from './packets.mjs';
+import { createChunkedDecoder } from './http-host.mjs';
+import { ipBytes, ipv4Frame, mssOption, PROTO, TCP_FLAG, tcpPayload } from './packets.mjs';
 import { createTcpSender } from './tcp-sender.mjs';
 
 /* 请求的缺省值：bodyLimit 只决定结果里留多少正文（bodyBytes 是已收正文未截短的长度），不影响传输 */
@@ -20,7 +20,9 @@ const EPHEMERAL_BASE = 49152;
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/; // RFC 9110 token：方法与头名
 const DURATION = /^\d+(\.\d+)?(ms|s|m)?$/;
-const HEADER_END = Buffer.from('\r\n\r\n');
+const HEADER_END = '\r\n\r\n';
+const EMPTY = Buffer.alloc(0);
+const ipEq = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 
 const isText = (v) => typeof v === 'string' && !/[\r\n]/.test(v);
 
@@ -71,29 +73,98 @@ function parseHead(head) {
   return { version: m[1], status: Number(m[2]), statusText: m[3] ?? '', headers: Object.fromEntries(headers) };
 }
 
-/* 已收到的字节 → 响应视图；complete：按 Content-Length / chunked 终止块判断正文已齐（都没有时要等对方关闭） */
-function responseOf(data, method) {
-  let offset = 0; let head; let end;
-  do {
-    end = data.indexOf(HEADER_END, offset);
-    if (end < 0) return null;
-    head = parseHead(data.subarray(offset, end));
-    if (!head || head.status === 101) return { malformed: true }; // protocol upgrades are not HTTP responses this client can consume
-    offset = end + 4;
-  } while (head.status >= 100 && head.status < 200);
-  const raw = data.subarray(offset);
-  const noBody = method === 'HEAD' || head.status === 204 || head.status === 304;
-  if (noBody) return { ...head, body: Buffer.alloc(0), complete: true };
-  if (head.headers['transfer-encoding'] !== undefined) {
-    if (head.headers['transfer-encoding'].toLowerCase() !== 'chunked') return { malformed: true };
-    const c = decodeChunkedBody(raw); return c.malformed ? c : { ...head, body: c.body, complete: c.done };
-  }
-  if (head.headers['content-length'] !== undefined) {
-    const value = head.headers['content-length']; const length = Number(value);
-    if (!/^\d+$/.test(value) || !Number.isSafeInteger(length)) return { malformed: true };
-    return { ...head, body: raw.subarray(0, length), complete: raw.length >= length };
-  }
-  return { ...head, body: raw, complete: false, closeDelimited: true };
+/* 增量 HTTP 响应累加器：响应头只解一次，正文按 chunked / Content-Length / close-delimited O(N) 累加 */
+function createResponseAccumulator(method) {
+  let headerBuf = EMPTY;
+  let head = null;
+  let mode = null; // 'none' | 'chunked' | 'length' | 'close'
+  let expected = 0;
+  let decoder = null;
+  const bodyParts = [];
+  let bodyLen = 0;
+  let complete = false;
+  let malformed = false;
+  let closeDelimited = false;
+
+  const pushBody = (chunk) => {
+    if (complete || malformed || !chunk.length) return;
+    if (mode === 'chunked') {
+      const state = decoder.push(chunk);
+      if (state.malformed) malformed = true;
+      else if (state.done) complete = true;
+    } else if (mode === 'length') {
+      const remaining = expected - bodyLen;
+      if (remaining > 0) {
+        const take = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        bodyParts.push(take);
+        bodyLen += take.length;
+      }
+      if (bodyLen >= expected) complete = true;
+    } else if (mode === 'close') {
+      bodyParts.push(chunk);
+      bodyLen += chunk.length;
+    }
+  };
+
+  return {
+    get complete() { return complete; },
+    get malformed() { return malformed; },
+    push(chunk) {
+      if (complete || malformed || !chunk.length) return;
+      if (head !== null) { pushBody(chunk); return; }
+      headerBuf = headerBuf.length === 0 ? chunk : Buffer.concat([headerBuf, chunk]);
+      let offset = 0;
+      for (;;) {
+        const end = headerBuf.indexOf(HEADER_END, offset);
+        if (end < 0) {
+          if (offset > 0) headerBuf = headerBuf.subarray(offset);
+          return;
+        }
+        const parsed = parseHead(headerBuf.subarray(offset, end));
+        if (!parsed || parsed.status === 101) { malformed = true; headerBuf = EMPTY; return; }
+        offset = end + 4;
+        if (parsed.status >= 100 && parsed.status < 200) continue;
+        head = parsed;
+        const raw = offset < headerBuf.length ? headerBuf.subarray(offset) : EMPTY;
+        headerBuf = EMPTY;
+        const noBody = method === 'HEAD' || head.status === 204 || head.status === 304;
+        if (noBody) { mode = 'none'; complete = true; return; }
+        if (head.headers['transfer-encoding'] !== undefined) {
+          if (head.headers['transfer-encoding'].toLowerCase() !== 'chunked') { malformed = true; return; }
+          mode = 'chunked';
+          decoder = createChunkedDecoder();
+          if (raw.length) pushBody(raw);
+          return;
+        }
+        if (head.headers['content-length'] !== undefined) {
+          const value = head.headers['content-length'];
+          const length = Number(value);
+          if (!/^\d+$/.test(value) || !Number.isSafeInteger(length)) { malformed = true; return; }
+          mode = 'length';
+          expected = length;
+          if (expected === 0) { complete = true; return; }
+          if (raw.length) pushBody(raw);
+          return;
+        }
+        mode = 'close';
+        closeDelimited = true;
+        if (raw.length) pushBody(raw);
+        return;
+      }
+    },
+    snapshot() {
+      if (malformed) return { malformed: true };
+      if (!head) return null;
+      const body = mode === 'none'
+        ? EMPTY
+        : mode === 'chunked'
+          ? decoder.body()
+          : (bodyParts.length === 1 ? bodyParts[0] : Buffer.concat(bodyParts, bodyLen));
+      return closeDelimited
+        ? { ...head, body, complete, closeDelimited: true }
+        : { ...head, body, complete };
+    },
+  };
 }
 
 export function createLanClient({ send, hostMac, address, nowUs, after, emit }) {
@@ -122,7 +193,7 @@ export function createLanClient({ send, hostMac, address, nowUs, after, emit }) 
   };
 
   /* 结局之后连接只剩收尾：对方的 FIN 照样确认，不再发数据 */
-  const abort = (c, outcome) => { c.state = 'closed'; c.tx?.stop(); settle(c, outcome, c.in.length ? responseOf(c.in, c.args.method) : null); };
+  const abort = (c, outcome) => { c.state = 'closed'; c.tx?.stop(); settle(c, outcome, c.rx.snapshot()); };
 
   return {
     /** 一次请求（刺激 / 运行中注入）：目标是 host（缺省 = station.ip）的 port。
@@ -145,7 +216,7 @@ export function createLanClient({ send, hostMac, address, nowUs, after, emit }) 
       const localPort = EPHEMERAL_BASE + (opened++ % (65536 - EPHEMERAL_BASE));
       const c = {
         args, record, localPort, port: args.port, dst: ipBytes(host), src: ipBytes(addressOf()), mac: null,
-        out: requestBytes(args, host, args.port), in: Buffer.alloc(0), iss: 1000 * opened, rcvNxt: 0, tx: null, state: 'resolving',
+        out: requestBytes(args, host, args.port), rx: createResponseAccumulator(args.method), iss: 1000 * opened, rcvNxt: 0, tx: null, state: 'resolving',
       };
       conns.set(localPort, c);
       /* 链路地址到手才发 SYN；解析期间到了 timeout 或断电同样有结局 */
@@ -168,7 +239,7 @@ export function createLanClient({ send, hostMac, address, nowUs, after, emit }) 
     /** 固件发来的 TCP 段：目的端口是客户端开的临时端口才归这里，返回 true；否则交还虚拟服务器 */
     onSegment(rx, seg, tcpBytes) {
       const c = conns.get(seg.dstPort);
-      if (!c || ipText(rx.ip.src) !== ipText(c.dst) || seg.srcPort !== c.port || ipText(rx.ip.dst) !== ipText(c.src)) return false;
+      if (!c || !ipEq(rx.ip.src, c.dst) || seg.srcPort !== c.port || !ipEq(rx.ip.dst, c.src)) return false;
       if (c.state === 'closed' || c.state === 'resolving') return true;
       if (seg.flags & TCP_FLAG.RST) { if (c.state === 'closing') { c.state = 'closed'; c.tx.stop(); } else abort(c, c.state === 'syn-sent' ? 'refused' : 'reset'); return true; }
       if (c.state === 'syn-sent') {
@@ -182,15 +253,15 @@ export function createLanClient({ send, hostMac, address, nowUs, after, emit }) 
       }
       if (seg.flags & TCP_FLAG.ACK) c.tx.onAck(seg.ack, tcpBytes.readUInt16BE(14));
       /* 按序的数据收下；乱序或重传的只重新确认当前位置 */
-      if (seg.data.length && seg.seq === c.rcvNxt) { c.rcvNxt += seg.data.length; c.in = Buffer.concat([c.in, seg.data]); }
+      if (seg.data.length && seg.seq === c.rcvNxt) { c.rcvNxt += seg.data.length; c.rx.push(seg.data); }
       const fin = Boolean(seg.flags & TCP_FLAG.FIN) && seg.seq + seg.data.length === c.rcvNxt;
       if (fin) c.rcvNxt += 1;
       if (seg.data.length || fin) segment(c, TCP_FLAG.ACK);
       if (c.state !== 'established') { if (c.tx.done()) { c.state = 'closed'; c.tx.stop(); } return true; }
       c.tx.pump();
-      const res = responseOf(c.in, c.args.method);
       /* 正文齐了（Content-Length / chunked 终止块）或对方关了：结局已定，我们这边也关；头都不成形就被关是 malformed */
-      if (fin || res?.complete || res?.malformed) {
+      if (fin || c.rx.complete || c.rx.malformed) {
+        const res = c.rx.snapshot();
         c.state = 'closing'; c.tx.close();
         settle(c, !res || res.malformed ? 'malformed' : res.complete || res.closeDelimited ? 'response' : 'incomplete', res);
       }
