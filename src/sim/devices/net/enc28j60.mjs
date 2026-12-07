@@ -193,7 +193,9 @@ export const enc28j60 = {
     let step = 0;
     let badMode = false;
 
-    const isResetHeld = () => io.has('rst') && io.level('rst') === 0;
+    const hasRst = io.has('rst');
+    const hasInt = io.has('int');
+    const isResetHeld = () => hasRst && io.level('rst') === 0;
     const effectiveLink = () => link && !(phcon1 & 0x0800) && !(econ2 & ECON2.PWRSV);
     const currentBank = () => econ1 & ECON1.BSEL;
     const currentEir = () => (eir & ~EIR.PKTIF) | (epktcnt > 0 ? EIR.PKTIF : 0);
@@ -201,7 +203,7 @@ export const enc28j60 = {
     const currentEstat = () => (estat & ~ESTAT.INT) | (isIntLow() ? ESTAT.INT : 0) | ESTAT.CLKRDY;
     const currentPhstat1 = () => 0x1800 | (llstat ? 0x0004 : 0);
     const currentPhstat2 = () => (effectiveLink() ? 0x0400 : 0) | ((phcon1 & 0x0100) ? 0x0200 : 0);
-    const updateInt = () => { if (io.has('int')) io.drive('int', isIntLow() ? 0 : 1); };
+    const updateInt = () => { if (hasInt) io.drive('int', isIntLow() ? 0 : 1); };
 
     function setLinkState(nextLink) {
       const prev = effectiveLink();
@@ -285,13 +287,26 @@ export const enc28j60 = {
 
     function passesFilter(frame) {
       if (erxfcon === 0) return true;
-      const dst = frame.subarray(0, 6);
-      const checks = [];
-      if (erxfcon & ERXFCON.UCEN) checks.push(dst.equals(mac));
-      if (erxfcon & ERXFCON.BCEN) checks.push(isBroadcastMac(dst));
-      if (erxfcon & ERXFCON.MCEN) checks.push(isMulticastMac(dst));
-      if (!checks.length) return true;
-      return (erxfcon & ERXFCON.ANDOR) ? checks.every(Boolean) : checks.some(Boolean);
+      const andMode = Boolean(erxfcon & ERXFCON.ANDOR);
+      let anyEnabled = false;
+      let anyHit = false;
+      if (erxfcon & ERXFCON.UCEN) {
+        anyEnabled = true;
+        const hit = frame[0] === mac[0] && frame[1] === mac[1] && frame[2] === mac[2]
+          && frame[3] === mac[3] && frame[4] === mac[4] && frame[5] === mac[5];
+        if (andMode) { if (!hit) return false; } else if (hit) anyHit = true;
+      }
+      if (erxfcon & ERXFCON.BCEN) {
+        anyEnabled = true;
+        const hit = isBroadcastMac(frame);
+        if (andMode) { if (!hit) return false; } else if (hit) anyHit = true;
+      }
+      if (erxfcon & ERXFCON.MCEN) {
+        anyEnabled = true;
+        const hit = isMulticastMac(frame);
+        if (andMode) { if (!hit) return false; } else if (hit) anyHit = true;
+      }
+      return !anyEnabled || andMode || anyHit;
     }
 
     function receiveFrame(frame) {
@@ -302,18 +317,16 @@ export const enc28j60 = {
 
       /* IEEE 802.3 最小帧长 60B + 4B CRC-32 FCS = 64B */
       const body = frame.length < 60 ? Buffer.concat([frame, Buffer.alloc(60 - frame.length)]) : frame;
-      const fcs = Buffer.alloc(4);
-      fcs.writeUInt32LE(ethernetCrc32(body), 0);
-      const wire = Buffer.concat([body, fcs]);
+      const wireLen = body.length + 4;
 
-      if (!(macon3 & 0x04) && mamxfl > 0 && wire.length > mamxfl) {
+      if (!(macon3 & 0x04) && mamxfl > 0 && wireLen > mamxfl) {
         rxDropped++;
         eir |= EIR.RXERIF;
         updateInt();
         return;
       }
 
-      const rawLen = 6 + wire.length;
+      const rawLen = 6 + wireLen;
       const totalLen = rawLen + (rawLen & 1); // NextPacketPtr 必须偶对齐（DS39662E §7.2.2）
       if (epktcnt >= 255 || totalLen > rxFreeSpace()) {
         rxDropped++;
@@ -322,19 +335,37 @@ export const enc28j60 = {
         return;
       }
 
+      const fcsVal = ethernetCrc32(body);
       const nextPtr = rxAdvance(erxwrpt, totalLen);
-      const dst = frame.subarray(0, 6);
-      const status = 0x0080 | (isBroadcastMac(dst) ? 0x0200 : isMulticastMac(dst) ? 0x0100 : 0);
-      const header = Buffer.from([
-        nextPtr & 0xff, (nextPtr >> 8) & 0x1f,
-        wire.length & 0xff, (wire.length >> 8) & 0xff,
-        status & 0xff, (status >> 8) & 0xff,
-      ]);
+      const status = 0x0080 | (isBroadcastMac(frame) ? 0x0200 : isMulticastMac(frame) ? 0x0100 : 0);
 
       let wp = erxwrpt;
-      const put = (b) => { ram[wp] = b; wp = rxAdvance(wp, 1); };
-      for (let i = 0; i < 6; i++) put(header[i]);
-      for (let i = 0; i < wire.length; i++) put(wire[i]);
+      const put = (b) => {
+        ram[wp] = b;
+        wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      };
+      put(nextPtr & 0xff);
+      put((nextPtr >> 8) & 0x1f);
+      put(wireLen & 0xff);
+      put((wireLen >> 8) & 0xff);
+      put(status & 0xff);
+      put((status >> 8) & 0xff);
+      if (erxnd >= erxst && wp >= erxst && wp <= erxnd) {
+        const first = Math.min(body.length, erxnd - wp + 1);
+        ram.set(body.subarray(0, first), wp);
+        wp = wp + first > erxnd ? erxst : wp + first;
+        if (first < body.length) {
+          const rest = body.length - first;
+          ram.set(body.subarray(first), wp);
+          wp = wp + rest > erxnd ? erxst : wp + rest;
+        }
+      } else {
+        for (let i = 0; i < body.length; i++) put(body[i]);
+      }
+      put(fcsVal & 0xff);
+      put((fcsVal >>> 8) & 0xff);
+      put((fcsVal >>> 16) & 0xff);
+      put((fcsVal >>> 24) & 0xff);
       if (rawLen & 1) put(0x00);
 
       erxwrpt = nextPtr;
@@ -348,21 +379,31 @@ export const enc28j60 = {
     const lan = createEthernetLan({ io, toDevice: receiveFrame, getLink: effectiveLink });
 
     /* ---------------- TX 发送与硬件 DMA（DS39662E §7.1 & §11） ---------------- */
+    const dmaScratch = new Uint8Array(RAM_SIZE + 1);
     function transmitPacket() {
       econ1 &= ~ECON1.TXRTS;
       if (econ1 & ECON1.TXRST) return;
       const len = (etxnd - etxst) & RAM_MASK;
-      const frame = Buffer.alloc(len);
-      for (let i = 0; i < len; i++) frame[i] = ram[(etxst + 1 + i) & RAM_MASK];
+      const frame = Buffer.allocUnsafe(len);
+      if (len > 0) {
+        const start = (etxst + 1) & RAM_MASK;
+        const first = Math.min(len, RAM_SIZE - start);
+        frame.set(ram.subarray(start, start + first), 0);
+        if (first < len) frame.set(ram.subarray(0, len - first), first);
+      }
 
       /* 写入 7 字节 Transmit Status Vector 到 ETXND + 1..7 */
       const totalBytes = len + 4;
-      const tsv = [
-        totalBytes & 0xff, (totalBytes >> 8) & 0xff,
-        0x80 | (len >= 6 && isBroadcastMac(frame) ? 0x02 : len >= 6 && isMulticastMac(frame) ? 0x01 : 0),
-        0x00, totalBytes & 0xff, (totalBytes >> 8) & 0xff, 0x00,
-      ];
-      for (let i = 0; i < 7; i++) ram[(etxnd + 1 + i) & RAM_MASK] = tsv[i];
+      const tsv0 = totalBytes & 0xff;
+      const tsv1 = (totalBytes >> 8) & 0xff;
+      const tsv2 = 0x80 | (len >= 6 && isBroadcastMac(frame) ? 0x02 : len >= 6 && isMulticastMac(frame) ? 0x01 : 0);
+      ram[(etxnd + 1) & RAM_MASK] = tsv0;
+      ram[(etxnd + 2) & RAM_MASK] = tsv1;
+      ram[(etxnd + 3) & RAM_MASK] = tsv2;
+      ram[(etxnd + 4) & RAM_MASK] = 0x00;
+      ram[(etxnd + 5) & RAM_MASK] = tsv0;
+      ram[(etxnd + 6) & RAM_MASK] = tsv1;
+      ram[(etxnd + 7) & RAM_MASK] = 0x00;
 
       eir |= EIR.TXIF;
       txPackets++;
@@ -378,26 +419,35 @@ export const enc28j60 = {
 
     function executeDma() {
       econ1 &= ~ECON1.DMAST;
-      const inRx = edmast >= erxst && edmast <= erxnd && rxRingSize() > 0;
-      const stepAddr = (p) => (inRx ? rxAdvance(p, 1) : ((p + 1) & RAM_MASK));
-      const bytes = [];
+      const inRx = edmast >= erxst && edmast <= erxnd && erxnd >= erxst;
       let cur = edmast;
-      for (let guard = 0; guard <= RAM_SIZE; guard++) {
-        bytes.push(ram[cur]);
-        if (cur === edmand) break;
-        cur = stepAddr(cur);
-      }
       if (econ1 & ECON1.CSUMEN) {
         let sum = 0;
-        for (let i = 0; i + 1 < bytes.length; i += 2) sum += (bytes[i] << 8) | bytes[i + 1];
-        if (bytes.length & 1) sum += bytes[bytes.length - 1] << 8;
+        let hi = -1;
+        for (let guard = 0; guard <= RAM_SIZE; guard++) {
+          const b = ram[cur];
+          if (hi < 0) hi = b;
+          else { sum += (hi << 8) | b; hi = -1; }
+          if (cur === edmand) break;
+          cur = inRx ? (cur === erxnd ? erxst : ((cur + 1) & RAM_MASK)) : ((cur + 1) & RAM_MASK);
+        }
+        if (hi >= 0) sum += hi << 8;
         while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
         edmacs = (~sum) & 0xffff;
       } else {
+        let count = 0;
+        for (let guard = 0; guard <= RAM_SIZE; guard++) {
+          dmaScratch[count++] = ram[cur];
+          if (cur === edmand) break;
+          cur = inRx ? (cur === erxnd ? erxst : ((cur + 1) & RAM_MASK)) : ((cur + 1) & RAM_MASK);
+        }
         let dst = edmadst;
-        for (const b of bytes) {
-          ram[dst] = b;
-          dst = (dst + 1) & RAM_MASK;
+        let off = 0;
+        while (off < count) {
+          const chunk = Math.min(count - off, RAM_SIZE - dst);
+          ram.set(dmaScratch.subarray(off, off + chunk), dst);
+          off += chunk;
+          dst = (dst + chunk) & RAM_MASK;
         }
         edmadst = dst;
       }
@@ -648,8 +698,24 @@ export const enc28j60 = {
         if (!on) io.mark();
       },
       byte(value, mode) {
-        if (isResetHeld()) return undefined;
+        if (hasRst && io.level('rst') === 0) return undefined;
         if (badMode) return 0xff;
+        if (op === 3) {
+          if (value === null) return 0x00;
+          ram[ewrpt] = value;
+          if (econ2 & ECON2.AUTOINC) ewrpt = (ewrpt + 1) & RAM_MASK;
+          step++;
+          return 0x00;
+        }
+        if (op === 1) {
+          const out = ram[erdpt];
+          if (value === null) return out;
+          if (econ2 & ECON2.AUTOINC) {
+            erdpt = erdpt === erxnd ? erxst : ((erdpt + 1) & RAM_MASK);
+          }
+          step++;
+          return out;
+        }
         if (cmd === null) {
           if (mode != null && mode !== 0) {
             unmodeled++;
@@ -678,19 +744,11 @@ export const enc28j60 = {
           }
           return 0x00;
         }
-        if (badMode) return 0xff;
         const out = next();
         if (value === null) return out;
         const bank = currentBank();
-        if (op === 1) {
-          if (econ2 & ECON2.AUTOINC) {
-            erdpt = erdpt === erxnd ? erxst : ((erdpt + 1) & RAM_MASK);
-          }
-        } else if (op === 2 && step === 0) {
+        if (op === 2 && step === 0) {
           writeReg(bank, arg, value);
-        } else if (op === 3) {
-          ram[ewrpt] = value;
-          if (econ2 & ECON2.AUTOINC) ewrpt = (ewrpt + 1) & RAM_MASK;
         } else if (op === 4 && step === 0) {
           bitFieldSet(bank, arg, value);
         } else if (op === 5 && step === 0) {
