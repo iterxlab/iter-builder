@@ -54,10 +54,14 @@ function replacePath(line, target, token) {
   return line.split(target).reduce((out, rest, i) => (i === 0 ? rest : out + (/^(["\s/\\=]|$)/.test(rest) ? token : target) + rest), '');
 }
 
-/* 路径是否在 root 之下（含相等）；Windows 不分大小写 */
-function inside(root, p) {
-  const rel = path.relative(fold(root), fold(p));
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+/* 路径是否在 root 之下（含相等）；Windows 不分大小写（预计算带分隔符前缀，免每次 path.relative） */
+function makeInside(root) {
+  const base = fold(root);
+  const prefix = base.endsWith(path.sep) ? base : base + path.sep;
+  return (p) => {
+    const fp = fold(p);
+    return fp === base || fp.startsWith(prefix);
+  };
 }
 
 /* ------------------------------------------------------------------ *
@@ -70,8 +74,8 @@ async function fileState(p) {
   return st?.isFile() ? st : null;
 }
 
-async function contentDigest(p) {
-  const st = await fileState(p);
+async function contentDigest(p, knownState = undefined) {
+  const st = knownState === undefined ? await fileState(p) : knownState;
   if (!st) return null;
   const stamp = `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
   const memo = digestMemo.get(p);
@@ -166,15 +170,47 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   const forms = [...new Set(sketchForms.filter((f) => f && f !== '.'))].sort((a, b) => b.length - a.length);
   const sketchAbs = sketchDir ? path.resolve(sketchDir) : null;
   const envText = GCC_ENV.filter((k) => env[k] !== undefined).map((k) => `${k}=${env[k]}`).join('\n');
-  const immutable = immutableRoots.filter(Boolean).map((r) => path.resolve(r));
+  const immutableChecks = immutableRoots.filter(Boolean).map((r) => makeInside(path.resolve(r)));
+  const inBuild = makeInside(build);
+  const inSketch = sketchAbs ? makeInside(sketchAbs) : null;
   const memo = new Map();
   const once = (k, fn) => { if (!memo.has(k)) memo.set(k, fn()); return memo.get(k); };
-  const digest = (abs) => once(`digest:${abs}`, () => contentDigest(abs));
+  /* 同一构建实例内共享的 stat 与内容摘要：已落定的条目同步读 Map，免 150 单元 × 350 头文件重复 stat 与 Promise.all */
+  const stateResolved = new Map();
+  const statePending = new Map();
+  const stateOf = (abs) => {
+    if (stateResolved.has(abs)) return Promise.resolve(stateResolved.get(abs));
+    let p = statePending.get(abs);
+    if (!p) {
+      p = fileState(abs).then((st) => {
+        stateResolved.set(abs, st);
+        statePending.delete(abs);
+        return st;
+      });
+      statePending.set(abs, p);
+    }
+    return p;
+  };
+  const digestResolved = new Map();
+  const digestPending = new Map();
+  const digest = (abs) => {
+    if (digestResolved.has(abs)) return Promise.resolve(digestResolved.get(abs));
+    let p = digestPending.get(abs);
+    if (!p) {
+      p = stateOf(abs).then((st) => contentDigest(abs, st)).then((sum) => {
+        digestResolved.set(abs, sum);
+        digestPending.delete(abs);
+        return sum;
+      });
+      digestPending.set(abs, p);
+    }
+    return p;
+  };
   const mutableMemo = new Map();
   const mutable = (abs) => {
     let hit = mutableMemo.get(abs);
     if (hit === undefined) {
-      hit = !immutable.some((r) => inside(r, abs));
+      hit = !immutableChecks.some((check) => check(abs));
       mutableMemo.set(abs, hit);
     }
     return hit;
@@ -186,8 +222,8 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   /* 依赖的绝对路径 ↔ 规范化路径（构建目录、sketch 目录之下的换占位符，其余原样） */
   const rel = (from, abs) => path.relative(from, abs).split(path.sep).join('/');
   const normDep = (abs) => {
-    if (inside(build, abs)) return `<BUILD>/${rel(build, abs)}`;
-    if (sketchAbs && inside(sketchAbs, abs)) return `<SKETCH>/${rel(sketchAbs, abs)}`;
+    if (inBuild(abs)) return `<BUILD>/${rel(build, abs)}`;
+    if (inSketch?.(abs)) return `<SKETCH>/${rel(sketchAbs, abs)}`;
     return abs;
   };
   const denormDep = (n) => {
@@ -288,7 +324,7 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
       `cwd=${fold(cwd) === fold(build) ? '<BUILD>' : '<CWD>'}`, `includes=${variable ? 'variable' : 'fixed'}`, ...responses, ...lists.sort(), envText].join('\n'));
   }
 
-  const lookups = createLookups({ mutable, normDir: normDep, digest });
+  const lookups = createLookups({ mutable, normDir: normDep, digest, digestResolved });
   const includeDirs = (cmd) => cmd.includeDirs.map((d) => path.resolve(cmd.cwd ?? process.cwd(), d));
 
   /**
@@ -341,7 +377,7 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   /** 进行中去重的身份：同一键下可变目录列表不同的两次编译互不等待（规范化后比较；设备版与仿真版的列表相同） */
   const variant = (cmd) => (cmd.includeDirs ? JSON.stringify(includeDirs(cmd).map(normDep)) : '');
 
-  return { key, resolution, sameResolution, appendInvariant, variant, normDep, denormDep, digest, mutable, inBuild: (abs) => inside(build, abs), since, build, sketchAbs, forms };
+  return { key, resolution, sameResolution, appendInvariant, variant, normDep, denormDep, digest, digestResolved, stateOf, stateResolved, mutable, inBuild, since, build, sketchAbs, forms };
 }
 
 /**
@@ -349,8 +385,13 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
  *   root：缓存根（<ITERB_HOME>/cache/objects）；其余同 commandKeyer。
  */
 export function createObjectCache({ root, ...scope }) {
-  const { key, resolution, sameResolution, variant, normDep, denormDep, digest, since, build, sketchAbs, forms } = commandKeyer(scope);
+  const { key, resolution, sameResolution, variant, normDep, denormDep, digest, digestResolved, stateOf, stateResolved, since, build, sketchAbs, forms } = commandKeyer(scope);
   const buildDir = scope.buildDir;
+  const ensuredDirs = new Set();
+  const ensureDir = (dir) => {
+    if (ensuredDirs.has(dir)) return null;
+    return fs.mkdir(dir, { recursive: true }).then(() => { ensuredDirs.add(dir); });
+  };
 
   /* 本次构建的上下文路径（Windows 非 ASCII 构建目录时命令里还有相对 cwd 的写法；找到相对写法时 cwd 一并算嵌入） */
   const context = (cmd) => ({
@@ -365,10 +406,28 @@ export function createObjectCache({ root, ...scope }) {
 
   async function matches(manifest, ctx) {
     for (const [kind, value] of Object.entries(manifest.context)) if (fold(ctx[kind]?.[0] ?? '') !== fold(value)) return null;
-    const abs = manifest.deps.map(([n]) => denormDep(n));
-    if (abs.some((p) => !p)) return null;
-    const now = await Promise.all(abs.map(digest));
-    return manifest.deps.every(([, d], i) => now[i] === d) ? abs : null;
+    const deps = manifest.deps;
+    const len = deps.length;
+    const abs = new Array(len);
+    let waiting = null;
+    for (let i = 0; i < len; i++) {
+      const p = denormDep(deps[i][0]);
+      if (!p) return null;
+      abs[i] = p;
+      const hit = digestResolved.get(p);
+      if (hit !== undefined) {
+        if (hit !== deps[i][1]) return null;
+      } else {
+        (waiting ??= []).push([i, digest(p)]);
+      }
+    }
+    if (waiting) {
+      const resolved = await Promise.all(waiting.map((w) => w[1]));
+      for (let j = 0; j < waiting.length; j++) {
+        if (resolved[j] !== deps[waiting[j][0]][1]) return null;
+      }
+    }
+    return abs;
   }
 
   /* 条目逐个核对（依赖摘要、嵌入上下文、include 解析事实），每个成立的条目交给 take；take 返回 true 即停 */
@@ -391,19 +450,23 @@ export function createObjectCache({ root, ...scope }) {
     return false;
   }
 
+  const escDep = (p) => (p.includes(' ') ? p.replace(/ /g, '\\ ') : p);
+
   /** 命中 → 目标文件复制到 unit.object（mtime 取现在）、写出本构建目录的 .d，返回 true；未命中返回 false。 */
   async function lookup(cmd, unit, precomputedKey = undefined) {
     return each(cmd, unit, async (entry, manifest, deps) => {
       const object = unit.object;
       const tmp = `${object}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-      await fs.mkdir(path.dirname(object), { recursive: true });
+      const dirP = ensureDir(path.dirname(object));
+      if (dirP) await dirP;
       const copied = await fs.copyFile(path.join(entry, 'object.o'), tmp).then(() => true, () => false);
       if (!copied || (await sha256File(tmp)) !== manifest.object) { await rmrf(tmp); return false; }
       const now = new Date();
       await fs.utimes(tmp, now, now);
-      await renameRetry(tmp, object);
-      const esc = (p) => p.replace(/ /g, '\\ ');
-      await fs.writeFile(object.replace(/\.o$/, '.d'), `${esc(object)}: ${deps.map(esc).join(' \\\n ')}\n`);
+      await Promise.all([
+        renameRetry(tmp, object),
+        fs.writeFile(object.replace(/\.o$/, '.d'), `${escDep(object)}: ${deps.map(escDep).join(' \\\n ')}\n`),
+      ]);
       return true;
     }, precomputedKey);
   }
@@ -421,15 +484,50 @@ export function createObjectCache({ root, ...scope }) {
     const k = await key(cmd, unit.source);
     if (!k) return false;
     const cwd = cmd.cwd ?? process.cwd();
-    const absDeps = deps.map((d) => path.resolve(cwd, d));
-    const states = await Promise.all(absDeps.map(fileState));
-    if (!states.every(storable)) return false;
+    const len = deps.length;
+    const absDeps = new Array(len);
+    let pendingStates = null;
+    for (let i = 0; i < len; i++) {
+      const abs = path.resolve(cwd, deps[i]);
+      absDeps[i] = abs;
+      const st = stateResolved.get(abs);
+      if (st !== undefined) {
+        if (!storable(st)) return false;
+      } else {
+        (pendingStates ??= []).push(stateOf(abs));
+      }
+    }
+    if (pendingStates) {
+      const states = await Promise.all(pendingStates);
+      for (let i = 0; i < states.length; i++) if (!storable(states[i])) return false;
+    }
+    const resolveDigests = async () => {
+      const out = new Array(len);
+      let waiting = null;
+      for (let i = 0; i < len; i++) {
+        const sum = digestResolved.get(absDeps[i]);
+        if (sum !== undefined) {
+          if (!sum) return null;
+          out[i] = sum;
+        } else {
+          (waiting ??= []).push([i, digest(absDeps[i])]);
+        }
+      }
+      if (waiting) {
+        const sums = await Promise.all(waiting.map((w) => w[1]));
+        for (let j = 0; j < waiting.length; j++) {
+          if (!sums[j]) return null;
+          out[waiting[j][0]] = sums[j];
+        }
+      }
+      return out;
+    };
     const [depDigests, bytes, resolve] = await Promise.all([
-      Promise.all(absDeps.map(digest)),
+      resolveDigests(),
       fs.readFile(unit.object),
       resolution(cmd, absDeps, { depfile: true }),
     ]);
-    if (depDigests.some((sum) => !sum)) return false;
+    if (!depDigests) return false;
     const entries = absDeps.map((abs, i) => [normDep(abs), depDigests[i]]);
     const manifest = { deps: entries, context: scanContext(bytes, context(cmd)), resolve, object: sha256(bytes) };
     const dir = entriesDir(k);
@@ -468,7 +566,7 @@ export function createObjectCache({ root, ...scope }) {
      * - 直接键不含源文件内容（ccache 直接模式里它在清单中核对）：设备版与仿真版暂存的 .ino.cpp 键相同、内容不同（#line 里是各自的绝对路径），
      *   所以登记身份 = 缓存根 + 直接键 + 源文件内容摘要，内容不同的单元互不等待。 */
     const source = path.resolve(cmd.cwd ?? process.cwd(), unit.source);
-    const sum = storable(await fileState(source)) ? await digest(source) : null;
+    const sum = storable(await stateOf(source)) ? await digest(source) : null;
     if (!sum) return (await restore()) ?? compile();
     return dedupe(inflight, `${root}\n${k}\n${sum}\n${variant(cmd)}`, { lookup: restore, work: compile, signal, what: `compile ${path.basename(unit.source)}`, owner, onWait });
   }

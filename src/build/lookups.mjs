@@ -18,37 +18,53 @@ import { hasIncludeQueries, includeLookups } from './directives.mjs';
 const isWin = process.platform === 'win32';
 const fold = (p) => (isWin ? p.toLowerCase() : p);
 
-/* 内容摘要 → 查找名：进程级记忆。摘要由调用方给（目标文件 / 发现缓存核对依赖时本就算过），同一内容只扫一遍；
+/* 内容摘要 → 查找名：进程级记忆（含进行中去重，避免多单元并发 store 时对同一批 SDK 头文件重复 readFile + sha256 + 扫描）。
+ * 摘要由调用方给（目标文件 / 发现缓存核对依赖时本就算过），同一内容只扫一遍；
  * 记忆前核对读到的字节就是这个摘要（读的瞬间文件被改了就不记、返回 null，调用方退回精确匹配） */
 const namesMemo = new Map();
+const namesPending = new Map();
 
-async function scanned(file, digest, memo, scan) {
+async function scanned(file, digest, memo, pending, scan) {
   const sum = await digest(file);
   if (!sum) return null;
-  if (!memo.has(sum)) {
-    const bytes = await fs.readFile(file).catch(() => null);
-    if (!bytes || sha256(bytes) !== sum) return null;
-    memo.set(sum, scan(bytes.toString('utf8')));
+  if (memo.has(sum)) return memo.get(sum);
+  let p = pending.get(sum);
+  if (!p) {
+    p = fs.readFile(file).catch(() => null).then((bytes) => {
+      if (!bytes || sha256(bytes) !== sum) return null;
+      const result = scan(bytes.toString('utf8'));
+      memo.set(sum, result);
+      return result;
+    }).finally(() => { pending.delete(sum); });
+    pending.set(sum, p);
   }
-  return memo.get(sum);
+  return p;
 }
 
-const namesOf = (file, digest) => scanned(file, digest, namesMemo, includeLookups);
+const namesOf = (file, digest) => scanned(file, digest, namesMemo, namesPending, includeLookups);
 
-/* 文件 → __has_include 查找：进程级记忆，按 stat（大小 + 修改时间 + 变更时间）核对，只读一遍文件（不另算内容摘要：一次构建的 .d 有数百个 SDK 头文件）；
+/* 文件 → __has_include 查找：进程级记忆（含进行中去重），按 stat（大小 + 修改时间 + 变更时间）核对，只读一遍文件（不另算内容摘要：一次构建的 .d 有数百个 SDK 头文件）；
  * 读的前后 stat 不一致（正被改写）或读不到时为 null，调用方按无法证明处理 */
 const hasMemo = new Map();
+const hasPending = new Map();
 const stampOf = (st) => (st?.isFile() ? `${st.size}:${st.mtimeMs}:${st.ctimeMs}` : null);
 async function hasIncludesOf(file) {
   const before = stampOf(await fs.stat(file).catch(() => null));
   if (!before) return null;
   const known = hasMemo.get(file);
   if (known?.stamp === before) return known.queries;
-  const bytes = await fs.readFile(file).catch(() => null);
-  if (!bytes || stampOf(await fs.stat(file).catch(() => null)) !== before) return null;
-  const queries = hasIncludeQueries(bytes.toString('utf8'));
-  hasMemo.set(file, { stamp: before, queries });
-  return queries;
+  const key = `${file}\0${before}`;
+  let p = hasPending.get(key);
+  if (!p) {
+    p = fs.readFile(file).catch(() => null).then(async (bytes) => {
+      if (!bytes || stampOf(await fs.stat(file).catch(() => null)) !== before) return null;
+      const queries = hasIncludeQueries(bytes.toString('utf8'));
+      hasMemo.set(file, { stamp: before, queries });
+      return queries;
+    }).finally(() => { hasPending.delete(key); });
+    hasPending.set(key, p);
+  }
+  return p;
 }
 
 /* 目录下全部文件的相对路径（/ 分隔，Windows 折叠大小写；含点文件，跟随目录链接）：编译器按 目录/名字 打开，名字可以带子目录 */
@@ -103,7 +119,7 @@ export function forcedIncludes(argv) {
  *   mutable：不在平台/工具/库存储版本目录里的路径（内容可能变）；normDir：目录的规范化写法（构建目录、sketch 目录换占位符），进事实；
  *   digest：文件内容摘要（sha256 hex，读不到为 null），查找名按它记忆。
  */
-export function createLookups({ mutable: isMutable, normDir, digest: contentDigest }) {
+export function createLookups({ mutable: isMutable, normDir, digest: contentDigest, digestResolved = null }) {
   /* 可变与否按路径记忆（判断要和每个不可变根做路径比较；核对条目时对数百个包含者所在目录反复问） */
   const verdicts = new Map();
   const mutable = (p) => { if (!verdicts.has(p)) verdicts.set(p, isMutable(p)); return verdicts.get(p); };
@@ -196,10 +212,28 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
   /** 打开过的文件 + 强制包含 → {names, digest}；有名字列不全的文件（宏算出的名字、读不到）时为 null。 */
   async function facts({ files, dirs, names: forced = [] }) {
     const all = new Set(forced);
-    const lists = await Promise.all(files.map((f) => namesOf(path.resolve(f), contentDigest)));
-    for (const names of lists) {
-      if (names === null) return null;
-      for (const n of names) all.add(n);
+    let waiting = null;
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const sum = digestResolved?.get(f);
+      if (sum !== undefined) {
+        if (!sum) return null;
+        if (namesMemo.has(sum)) {
+          const names = namesMemo.get(sum);
+          if (names === null) return null;
+          for (let j = 0; j < names.length; j++) all.add(names[j]);
+          continue;
+        }
+      }
+      (waiting ??= []).push(namesOf(path.resolve(f), contentDigest));
+    }
+    if (waiting) {
+      const lists = await Promise.all(waiting);
+      for (let i = 0; i < lists.length; i++) {
+        const names = lists[i];
+        if (names === null) return null;
+        for (let j = 0; j < names.length; j++) all.add(names[j]);
+      }
     }
     const names = [...all].sort();
     return { names, digest: await digest(names, dirs, files) };
