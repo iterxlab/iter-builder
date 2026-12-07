@@ -31,29 +31,76 @@ const violation = (text, section) => ({ violation: text, section });
 
 /* §2.2.3 剩余长度：每字节低 7 位，最高位是续位，最多 4 字节。未收全返回 null */
 function remainingLength(bytes, at) {
-  let value = 0; let multiplier = 1;
-  for (let i = 0; i < 4; i++) {
-    if (at + i >= bytes.length) return null;
-    const b = bytes[at + i];
-    value += (b & 0x7f) * multiplier;
-    if (!(b & 0x80)) return { value, bytes: i + 1 };
-    multiplier *= 128;
-  }
-  return { malformed: true };
+  const len = bytes.length;
+  if (at >= len) return null;
+  let b = bytes[at];
+  if (b < 0x80) return { value: b, bytes: 1 };
+  let value = b & 0x7f;
+  if (at + 1 >= len) return null;
+  b = bytes[at + 1];
+  value |= (b & 0x7f) << 7;
+  if (b < 0x80) return { value, bytes: 2 };
+  if (at + 2 >= len) return null;
+  b = bytes[at + 2];
+  value |= (b & 0x7f) << 14;
+  if (b < 0x80) return { value, bytes: 3 };
+  if (at + 3 >= len) return null;
+  b = bytes[at + 3];
+  if (b >= 0x80) return { malformed: true };
+  return { value: value | ((b & 0x7f) << 21), bytes: 4 };
+}
+
+function remainingLengthSize(n) {
+  if (n < 128) return 1;
+  if (n < 16384) return 2;
+  if (n < 2097152) return 3;
+  return 4;
+}
+
+function writeRemainingLength(buf, pos, n) {
+  do {
+    let b = n & 0x7f;
+    n >>>= 7;
+    if (n > 0) b |= 0x80;
+    buf[pos++] = b;
+  } while (n > 0);
+  return pos;
 }
 
 export function encodeLength(n) {
   if (!Number.isInteger(n) || n < 0 || n > MAX_REMAINING) throw new RangeError(`MQTT remaining length ${n} is outside 0..${MAX_REMAINING}`);
-  const out = [];
-  do { let b = n % 128; n = Math.floor(n / 128); if (n > 0) b |= 0x80; out.push(b); } while (n > 0);
-  return Buffer.from(out);
+  const out = Buffer.allocUnsafe(remainingLengthSize(n));
+  writeRemainingLength(out, 0, n);
+  return out;
 }
 
-const packet = (type, flags, body = Buffer.alloc(0)) => Buffer.concat([Buffer.from([(type << 4) | flags]), encodeLength(body.length), body]);
-const u16 = (n) => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; };
+const EMPTY_BUF = Buffer.alloc(0);
+
+function packet(type, flags, body = EMPTY_BUF) {
+  const bodyLen = body.length;
+  if (bodyLen > MAX_REMAINING) throw new RangeError(`MQTT remaining length ${bodyLen} is outside 0..${MAX_REMAINING}`);
+  const out = Buffer.allocUnsafe(1 + remainingLengthSize(bodyLen) + bodyLen);
+  out[0] = (type << 4) | flags;
+  const pos = writeRemainingLength(out, 1, bodyLen);
+  if (bodyLen) body.copy(out, pos);
+  return out;
+}
+
+const u16 = (n) => { const b = Buffer.allocUnsafe(2); b.writeUInt16BE(n, 0); return b; };
 /* §1.5.3 UTF-8 编码字符串：2 字节长度 + 字节 */
-export const utf8String = (s) => { const b = Buffer.from(s, 'utf8'); return Buffer.concat([u16(b.length), b]); };
-const binary = (b) => Buffer.concat([u16(b.length), b]);
+export function utf8String(s) {
+  const byteLen = Buffer.byteLength(s, 'utf8');
+  const out = Buffer.allocUnsafe(2 + byteLen);
+  out.writeUInt16BE(byteLen, 0);
+  out.write(s, 2, byteLen, 'utf8');
+  return out;
+}
+function binary(b) {
+  const out = Buffer.allocUnsafe(2 + b.length);
+  out.writeUInt16BE(b.length, 0);
+  b.copy(out, 2);
+  return out;
+}
 
 /* 可变头 / 载荷的顺序读取：越界即格式错误（报文声明的长度装不下它自己的字段） */
 function reader(body) {
@@ -64,11 +111,13 @@ function reader(body) {
     get left() { return body.length - at; },
     u8() { if (!need(1)) return 0; return body[at++]; },
     u16() { if (!need(2)) return 0; const v = body.readUInt16BE(at); at += 2; return v; },
-    bytes() { const n = this.u16(); if (!need(n)) return Buffer.alloc(0); const v = Buffer.from(body.subarray(at, at + n)); at += n; return v; },
+    bytes() { const n = this.u16(); if (!need(n)) return EMPTY_BUF; const v = Buffer.from(body.subarray(at, at + n)); at += n; return v; },
     /* §1.5.3：必须是格式正确的 UTF-8，且不含 U+0000（MQTT-1.5.3-1、MQTT-1.5.3-2） */
     string() {
-      const raw = this.bytes();
-      if (bad) return '';
+      const n = this.u16();
+      if (!need(n)) return '';
+      const raw = body.subarray(at, at + n);
+      at += n;
       if (!isUtf8(raw)) { bad = violation('a UTF-8 string field is not well-formed UTF-8', '§1.5.3'); return ''; }
       const text = raw.toString('utf8');
       if (text.includes('\u0000')) { bad = violation('a UTF-8 string field contains U+0000', '§1.5.3'); return ''; }
@@ -107,14 +156,24 @@ function decodePublish(flags, body) {
   const qos = (flags >> 1) & 3; const dup = Boolean(flags & 8); const retain = Boolean(flags & 1);
   if (qos === 3) return violation('PUBLISH QoS is 3', '§3.3.1.2');
   if (qos === 0 && dup) return violation('DUP is set on a QoS 0 PUBLISH', '§3.3.1.1');
-  const r = reader(body);
-  const topic = r.string();
-  const packetId = qos > 0 ? r.u16() : null;
-  if (r.problem) return r.problem;
+  if (body.length < 2) return violation('the packet is shorter than its fields', '§2.2.3');
+  const topicLen = body.readUInt16BE(0);
+  let at = 2 + topicLen;
+  if (at > body.length) return violation('the packet is shorter than its fields', '§2.2.3');
+  const rawTopic = body.subarray(2, at);
+  if (!isUtf8(rawTopic)) return violation('a UTF-8 string field is not well-formed UTF-8', '§1.5.3');
+  const topic = rawTopic.toString('utf8');
+  if (topic.includes('\u0000')) return violation('a UTF-8 string field contains U+0000', '§1.5.3');
+  let packetId = null;
+  if (qos > 0) {
+    if (at + 2 > body.length) return violation('the packet is shorter than its fields', '§2.2.3');
+    packetId = body.readUInt16BE(at);
+    at += 2;
+  }
   const p = topicNameProblem(topic);
   if (p) return violation(`Topic Name: ${p}`, '§3.3.2.1');
   if (packetId === 0) return violation('Packet Identifier is 0', '§2.3.1');
-  return { type: PACKET.PUBLISH, dup, qos, retain, topic, packetId, payload: r.rest() };
+  return { type: PACKET.PUBLISH, dup, qos, retain, topic, packetId, payload: Buffer.from(body.subarray(at)) };
 }
 
 function decodeSubscribe(body) {
@@ -181,15 +240,52 @@ export function decodePacket(bytes) {
 
 /* ---------------- 服务器发出的报文 ---------------- */
 /* §3.2：确认标志只有 Session Present（bit 0）；MQTT 3.1 的这一字节整个保留，必须为 0 */
-export const connack = (sessionPresent, returnCode) => packet(PACKET.CONNACK, 0, Buffer.from([sessionPresent ? 1 : 0, returnCode]));
-export const suback = (packetId, codes) => packet(PACKET.SUBACK, 0, Buffer.concat([u16(packetId), Buffer.from(codes)]));
-export const unsuback = (packetId) => packet(PACKET.UNSUBACK, 0, u16(packetId));
-export const pingresp = () => packet(PACKET.PINGRESP, 0);
+export function connack(sessionPresent, returnCode) {
+  const out = Buffer.allocUnsafe(4);
+  out[0] = PACKET.CONNACK << 4; out[1] = 2; out[2] = sessionPresent ? 1 : 0; out[3] = returnCode;
+  return out;
+}
+export function suback(packetId, codes) {
+  const bodyLen = 2 + codes.length;
+  const out = Buffer.allocUnsafe(1 + remainingLengthSize(bodyLen) + bodyLen);
+  out[0] = PACKET.SUBACK << 4;
+  let pos = writeRemainingLength(out, 1, bodyLen);
+  out.writeUInt16BE(packetId, pos); pos += 2;
+  for (let i = 0; i < codes.length; i++) out[pos++] = codes[i];
+  return out;
+}
+export function unsuback(packetId) {
+  const out = Buffer.allocUnsafe(4);
+  out[0] = PACKET.UNSUBACK << 4; out[1] = 2; out.writeUInt16BE(packetId, 2);
+  return out;
+}
+export function pingresp() {
+  const out = Buffer.allocUnsafe(2);
+  out[0] = PACKET.PINGRESP << 4; out[1] = 0;
+  return out;
+}
 /* PUBACK / PUBREC / PUBCOMP 标志 0000，PUBREL 0010（§3.6.1） */
-export const ackPacket = (type, packetId) => packet(type, RESERVED_FLAGS[type] ?? 0, u16(packetId));
+export function ackPacket(type, packetId) {
+  const out = Buffer.allocUnsafe(4);
+  out[0] = (type << 4) | (RESERVED_FLAGS[type] ?? 0); out[1] = 2; out.writeUInt16BE(packetId, 2);
+  return out;
+}
 export function publishPacket({ topic, payload, qos, retain, dup = false, packetId = null }) {
-  const head = Buffer.concat([utf8String(topic), ...(qos > 0 ? [u16(packetId)] : [])]);
-  return packet(PACKET.PUBLISH, (dup ? 8 : 0) | (qos << 1) | (retain ? 1 : 0), Buffer.concat([head, payload]));
+  const topicBytes = Buffer.byteLength(topic, 'utf8');
+  const payloadLen = payload.length;
+  const bodyLen = 2 + topicBytes + (qos > 0 ? 2 : 0) + payloadLen;
+  if (bodyLen > MAX_REMAINING) throw new RangeError(`MQTT remaining length ${bodyLen} is outside 0..${MAX_REMAINING}`);
+  const out = Buffer.allocUnsafe(1 + remainingLengthSize(bodyLen) + bodyLen);
+  out[0] = (PACKET.PUBLISH << 4) | (dup ? 8 : 0) | (qos << 1) | (retain ? 1 : 0);
+  let pos = writeRemainingLength(out, 1, bodyLen);
+  out.writeUInt16BE(topicBytes, pos); pos += 2;
+  out.write(topic, pos, topicBytes, 'utf8'); pos += topicBytes;
+  if (qos > 0) { out.writeUInt16BE(packetId, pos); pos += 2; }
+  if (payloadLen) {
+    if (Buffer.isBuffer(payload)) payload.copy(out, pos);
+    else out.set(payload, pos);
+  }
+  return out;
 }
 
 /* ---------------- 客户端发出的报文（对端模型与测试用） ---------------- */
@@ -224,17 +320,18 @@ export function decodeServerPacket(bytes) {
 /* 主题名：至少一个字符（MQTT-4.7.3-1），不含通配符（MQTT-3.3.2-2）；U+0000 已在字符串解码时拒绝 */
 export function topicNameProblem(name) {
   if (typeof name !== 'string' || name.length === 0) return 'a topic name must be at least one character long';
-  if (/[+#]/.test(name)) return 'a topic name must not contain wildcard characters';
-  if (Buffer.byteLength(name) > 65535) return 'a topic name is longer than 65535 bytes';
+  if (name.includes('+') || name.includes('#')) return 'a topic name must not contain wildcard characters';
+  if (name.length > 21845 && Buffer.byteLength(name) > 65535) return 'a topic name is longer than 65535 bytes';
   return null;
 }
 
 /* 主题过滤器：'#' 只能单独占最后一级（MQTT-4.7.1-2），'+' 必须占满一级（MQTT-4.7.1-3），至少一个字符（MQTT-4.7.3-1） */
 export function topicFilterProblem(filter) {
   if (typeof filter !== 'string' || filter.length === 0) return 'a topic filter must be at least one character long';
-  if (Buffer.byteLength(filter) > 65535) return 'a topic filter is longer than 65535 bytes';
+  if (filter.length > 21845 && Buffer.byteLength(filter) > 65535) return 'a topic filter is longer than 65535 bytes';
   const levels = filter.split('/');
-  for (const [i, level] of levels.entries()) {
+  for (let i = 0; i < levels.length; i++) {
+    const level = levels[i];
     if (level.includes('#') && (level !== '#' || i !== levels.length - 1)) return "'#' must occupy the last level on its own";
     if (level.includes('+') && level !== '+') return "'+' must occupy an entire level";
   }
@@ -243,12 +340,33 @@ export function topicFilterProblem(filter) {
 
 /* §4.7.1–4.7.2：'+' 匹配恰好一级（可以是空级），'#' 匹配父级本身与任意多级子级；以 '$' 开头的主题名不被首级通配符匹配（MQTT-4.7.2-1） */
 export function topicMatches(filter, name) {
-  if (name.startsWith('$') && (filter.startsWith('+') || filter.startsWith('#'))) return false;
-  const f = filter.split('/'); const n = name.split('/');
-  for (let i = 0; i < f.length; i++) {
-    if (f[i] === '#') return true;
-    if (i >= n.length) return false;
-    if (f[i] !== '+' && f[i] !== n[i]) return false;
+  const f0 = filter.charCodeAt(0);
+  if (name.charCodeAt(0) === 36 /* '$' */ && (f0 === 43 /* '+' */ || f0 === 35 /* '#' */)) return false;
+  if (filter === name) return true;
+  const flen = filter.length;
+  const nlen = name.length;
+  let fp = 0;
+  let np = 0;
+  let nDone = false;
+  for (;;) {
+    let fSlash = filter.indexOf('/', fp);
+    const fEnd = fSlash < 0 ? flen : fSlash;
+    const fSegLen = fEnd - fp;
+    if (fSegLen === 1 && filter.charCodeAt(fp) === 35 /* '#' */) return true;
+    if (nDone) return false;
+    let nSlash = name.indexOf('/', np);
+    const nEnd = nSlash < 0 ? nlen : nSlash;
+    if (!(fSegLen === 1 && filter.charCodeAt(fp) === 43 /* '+' */)) {
+      if (fSegLen !== nEnd - np) return false;
+      for (let k = 0; k < fSegLen; k++) {
+        if (filter.charCodeAt(fp + k) !== name.charCodeAt(np + k)) return false;
+      }
+    }
+    const fHasMore = fSlash >= 0;
+    const nHasMore = nSlash >= 0;
+    if (!fHasMore) return !nHasMore;
+    fp = fSlash + 1;
+    if (nHasMore) np = nSlash + 1;
+    else nDone = true;
   }
-  return f.length === n.length;
 }
