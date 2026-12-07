@@ -132,6 +132,8 @@ export const w5500 = {
     let rw = 0;
     let remaining = Infinity;
     let badMode = false;
+    let activeBuf = null;
+    let activeMask = 0;
 
     const makeSocket = (index) => ({
       index,
@@ -161,7 +163,9 @@ export const w5500 = {
     });
     const sockets = Array.from({ length: SOCKETS }, (_, i) => makeSocket(i));
 
-    const isResetHeld = () => io.has('rst') && io.level('rst') === 0;
+    const hasRst = io.has('rst');
+    const hasInt = io.has('int');
+    const isResetHeld = () => hasRst && io.level('rst') === 0;
     const phyPowerDown = () => (phyCtrl & 0x80) === 0 || ((phyCtrl & 0x40) !== 0 && ((phyCtrl >> 3) & 7) === 6);
     const effectiveLink = () => link && !phyPowerDown();
 
@@ -179,9 +183,16 @@ export const w5500 = {
       return (phyCtrl & 0xf8) | (dpx ? 0x04 : 0) | (spd ? 0x02 : 0) | 0x01;
     }
 
-    const computeSir = () => sockets.reduce((mask, s, i) => mask | ((s.ir & s.imr & 0x1f) ? (1 << i) : 0), 0);
+    const computeSir = () => {
+      let mask = 0;
+      for (let i = 0; i < SOCKETS; i++) {
+        const s = sockets[i];
+        if (s.ir & s.imr & 0x1f) mask |= 1 << i;
+      }
+      return mask;
+    };
     const isIntLow = () => Boolean((ir & imr & 0xf0) || (computeSir() & simr));
-    const updateInt = () => { if (io.has('int')) io.drive('int', isIntLow() ? 0 : 1); };
+    const updateInt = () => { if (hasInt) io.drive('int', isIntLow() ? 0 : 1); };
     const setSocketIr = (s, bit) => { s.ir |= bit; updateInt(); io.mark(); };
 
     const effectiveMac = () => (isZero(shar) ? FALLBACK_MAC : shar);
@@ -197,8 +208,10 @@ export const w5500 = {
       const room = rxFree(s);
       const count = Math.min(bytes.length, room);
       if (count <= 0) return 0;
-      const mask = cap - 1;
-      for (let i = 0; i < count; i++) s.rxBuf[(s.rxWr + i) & mask] = bytes[i];
+      const start = s.rxWr & (cap - 1);
+      const first = Math.min(count, cap - start);
+      s.rxBuf.set(bytes.subarray(0, first), start);
+      if (first < count) s.rxBuf.set(bytes.subarray(first, count), 0);
       s.rxWr = (s.rxWr + count) & 0xffff;
       return count;
     }
@@ -214,12 +227,12 @@ export const w5500 = {
       const t = s.tcp;
       if (!t || !effectiveLink()) return;
       const payload = tcpPayload({
-        src: Buffer.from(sipr), dst: t.peerIp, srcPort: t.localPort, dstPort: t.peerPort,
+        src: sipr, dst: t.peerIp, srcPort: t.localPort, dstPort: t.peerPort,
         seq: seq ?? (t.tx ? t.tx.nxt() : t.iss), ack: t.rcvNxt, flags, data,
         window: rxFree(s), ...extra,
       });
       lan.fromDevice(ipv4Frame({
-        dstMac: t.peerMac, srcMac: effectiveMac(), src: Buffer.from(sipr), dst: t.peerIp, proto: PROTO.TCP, payload,
+        dstMac: t.peerMac, srcMac: effectiveMac(), src: sipr, dst: t.peerIp, proto: PROTO.TCP, payload,
       }));
     }
 
@@ -470,11 +483,20 @@ export const w5500 = {
         case CR.SEND:
         case CR.SEND_MAC: {
           const len = txUsed(s);
-          const payload = Buffer.alloc(len);
           const cap = s.txBuf.length;
-          if (cap > 0) {
-            const mask = cap - 1;
-            for (let i = 0; i < len; i++) payload[i] = s.txBuf[(s.txRd + i) & mask];
+          const payload = cap > 0 ? Buffer.allocUnsafe(len) : Buffer.alloc(len);
+          if (cap > 0 && len > 0) {
+            const start = s.txRd & (cap - 1);
+            const first = Math.min(len, cap - start);
+            payload.set(s.txBuf.subarray(start, start + first), 0);
+            if (first < len) {
+              let off = first;
+              while (off < len) {
+                const chunk = Math.min(len - off, cap);
+                payload.set(s.txBuf.subarray(0, chunk), off);
+                off += chunk;
+              }
+            }
           }
           s.txRd = s.txWr;
           if (s.sr === SR.SOCK_ESTABLISHED || s.sr === SR.SOCK_CLOSE_WAIT) {
@@ -486,11 +508,10 @@ export const w5500 = {
             txBytes += len;
             txPackets++;
             setSocketIr(s, IR_BIT.SEND_OK);
-            const dstIp = Buffer.from(s.dipr);
-            const dstMac = isBroadcastIp(dstIp) ? BROADCAST_MAC : ETHERNET_HOST_MAC;
+            const dstMac = isBroadcastIp(s.dipr) ? BROADCAST_MAC : ETHERNET_HOST_MAC;
             const frame = ipv4Frame({
-              dstMac, srcMac: effectiveMac(), src: Buffer.from(sipr), dst: dstIp, proto: PROTO.UDP,
-              payload: udpPayload({ src: Buffer.from(sipr), dst: dstIp, srcPort: s.port, dstPort: s.dport, data: payload }),
+              dstMac, srcMac: effectiveMac(), src: sipr, dst: s.dipr, proto: PROTO.UDP,
+              payload: udpPayload({ src: sipr, dst: s.dipr, srcPort: s.port, dstPort: s.dport, data: payload }),
             });
             lan.fromDevice(frame);
           } else if (s.sr === SR.SOCK_MACRAW) {
@@ -703,6 +724,7 @@ export const w5500 = {
         clearSocketTcp(sockets[i]);
         sockets[i] = makeSocket(i);
       }
+      activeBuf = null;
       lan.dropAll('chip-reset');
       lan.resetStation();
       updateInt();
@@ -715,6 +737,7 @@ export const w5500 = {
       if (phase === 1) return 0x01;
       if (phase === 2) return 0x02;
       if (rw === 1) return 0x03;
+      if (activeBuf !== null) return activeBuf[addr & activeMask];
       return readBlock(bsb, addr, false);
     }
 
@@ -722,18 +745,34 @@ export const w5500 = {
       clock: { cpol: 'auto', cpha: 'cpol' },
       next,
       select(on) {
-        phase = 0; addr = 0; bsb = 0; rw = 0; remaining = Infinity; badMode = false;
+        phase = 0; addr = 0; bsb = 0; rw = 0; remaining = Infinity; badMode = false; activeBuf = null;
         if (!on) io.mark();
       },
       byte(value, mode) {
-        if (isResetHeld()) return undefined;
+        if (hasRst && io.level('rst') === 0) return undefined;
         if (badMode) return 0xff;
+        if (phase === 3) {
+          if (value === null) return rw === 1 ? 0x03 : (activeBuf !== null ? activeBuf[addr & activeMask] : readBlock(bsb, addr, false));
+          let out;
+          if (activeBuf !== null) {
+            if (rw === 1) { activeBuf[addr & activeMask] = value; out = 0x03; }
+            else { out = activeBuf[addr & activeMask]; }
+          } else if (rw === 1) {
+            writeBlock(bsb, addr, value);
+            out = 0x03;
+          } else {
+            out = readBlock(bsb, addr, true);
+          }
+          addr = (addr + 1) & 0xffff;
+          if (--remaining === 0) { phase = 0; addr = 0; activeBuf = null; }
+          return out;
+        }
         if (phase === 0 && mode != null && mode !== 0 && mode !== 3) {
           unmodeled++;
           badMode = true;
           return 0xff;
         }
-        const out = next();
+        const out = phase;
         if (value === null) return out;
         if (phase === 0) {
           addr = (value & 0xff) << 8;
@@ -741,18 +780,21 @@ export const w5500 = {
         } else if (phase === 1) {
           addr |= value & 0xff;
           phase = 2;
-        } else if (phase === 2) {
+        } else {
           bsb = (value >> 3) & 0x1f;
           rw = (value >> 2) & 0x01;
           const om = value & 0x03;
           remaining = om === 0 ? Infinity : 1 << (om - 1);
+          activeBuf = null;
+          if (bsb > 0 && (bsb & 3) !== 0) {
+            const kind = (bsb - 1) & 3;
+            if (kind === 1 || kind === 2) {
+              const s = sockets[(bsb - 1) >> 2];
+              const buf = kind === 1 ? s.txBuf : s.rxBuf;
+              if (buf.length > 0) { activeBuf = buf; activeMask = buf.length - 1; }
+            }
+          }
           phase = 3;
-        } else {
-          if (rw === 1) writeBlock(bsb, addr, value);
-          else readBlock(bsb, addr, true);
-          addr = (addr + 1) & 0xffff;
-          remaining -= 1;
-          if (remaining === 0) { phase = 0; addr = 0; }
         }
         return out;
       },
@@ -771,7 +813,7 @@ export const w5500 = {
           for (const s of sockets) clearSocketTcp(s);
           lan.dropAll('lan-down');
           lan.resetStation();
-          phase = 0; badMode = false;
+          phase = 0; badMode = false; activeBuf = null;
         } else {
           resetChip();
         }

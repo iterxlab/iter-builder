@@ -20,39 +20,55 @@ export const STATION_TCP = Object.freeze({ mss: 1460, window: 4 * 1460, portFirs
 const DEFAULT_MSS = 536;
 const DNS_PORT = 53;
 const macBytes = (text) => Buffer.from(text.split(':').map((h) => parseInt(h, 16)));
-const sameSubnet = (a, b, mask) => a.every((x, i) => (x & mask[i]) === (b[i] & mask[i]));
+const sameSubnet = (a, b, mask) => (
+  ((a[0] ^ b[0]) & mask[0]) === 0 &&
+  ((a[1] ^ b[1]) & mask[1]) === 0 &&
+  ((a[2] ^ b[2]) & mask[2]) === 0 &&
+  ((a[3] ^ b[3]) & mask[3]) === 0
+);
+const sameIp = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
 
 export function createStation({ send, after, nowUs }) {
-  let me = null; // {ip, mac, gateway, netmask, dns}（Buffer）
+  let me = null; // {ip, ipText, mac, gateway, netmask, dns}（Buffer）
   const arp = new Map(); const waiting = new Map(); // 下一跳 IP 文本 → MAC / 等着它的 IP 包
   const conns = new Map(); const listeners = new Map(); const udps = new Map(); const dnsPending = new Map(); const pings = new Map();
   let nextPort = STATION_TCP.portFirst; let iss = 1; let dnsId = 0; let pingSeq = 0;
   const ephemeral = () => {
     for (;;) {
       const p = nextPort; nextPort = nextPort + 1 >= STATION_TCP.portEnd ? STATION_TCP.portFirst : nextPort + 1;
-      if (![...conns.values()].some((c) => c.localPort === p) && !udps.has(p) && !listeners.has(p)) return p;
+      if (udps.has(p) || listeners.has(p)) continue;
+      let used = false;
+      for (const c of conns.values()) { if (c.localPort === p) { used = true; break; } }
+      if (!used) return p;
     }
   };
 
   /* ---------------- IP 层：下一跳（同网段直达，否则网关）先经 ARP 拿 MAC ---------------- */
   const ipOut = (dst, proto, payload) => {
     if (!me) return;
-    const hop = ipText(sameSubnet(dst, me.ip, me.netmask) ? dst : me.gateway);
-    const frame = (mac) => ipv4Frame({ dstMac: mac, srcMac: me.mac, src: me.ip, dst, proto, payload });
-    if (arp.has(hop)) { send(frame(arp.get(hop))); return; }
-    if (waiting.has(hop)) { waiting.get(hop).push(frame); return; }
+    const hopBuf = sameSubnet(dst, me.ip, me.netmask) ? dst : me.gateway;
+    const hop = ipText(hopBuf);
+    const mac = arp.get(hop);
+    if (mac) {
+      send(ipv4Frame({ dstMac: mac, srcMac: me.mac, src: me.ip, dst, proto, payload }));
+      return;
+    }
+    const frame = (resolvedMac) => ipv4Frame({ dstMac: resolvedMac, srcMac: me.mac, src: me.ip, dst, proto, payload });
+    const q = waiting.get(hop);
+    if (q) { q.push(frame); return; }
     /* 先排上这一包再问：虚拟局域网同步应答，ARP 应答可能在 send 返回前就到了 */
     waiting.set(hop, [frame]);
-    send(arpFrame({ op: 1, senderMac: me.mac, senderIp: me.ip, targetIp: ipBytes(hop) }));
+    send(arpFrame({ op: 1, senderMac: me.mac, senderIp: me.ip, targetIp: hopBuf }));
   };
   const onArp = (rx, frame) => {
     const sender = ipText(rx.arp.senderIp);
     if (rx.arp.op === 2 || (rx.arp.op === 1 && sender !== '0.0.0.0')) {
-      arp.set(sender, Buffer.from(arpSenderMac(frame)));
+      const resolvedMac = Buffer.from(arpSenderMac(frame));
+      arp.set(sender, resolvedMac);
       const queued = waiting.get(sender); waiting.delete(sender);
-      for (const f of queued ?? []) send(f(arp.get(sender)));
+      if (queued) for (let i = 0; i < queued.length; i++) send(queued[i](resolvedMac));
     }
-    if (rx.arp.op === 1 && ipText(rx.arp.targetIp) === ipText(me.ip)) {
+    if (rx.arp.op === 1 && sameIp(rx.arp.targetIp, me.ip)) {
       send(arpFrame({ op: 2, senderMac: me.mac, senderIp: me.ip, targetMac: Buffer.from(arpSenderMac(frame)), targetIp: Buffer.from(rx.arp.senderIp) }));
     }
   };
@@ -85,7 +101,13 @@ export function createStation({ send, after, nowUs }) {
   /* 已确认到 una：之前写入的数据交付完成的回调依次触发 */
   const settleAcks = (c) => {
     const una = c.tx.una();
-    while (c.marks.length && ((una - c.marks[0].end) | 0) >= 0) c.marks.shift().fn();
+    const marks = c.marks;
+    while (c.marksHead < marks.length && ((una - marks[c.marksHead].end) | 0) >= 0) {
+      const m = marks[c.marksHead];
+      marks[c.marksHead++] = undefined;
+      m.fn();
+    }
+    if (c.marksHead === marks.length) { marks.length = 0; c.marksHead = 0; }
   };
   const handle = (c) => ({
     write(bytes, onAcked) {
@@ -112,7 +134,7 @@ export function createStation({ send, after, nowUs }) {
       const l = listeners.get(seg.dstPort);
       if (l && (seg.flags & (TCP_FLAG.SYN | TCP_FLAG.ACK | TCP_FLAG.RST)) === TCP_FLAG.SYN) {
         const n = { key: keyOf(seg.dstPort, peer, seg.srcPort), ip: Buffer.from(rx.ip.src), port: seg.srcPort, localPort: seg.dstPort, iss: (iss++ * 1000) >>> 0, rcvNxt: (seg.seq + 1) >>> 0,
-          state: 'syn-received', peerMss: mssOption(tcp) ?? DEFAULT_MSS, tx: null, h: {}, marks: [], written: 0, closing: false, peerFin: false, accept: l };
+          state: 'syn-received', peerMss: mssOption(tcp) ?? DEFAULT_MSS, tx: null, h: {}, marks: [], marksHead: 0, written: 0, closing: false, peerFin: false, accept: l };
         conns.set(n.key, n);
         segment(n, TCP_FLAG.SYN | TCP_FLAG.ACK, undefined, n.iss, { mss: STATION_TCP.mss });
         return;
@@ -184,7 +206,7 @@ export function createStation({ send, after, nowUs }) {
       if (!me) return;
       const rx = parseFrame(frame);
       if (rx.type === ETH.ARP) { onArp(rx, frame); return; }
-      if (!rx.ip || ipText(rx.ip.dst) !== ipText(me.ip)) return;
+      if (!rx.ip || !sameIp(rx.ip.dst, me.ip)) return;
       if (rx.ip.proto === PROTO.TCP) onTcp(rx);
       else if (rx.ip.proto === PROTO.UDP) onUdp(rx);
       else if (rx.ip.proto === PROTO.ICMP) onIcmp(rx);
@@ -200,7 +222,7 @@ export function createStation({ send, after, nowUs }) {
     connect(ip, port, handlers) {
       if (!me) return null;
       const localPort = ephemeral();
-      const c = { key: keyOf(localPort, ip, port), ip: ipBytes(ip), port, localPort, iss: (iss++ * 1000) >>> 0, rcvNxt: 0, state: 'syn-sent', tx: null, h: handlers, marks: [], written: 0, closing: false, peerFin: false };
+      const c = { key: keyOf(localPort, ip, port), ip: ipBytes(ip), port, localPort, iss: (iss++ * 1000) >>> 0, rcvNxt: 0, state: 'syn-sent', tx: null, h: handlers, marks: [], marksHead: 0, written: 0, closing: false, peerFin: false };
       conns.set(c.key, c);
       segment(c, TCP_FLAG.SYN, undefined, c.iss, { mss: STATION_TCP.mss });
       return handle(c);
