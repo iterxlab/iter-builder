@@ -55,17 +55,24 @@ function bridgePlatform(series, tcpPort, coreHz, devices) {
   return `${lines.join('\n\n')}\n`;
 }
 
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const HEX_NIBBLE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_NIBBLE[48 + i] = i;
+for (let i = 0; i < 6; i++) { HEX_NIBBLE[65 + i] = 10 + i; HEX_NIBBLE[97 + i] = 10 + i; }
+
 async function writeScript({ renodeDir, work, series, clocks, tcpPort, devices, elf, gdb }) {
   const stock = await fs.readFile(path.join(renodeDir, series.repl), 'utf8');
-  await fs.writeFile(path.join(work, 'platform.repl'), renderPlatform(stock, series, clocks));
-  await fs.writeFile(path.join(work, 'bridge.repl'), bridgePlatform(series, tcpPort, clocks.coreHz, devices));
   const script = path.join(work, 'run.resc');
-  await fs.writeFile(script, [
-    `include ${at(BRIDGE_SOURCE)}`, 'mach create "iterb"', `machine LoadPlatformDescription ${at(path.join(work, 'platform.repl'))}`,
-    `machine LoadPlatformDescription ${at(path.join(work, 'bridge.repl'))}`, `sysbus LoadELF ${at(elf)}`,
-    /* 每条指令按一个核心周期计，NOP 延时循环才和虚拟时间一致 */
-    `cpu PerformanceInMips ${Math.max(1, Math.round(clocks.coreHz / 1e6))}`, ...(gdb ? [`machine StartGdbServer ${gdb}`] : []), 'start', '',
-  ].join('\n'));
+  await Promise.all([
+    fs.writeFile(path.join(work, 'platform.repl'), renderPlatform(stock, series, clocks)),
+    fs.writeFile(path.join(work, 'bridge.repl'), bridgePlatform(series, tcpPort, clocks.coreHz, devices)),
+    fs.writeFile(script, [
+      `include ${at(BRIDGE_SOURCE)}`, 'mach create "iterb"', `machine LoadPlatformDescription ${at(path.join(work, 'platform.repl'))}`,
+      `machine LoadPlatformDescription ${at(path.join(work, 'bridge.repl'))}`, `sysbus LoadELF ${at(elf)}`,
+      /* 每条指令按一个核心周期计，NOP 延时循环才和虚拟时间一致 */
+      `cpu PerformanceInMips ${Math.max(1, Math.round(clocks.coreHz / 1e6))}`, ...(gdb ? [`machine StartGdbServer ${gdb}`] : []), 'start', '',
+    ].join('\n')),
+  ]);
   return script;
 }
 
@@ -75,9 +82,15 @@ function openChannel(socket, onLine) {
   socket.setNoDelay(true);
   socket.setEncoding('latin1');
   socket.on('data', (chunk) => {
-    const lines = (partial + chunk).split('\n');
-    partial = lines.pop();
-    for (const line of lines) onLine(line);
+    const data = partial ? partial + chunk : chunk;
+    let pos = 0;
+    for (;;) {
+      const nl = data.indexOf('\n', pos);
+      if (nl < 0) break;
+      onLine(data.slice(pos, nl));
+      pos = nl + 1;
+    }
+    partial = pos < data.length ? data.slice(pos) : '';
   });
   socket.on('error', () => {});
 }
@@ -203,28 +216,43 @@ export function createPort({ series, state, adc, aliases }) {
 }
 
 /* 寄存器写入 → 每只脚的驱动事实；模型不处理内部上下拉，由这里算出来交给 McuPort。寄存器含义归系列数据 */
+const pinStateCode = (pin) => (pin.drives ? 4 : 0) | (pin.pull === null ? 0 : pin.pull + 1);
+
 function gpioTracker(series, port, state) {
-  const banks = new Map();
+  const portCount = series.ports.length;
+  const banks = new Array(portCount);
+  const pinNames = Array.from({ length: portCount }, (_, p) => Array.from({ length: 16 }, (__, n) => `P${series.ports[p]}${n}`));
+  const before = new Uint8Array(16);
   const bank = (p) => {
-    if (!banks.has(p)) banks.set(p, Array.from({ length: 16 }, () => ({ drives: false, pull: null, level: 0 })));
-    return banks.get(p);
+    let b = banks[p];
+    if (!b) {
+      b = Array.from({ length: 16 }, () => ({ drives: false, pull: null, level: 0 }));
+      banks[p] = b;
+    }
+    return b;
   };
-  const pinName = (p, n) => `P${series.ports[p]}${n}`;
-  const apply = (p, n, pin) => port.driver(pinName(p, n), pin.drives ? pin.level : null, pin.drives ? null : pin.pull);
+  const apply = (p, n, pin) => port.driver(pinNames[p][n], pin.drives ? pin.level : null, pin.drives ? null : pin.pull);
   return {
     register(address, value, companion) {
       const offset = address - series.gpioBase; const p = Math.floor(offset / series.gpioStep); const pins = bank(p);
-      const before = pins.map((pin) => `${pin.drives}|${pin.pull}`);
+      for (let n = 0; n < 16; n++) before[n] = pinStateCode(pins[n]);
       series.gpio.decode(pins, offset % series.gpioStep, value, companion);
-      pins.forEach((pin, n) => { if (before[n] !== `${pin.drives}|${pin.pull}`) apply(p, n, pin); });
-      for (const [register, mask] of series.gpio.filters?.(pins) ?? []) state.out.push(`F ${hex(series.gpioBase + p * series.gpioStep + register)} ${hex(mask)}`);
+      for (let n = 0; n < 16; n++) {
+        const pin = pins[n];
+        if (before[n] !== pinStateCode(pin)) apply(p, n, pin);
+      }
+      const filters = series.gpio.filters?.(pins);
+      if (filters) {
+        const base = series.gpioBase + p * series.gpioStep;
+        for (let i = 0; i < filters.length; i++) state.out.push(`F ${hex(base + filters[i][0])} ${hex(filters[i][1])}`);
+      }
     },
     edge(p, n, level) {
       const pin = bank(p)[n];
       pin.level = level;
       if (pin.drives) apply(p, n, pin);
     },
-    reset() { banks.clear(); },
+    reset() { banks.fill(undefined); },
   };
 }
 
@@ -249,12 +277,12 @@ export function i2cSession(port) {
     if (kind === 'A') { bus.start(); open.add(busIndexValue); return bus.connect(address, payload === 'W') ? '1' : '0'; }
     if (kind === 'W') return bus.write(parseInt(payload, 16)) ? '1' : '0';
     const count = Number(payload); let hex = '';
-    for (let i = 0; i < count; i++) hex += bus.read(i < count - 1).toString(16).padStart(2, '0');
+    for (let i = 0; i < count; i++) hex += HEX_BYTE[bus.read(i < count - 1) & 0xff];
     return hex;
   };
 }
 
-/* 把协议消息翻译成 McuPort 上的事实；返回值非空表示要回 D */
+/* 把协议消息翻译成 McuPort 上的事实；返回值非空表示要回 D。p 为完整切分数组 [op, virtualUs, ...args] */
 function createDispatcher({ series, port, state, tracker, adc }) {
   const i2c = i2cSession(port);
   const fromHex = (hex) => Buffer.from(hex, 'hex');
@@ -262,17 +290,26 @@ function createDispatcher({ series, port, state, tracker, adc }) {
    * 一帧接一帧在停止位结束时到达外设（world/bus.mjs 的约定）；桥不报固件的波特率与帧格式，帧长按本线的 byteUs（8N1） */
   const serial = (index, hex) => { port.uart[index].send(fromHex(hex)); state.activeUart = index; };
   return {
-    E: (p) => tracker.edge(Number(p[1]), Number(p[2]), Number(p[3])),
-    e: (p) => tracker.edge(Number(p[1]), Number(p[2]), Number(p[3])),
+    E: (p) => tracker.edge(Number(p[2]), Number(p[3]), Number(p[4])),
+    e: (p) => tracker.edge(Number(p[2]), Number(p[3]), Number(p[4])),
     P: (p) => {
-      const address = parseInt(p[1], 16); const value = parseInt(p[2], 16);
+      const address = parseInt(p[2], 16); const value = parseInt(p[3], 16);
       if (address === series.adc?.resolution?.address) adc.resolution(value);
-      else tracker.register(address, value, p[3] === undefined ? 0 : parseInt(p[3], 16));
+      else tracker.register(address, value, p[4] === undefined ? 0 : parseInt(p[4], 16));
     },
-    I: (p) => i2c(Number(p[1]), Number(p[2]), p[3], p[4]),
-    s: (p) => { const bus = port.spi[Number(p[1])]; for (const b of fromHex(p[2])) bus.transfer(b); },
-    U: (p) => serial(Number(p[1]), p[2]),
-    u: (p) => serial(Number(p[1]), p[2]),
+    I: (p) => i2c(Number(p[2]), Number(p[3]), p[4], p[5]),
+    s: (p) => {
+      const bus = port.spi[Number(p[2])];
+      const hex = p[3];
+      for (let i = 0, len = hex.length; i + 1 < len; i += 2) {
+        const hi = HEX_NIBBLE[hex.charCodeAt(i)];
+        const lo = HEX_NIBBLE[hex.charCodeAt(i + 1)];
+        if ((hi | lo) < 0) break;
+        bus.transfer((hi << 4) | lo);
+      }
+    },
+    U: (p) => serial(Number(p[2]), p[3]),
+    u: (p) => serial(Number(p[2]), p[3]),
     T: () => port.fireDue(),
     H: () => { state.helloed(); },
   };
@@ -286,7 +323,7 @@ async function driveRenode({ exe, renodeDir, series, clocks, elf, durationMs, on
   let serial = ''; let settle; const finished = new Promise((resolve) => { settle = resolve; });
   series.uarts.forEach((_, i) => {
     port.uart[i].onConsole((b) => { const s = String.fromCharCode(b); serial += s; onSerial?.(s); });
-    port.uart[i].feed = (b) => { state.out.push(`W ${i} ${b.toString(16).padStart(2, '0')}`); return true; };
+    port.uart[i].feed = (b) => { state.out.push(`W ${i} ${HEX_BYTE[b & 0xff]}`); return true; };
   });
   const tracker = gpioTracker(series, port, state);
   const world = attach?.(port);
@@ -310,7 +347,7 @@ async function driveRenode({ exe, renodeDir, series, clocks, elf, durationMs, on
     state.lastLine = performance.now();
     const parts = line.split(' '); const op = parts[0];
     state.virtualUs = Number(parts[1]);
-    const reply = dispatch[op]?.(parts.length > 1 ? parts.slice(1) : parts);
+    const reply = dispatch[op]?.(parts);
     if (!SYNC_OPS.has(op)) return;
     const lead = state.baseUs / 1000 + state.virtualUs / 1000 - (performance.now() - wallStart);
     if (realtime && op === 'T' && lead > 1) { setTimeout(() => flush(socket, reply), lead); return; }
@@ -323,7 +360,7 @@ async function driveRenode({ exe, renodeDir, series, clocks, elf, durationMs, on
     state.out.unshift(...quietFilters(series), ...watchMasks(series, port), `Y ${uartMask.toString(16)}`);
     adc.replay();
   };
-  state.console = (bytes) => { for (const b of bytes) state.out.push(`W ${state.activeUart} ${b.toString(16).padStart(2, '0')}`); };
+  state.console = (bytes) => { for (const b of bytes) state.out.push(`W ${state.activeUart} ${HEX_BYTE[b & 0xff]}`); };
   state.boot = () => {
     state.booting = (async () => {
       const devices = declaredDevices(port, series);
