@@ -112,15 +112,50 @@ async function verifyVirtual(ctx, target, board, dir, project) {
   return { ...cmp, writes: target.stats.pages, bytesWritten: target.stats.bytes, readbackRun: sim.error ? { error: sim.error } : { serial: sim.serial, pinChanges: sim.pins.length } };
 }
 
+const HEX_HI = new Uint8Array(256);
+const HEX_LO = new Uint8Array(256);
+const HEX_DIGITS = '0123456789ABCDEF';
+for (let i = 0; i < 256; i++) {
+  HEX_HI[i] = HEX_DIGITS.charCodeAt(i >> 4);
+  HEX_LO[i] = HEX_DIGITS.charCodeAt(i & 0x0f);
+}
+
 function toHex(flash) {
-  let end = flash.length; while (end > 0 && flash[end - 1] === 0xff) end--;
-  const lines = [];
+  let end = flash.length;
+  while (end > 0 && flash[end - 1] === 0xff) end--;
+  const dataLines = Math.ceil(end / 16);
+  const extLines = end > 0 ? Math.ceil(end / 0x10000) : 0;
+  /* 每条扩展线性地址行 16 字节（:02000004XXXXCC\n），每条数据行 12 + len*2 字节，EOF 行 12 字节 */
+  const buf = Buffer.allocUnsafe(extLines * 16 + dataLines * 12 + end * 2 + 12);
+  let p = 0;
+  const putByte = (b) => { buf[p++] = HEX_HI[b]; buf[p++] = HEX_LO[b]; };
   for (let a = 0; a < end; a += 16) {
-    if (a % 0x10000 === 0) { const u = a >>> 16; const r = Buffer.from([2, 0, 0, 4, u >> 8, u & 0xff]); lines.push(`:${Buffer.concat([r, Buffer.from([(0x100 - (r.reduce((x, y) => x + y, 0) & 0xff)) & 0xff])]).toString('hex')}`); }
-    const d = flash.subarray(a, Math.min(a + 16, end)); const r = Buffer.concat([Buffer.from([d.length, (a >> 8) & 0xff, a & 0xff, 0]), d]);
-    lines.push(`:${Buffer.concat([r, Buffer.from([(0x100 - (r.reduce((x, y) => x + y, 0) & 0xff)) & 0xff])]).toString('hex')}`);
+    if ((a & 0xffff) === 0) {
+      const u = a >>> 16;
+      const uHi = (u >> 8) & 0xff;
+      const uLo = u & 0xff;
+      const csum = (0x100 - ((6 + uHi + uLo) & 0xff)) & 0xff;
+      buf[p++] = 58; // ':'
+      putByte(2); putByte(0); putByte(0); putByte(4); putByte(uHi); putByte(uLo); putByte(csum);
+      buf[p++] = 10; // '\n'
+    }
+    const len = Math.min(16, end - a);
+    const aHi = (a >> 8) & 0xff;
+    const aLo = a & 0xff;
+    let sum = len + aHi + aLo;
+    buf[p++] = 58; // ':'
+    putByte(len); putByte(aHi); putByte(aLo); putByte(0);
+    for (let i = 0; i < len; i++) {
+      const b = flash[a + i];
+      sum += b;
+      putByte(b);
+    }
+    putByte((0x100 - (sum & 0xff)) & 0xff);
+    buf[p++] = 10; // '\n'
   }
-  return `${[...lines, ':00000001FF'].join('\n').toUpperCase()}\n`;
+  buf.write(':00000001FF\n', p, 'ascii');
+  p += 12;
+  return buf.toString('ascii', 0, p);
 }
 
 const SERIAL_TOOLS = ['serial-discovery', 'serial-monitor'];

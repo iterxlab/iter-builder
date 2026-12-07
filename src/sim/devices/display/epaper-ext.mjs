@@ -66,6 +66,7 @@ export const uc8151 = {
     let py = 0;
     let cancelBusy = null;
     let cachedFrame = null;
+    const frameBuf = new Uint8Array(width * height * 2);
 
     /* UC8151 BUSY_N 为低电平有效：0 = 忙，1 = 空闲 */
     const setBusy = (on) => {
@@ -75,25 +76,47 @@ export const uc8151 = {
 
     const buildFrame = () => {
       if (cachedFrame === null) {
-        const out = new Uint8Array(width * height * 2);
-        for (let y = 0; y < height; y++) {
-          const rowOff = y * xBytes;
-          for (let x = 0; x < width; x++) {
-            const idx = rowOff + (x >> 3);
-            const bit = 7 - (x & 7);
-            const b1 = (panelBw[idx] >> bit) & 1;
-            const b2 = (panelRed[idx] >> bit) & 1;
-            let word;
-            if (panelBwOnly) {
-              const isWhite = panelDdx0 ? b2 === 1 : b2 === 0;
-              word = isWhite ? COLOR.WHITE : COLOR.BLACK;
-            } else {
-              const isRed = panelDdx0 ? b2 === 0 : b2 === 1;
-              word = isRed ? COLOR.RED : b1 === 0 ? COLOR.BLACK : COLOR.WHITE;
+        const out = frameBuf;
+        let to = 0;
+        if (panelBwOnly) {
+          const whiteBit = panelDdx0 ? 1 : 0;
+          for (let y = 0; y < height; y++) {
+            const rowOff = y * xBytes;
+            for (let bx = 0; bx < xBytes; bx++) {
+              const b2 = panelRed[rowOff + bx];
+              const rem = width - (bx << 3);
+              const n = rem < 8 ? rem : 8;
+              for (let k = 0; k < n; k++) {
+                const v = ((b2 >> (7 - k)) & 1) === whiteBit ? 0xff : 0x00;
+                out[to++] = v;
+                out[to++] = v;
+              }
             }
-            const to = (y * width + x) * 2;
-            out[to] = word >> 8;
-            out[to + 1] = word & 0xff;
+          }
+        } else {
+          const redBit = panelDdx0 ? 0 : 1;
+          for (let y = 0; y < height; y++) {
+            const rowOff = y * xBytes;
+            for (let bx = 0; bx < xBytes; bx++) {
+              const idx = rowOff + bx;
+              const b1 = panelBw[idx];
+              const b2 = panelRed[idx];
+              const rem = width - (bx << 3);
+              const n = rem < 8 ? rem : 8;
+              for (let k = 0; k < n; k++) {
+                const bit = 7 - k;
+                if (((b2 >> bit) & 1) === redBit) {
+                  out[to++] = 0xf8;
+                  out[to++] = 0x00;
+                } else if (((b1 >> bit) & 1) === 0) {
+                  out[to++] = 0x00;
+                  out[to++] = 0x00;
+                } else {
+                  out[to++] = 0xff;
+                  out[to++] = 0xff;
+                }
+              }
+            }
           }
         }
         cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes: out });
@@ -274,6 +297,7 @@ export const jd79667 = {
     let ptr = 0;
     let cancelBusy = null;
     let cachedFrame = null;
+    const frameBuf = new Uint8Array(width * height * 2);
 
     /* JD79667 BUSY_N 低电平有效：0 = 忙，1 = 空闲 */
     const setBusy = (on) => {
@@ -283,16 +307,19 @@ export const jd79667 = {
 
     const buildFrame = () => {
       if (cachedFrame === null) {
-        const out = new Uint8Array(width * height * 2);
+        const out = frameBuf;
+        let to = 0;
         for (let y = 0; y < height; y++) {
           const rowOff = y * xBytes;
-          for (let x = 0; x < width; x++) {
-            const packed = panel[rowOff + (x >> 2)];
-            const shift = (3 - (x & 3)) * 2;
-            const word = PALETTE_4[(packed >> shift) & 3];
-            const to = (y * width + x) * 2;
-            out[to] = word >> 8;
-            out[to + 1] = word & 0xff;
+          for (let bx = 0; bx < xBytes; bx++) {
+            const packed = panel[rowOff + bx];
+            const rem = width - (bx << 2);
+            const n = rem < 4 ? rem : 4;
+            for (let k = 0; k < n; k++) {
+              const word = PALETTE_4[(packed >> (6 - (k << 1))) & 3];
+              out[to++] = word >> 8;
+              out[to++] = word & 0xff;
+            }
           }
         }
         cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes: out });

@@ -311,7 +311,7 @@ export function createEthernetLan({ io, toDevice, getLink }) {
       s.app.data(data);
       return;
     }
-    s.first = Buffer.concat([s.first, data]);
+    s.first = s.first.length ? Buffer.concat([s.first, data]) : data;
     const hello = tlsClientHello(s.first);
     if (hello) {
       if (!hello.complete) return;
@@ -369,7 +369,7 @@ export function createEthernetLan({ io, toDevice, getLink }) {
     s.acked = false;
     if (seg.data.length && seg.seq === s.rcvNxt && !s.peerFin) {
       s.rcvNxt = (s.rcvNxt + seg.data.length) >>> 0;
-      onData(s, Buffer.from(seg.data));
+      onData(s, seg.data);
     }
     if (!streams.has(s.key)) return;
     const fin = Boolean(seg.flags & TCP_FLAG.FIN) && ((seg.seq + seg.data.length) >>> 0) === s.rcvNxt && !s.peerFin;

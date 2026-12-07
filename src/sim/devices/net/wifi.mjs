@@ -171,7 +171,7 @@ export const wifiAp = {
     const onData = (s, data) => {
       if (s.app) { s.app.data(data); return; }
       if (s.readBody) { onHttpBody(s, data); return; }
-      s.first = Buffer.concat([s.first, data]);
+      s.first = s.first.length ? Buffer.concat([s.first, data]) : data;
       const hello = tlsClientHello(s.first);
       if (hello) {
         if (!hello.complete) return;
@@ -223,7 +223,7 @@ export const wifiAp = {
       if (s.state !== 'established') return;
       s.acked = false;
       /* 按序的数据收下；重传的旧段只重新确认当前位置（重传的请求不会被应答两次） */
-      if (seg.data.length && seg.seq === s.rcvNxt && !s.peerFin) { s.rcvNxt = (s.rcvNxt + seg.data.length) >>> 0; onData(s, Buffer.from(seg.data)); }
+      if (seg.data.length && seg.seq === s.rcvNxt && !s.peerFin) { s.rcvNxt = (s.rcvNxt + seg.data.length) >>> 0; onData(s, seg.data); }
       if (!streams.has(s.key)) return;
       const fin = Boolean(seg.flags & TCP_FLAG.FIN) && ((seg.seq + seg.data.length) >>> 0) === s.rcvNxt && !s.peerFin;
       if (fin) { s.peerFin = true; s.rcvNxt = (s.rcvNxt + 1) >>> 0; }
