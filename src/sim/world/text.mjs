@@ -12,45 +12,73 @@
 
 const RECENT = 64;
 
-/* 文字段的框：锚点不同纵向范围不同（GFX 经典字体左上角；GFX 自定义字体与 U8g2 基线；U8g2 还可以顶/底/中） */
-function boxOf(run) {
+/* 文字段的框上沿：锚点不同纵向范围不同（GFX 经典字体左上角；GFX 自定义字体与 U8g2 基线；U8g2 还可以顶/底/中） */
+function topOf(run) {
   const h = run.height;
-  let top;
   switch (run.anchor) {
-    case 'top-left': top = run.y; break;
-    case 'top': top = run.y + 1; break;
-    case 'baseline': top = run.y - (run.ascent ?? h); break;
-    case 'bottom': top = run.y - h; break;
-    case 'center': top = run.y - h / 2; break;
-    default: top = run.y; break;
+    case 'top-left': return run.y;
+    case 'top': return run.y + 1;
+    case 'baseline': return run.y - (run.ascent ?? h);
+    case 'bottom': return run.y - h;
+    case 'center': return run.y - h / 2;
+    default: return run.y;
   }
-  return { x0: run.x, x1: run.x + run.width, y0: top, y1: top + h };
 }
-const overlaps = (a, b) => a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
 
 /* 阅读顺序：先按行（框的上沿）再按 x；同一行的段之间留一个空格 */
 function joined(runs) {
-  const sorted = [...runs].sort((a, b) => boxOf(a).y0 - boxOf(b).y0 || a.x - b.x);
+  if (!runs.length) return '';
+  if (runs.length === 1) return runs[0].text;
+  const sorted = [...runs].sort((a, b) => topOf(a) - topOf(b) || a.x - b.x);
   const lines = [];
-  for (const run of sorted) {
-    const line = lines.at(-1);
-    if (line && Math.abs(boxOf(line[0]).y0 - boxOf(run).y0) < Math.max(1, run.height / 2)) line.push(run); else lines.push([run]);
+  let curLine = [sorted[0].text];
+  let curTop = topOf(sorted[0]);
+  for (let i = 1; i < sorted.length; i++) {
+    const run = sorted[i];
+    const y0 = topOf(run);
+    if (Math.abs(curTop - y0) < Math.max(1, run.height / 2)) {
+      curLine.push(run.text);
+    } else {
+      lines.push(curLine.join(' '));
+      curLine = [run.text];
+      curTop = y0;
+    }
   }
-  return lines.map((l) => l.map((r) => r.text).join(' ')).join('\n');
+  lines.push(curLine.join(' '));
+  return lines.join('\n');
 }
 
 const publicRun = ({ open, cover, ...run }) => run;
 
-/* 判定“盖住”的范围：基线锚点的字形在基线及其上方，下伸部空白不要求被盖（数字与大写字母没有下伸笔画） */
-function inkBox(run, box) {
-  return run.anchor === 'baseline' ? { ...box, y1: Math.min(box.y1, run.y + 1) } : box;
-}
-
 /* 文字框的每个整像素都落在某个擦除矩形里才算完全盖住 */
-function covered(box, rects) {
-  for (let y = Math.floor(box.y0); y < Math.ceil(box.y1); y++)
-    for (let x = Math.floor(box.x0); x < Math.ceil(box.x1); x++)
-      if (!rects.some((r) => x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1)) return false;
+function covered(x0, x1, y0, y1, rects) {
+  const startY = Math.floor(y0);
+  const endY = Math.ceil(y1);
+  const startX = Math.floor(x0);
+  const endX = Math.ceil(x1);
+  if (startY >= endY || startX >= endX) return true;
+  const maxX = endX - 1;
+  const maxY = endY - 1;
+  /* 常见情形：单个 fillRect 整块盖住文字框，直接 O(1) 返回 */
+  for (let i = 0; i < rects.length; i++) {
+    const r = rects[i];
+    if (startX >= r.x0 && maxX < r.x1 && startY >= r.y0 && maxY < r.y1) return true;
+  }
+  for (let y = startY; y < endY; y++) {
+    let x = startX;
+    while (x < endX) {
+      let nextX = -1;
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (y >= r.y0 && y < r.y1 && x >= r.x0 && x < r.x1) {
+          const skip = Math.ceil(r.x1);
+          if (skip > nextX) nextX = skip;
+        }
+      }
+      if (nextX < 0) return false;
+      x = nextX;
+    }
+  }
   return true;
 }
 
@@ -123,14 +151,30 @@ export class TextScreens {
     if (!(rect.w > 0 && rect.h > 0)) return;
     if (color === 2 && s.buffered && library !== 'tft-espi') return;
     this.close(s);
-    const box = { x0: rect.x, x1: rect.x + rect.w, y0: rect.y, y1: rect.y + rect.h };
-    s.drawn = s.drawn.filter((run) => {
-      const b = boxOf(run);
-      if (!overlaps(b, box)) return true;
-      run.cover = [...(run.cover ?? []), box];
-      return !covered(inkBox(run, b), run.cover);
-    });
-    if (!s.buffered) s.shown = s.drawn;
+    const bx0 = rect.x;
+    const bx1 = rect.x + rect.w;
+    const by0 = rect.y;
+    const by1 = rect.y + rect.h;
+    const box = { x0: bx0, x1: bx1, y0: by0, y1: by1 };
+    const drawn = s.drawn;
+    let write = 0;
+    for (let i = 0; i < drawn.length; i++) {
+      const run = drawn[i];
+      const rx0 = run.x;
+      const rx1 = rx0 + run.width;
+      const ry0 = topOf(run);
+      const ry1 = ry0 + run.height;
+      if (!(rx0 < bx1 && bx0 < rx1 && ry0 < by1 && by0 < ry1)) {
+        drawn[write++] = run;
+        continue;
+      }
+      if (!run.cover) run.cover = [box];
+      else run.cover.push(box);
+      const inkY1 = run.anchor === 'baseline' ? Math.min(ry1, run.y + 1) : ry1;
+      if (!covered(rx0, rx1, ry0, inkY1, run.cover)) drawn[write++] = run;
+    }
+    drawn.length = write;
+    if (!s.buffered) s.shown = drawn;
   }
 
   flush(key, library) {
@@ -157,9 +201,25 @@ export class TextScreens {
   }
 
   overdraw(s, run) {
-    const box = boxOf(run);
-    s.drawn = s.drawn.filter((r) => r === run || !overlaps(boxOf(r), box));
-    if (!s.buffered) s.shown = s.drawn;
+    const bx0 = run.x;
+    const bx1 = bx0 + run.width;
+    const by0 = topOf(run);
+    const by1 = by0 + run.height;
+    const drawn = s.drawn;
+    let write = 0;
+    for (let i = 0; i < drawn.length; i++) {
+      const r = drawn[i];
+      if (r === run) { drawn[write++] = r; continue; }
+      const rx0 = r.x;
+      const ry0 = topOf(r);
+      if (!(rx0 < bx1 && bx0 < rx0 + r.width && ry0 < by1 && by0 < ry0 + r.height)) {
+        drawn[write++] = r;
+      }
+    }
+    if (write !== drawn.length) {
+      drawn.length = write;
+      if (!s.buffered) s.shown = drawn;
+    }
   }
 
   close(s, run = s.open) {
