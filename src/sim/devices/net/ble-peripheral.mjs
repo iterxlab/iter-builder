@@ -156,6 +156,12 @@ export const blePeripheral = {
     const { rows, services } = buildTable(p.gatt);
     const byHandle = new Map(rows.map((r) => [r.handle, r]));
     const allChars = services.flatMap((s) => s.characteristics);
+    const charByUuid = new Map();
+    const charByHandle = new Map();
+    for (const c of allChars) {
+      if (!charByUuid.has(c.uuid)) charByUuid.set(c.uuid, c);
+      charByHandle.set(c.handle, c);
+    }
     const address = macBytes(p.address); const addressType = p.addressType === 'random' ? 1 : 0;
     let connected = false; let mtu = DEFAULT_MTU; let central = null; let generation = 0; let pendingIndication = null; let prepared = [];
     let advertisingEvents = 0; let reported = 0; let scanResponses = 0; let connections = 0; let unmodeled = 0;
@@ -176,9 +182,52 @@ export const blePeripheral = {
         else if (cid === SMP_CID && pdu[0] === SMP_PAIRING_REQUEST) { send(SMP_CID, [SMP_PAIRING_FAILED, SMP_PAIRING_NOT_SUPPORTED]); gap('pairing (SMP) is not modeled; the peripheral answered Pairing Not Supported', { cid }); }
       },
     });
-    const send = (cid, bytes) => link.sendAcl(Buffer.concat([Buffer.from([...u16(bytes.length), ...u16(cid)]), Buffer.from(bytes)]));
+    const send = (cid, bytes) => {
+      const n = bytes.length;
+      const out = Buffer.allocUnsafe(4 + n);
+      out.writeUInt16LE(n, 0);
+      out.writeUInt16LE(cid, 2);
+      if (Buffer.isBuffer(bytes)) bytes.copy(out, 4);
+      else for (let i = 0; i < n; i++) out[4 + i] = bytes[i];
+      return link.sendAcl(out);
+    };
     const sendAtt = (bytes) => send(ATT_CID, bytes);
-    const error = (op, handle, code) => sendAtt([ATT.ERROR, op, ...u16(handle), code]);
+    const sendAttBuf = (op, buf) => {
+      const n = buf.length;
+      const out = Buffer.allocUnsafe(5 + n);
+      out.writeUInt16LE(1 + n, 0);
+      out.writeUInt16LE(ATT_CID, 2);
+      out[4] = op;
+      buf.copy(out, 5);
+      return link.sendAcl(out);
+    };
+    const sendAttHandleBuf = (op, handle, buf) => {
+      const n = buf.length;
+      const out = Buffer.allocUnsafe(7 + n);
+      out.writeUInt16LE(3 + n, 0);
+      out.writeUInt16LE(ATT_CID, 2);
+      out[4] = op;
+      out.writeUInt16LE(handle, 5);
+      buf.copy(out, 7);
+      return link.sendAcl(out);
+    };
+    const sendAttList = (op, extra, list) => {
+      let bodyLen = 0;
+      for (let i = 0; i < list.length; i++) bodyLen += list[i].length;
+      const hdrLen = extra === null ? 1 : 2;
+      const out = Buffer.allocUnsafe(4 + hdrLen + bodyLen);
+      out.writeUInt16LE(hdrLen + bodyLen, 0);
+      out.writeUInt16LE(ATT_CID, 2);
+      out[4] = op;
+      let off = 5;
+      if (extra !== null) out[off++] = extra;
+      for (let i = 0; i < list.length; i++) {
+        list[i].copy(out, off);
+        off += list[i].length;
+      }
+      return link.sendAcl(out);
+    };
+    const error = (op, handle, code) => sendAtt([ATT.ERROR, op, handle & 0xff, (handle >> 8) & 0xff, code]);
     /* 链路没了：订阅（CCCD 对未绑定的客户端每条连接重来，Vol 3 Part G §3.3.3.3）、MTU、在途指示与准备写队列都作废 */
     const down = () => {
       connected = false; central = null; mtu = DEFAULT_MTU; pendingIndication = null; prepared = [];
@@ -186,9 +235,11 @@ export const blePeripheral = {
     };
 
     /* ---------------- 广播 ---------------- */
+    let cachedAdv = null;
+    const currentAdv = () => (cachedAdv ??= advertisingBytes(p));
     const advType = () => (p.connectable ? 'ADV_IND' : p.scanResponseData !== null || p.nameIn === 'scan-response' ? 'ADV_SCAN_IND' : 'ADV_NONCONN_IND');
     const advertisingState = () => {
-      const { data, scanResponse } = advertisingBytes(p);
+      const { data, scanResponse } = currentAdv();
       return { enabled: p.advertising && !connected, type: advType(), address: p.address, addressType: p.addressType, name: p.name, rssi: p.rssi, intervalMs: p.interval, data: data.toString('hex'), scanResponse: scanResponse.toString('hex') };
     };
     /* 广播事件链：每 interval + advDelay 一次；连接期间（传统广播在连接建立时停止）与关掉广播时不发；generation 让旧的链在参数改变后自己结束 */
@@ -198,7 +249,7 @@ export const blePeripheral = {
         if (mine !== generation || !p.advertising) return;
         if (!connected) {
           advertisingEvents++;
-          const { data, scanResponse } = advertisingBytes(p);
+          const { data, scanResponse } = currentAdv();
           const r = link.advertise({ address, addressType, type: advType(), data, scanResponse, rssi: p.rssi });
           if (r.reported) reported++;
           if (r.scanned) scanResponses++;
@@ -274,7 +325,7 @@ export const blePeripheral = {
         const found = inRange(start, end);
         if (!found.length) { error(ATT.INFO_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
         const list = pack(found.map((r) => Buffer.concat([Buffer.from(u16(r.handle)), rowUuidBytes(r)])), mtu - 2);
-        sendAtt([ATT.INFO_RSP, list[0].length === 4 ? 1 : 2, ...Buffer.concat(list)]);
+        sendAttList(ATT.INFO_RSP, list[0].length === 4 ? 1 : 2, list);
       },
       [ATT.FIND_TYPE_REQ]: (q) => {
         const start = q.readUInt16LE(1); const end = q.readUInt16LE(3); const type = q.readUInt16LE(5); const value = q.subarray(7);
@@ -282,7 +333,7 @@ export const blePeripheral = {
         const hits = inRange(start, end).filter((r) => r.type === type && rowValue(r).equals(value))
           .map((r) => Buffer.from([...u16(r.handle), ...u16(r.role === 'service' ? r.service.end : r.handle)]));
         if (!hits.length) { error(ATT.FIND_TYPE_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
-        sendAtt([ATT.FIND_TYPE_RSP, ...Buffer.concat(pack(hits, mtu - 1))]);
+        sendAttList(ATT.FIND_TYPE_RSP, null, pack(hits, mtu - 1));
       },
       [ATT.READ_TYPE_REQ]: (q) => {
         const start = q.readUInt16LE(1); const end = q.readUInt16LE(3); const want = canonicalUuid(Buffer.from(q.subarray(5)).reverse().toString('hex'));
@@ -294,14 +345,14 @@ export const blePeripheral = {
         const usable = []; for (const r of found) { if (!readable(r)) break; usable.push(r); }
         const list = pack(usable.map((r) => Buffer.concat([Buffer.from(u16(r.handle)), rowValue(r).subarray(0, room)])), mtu - 2);
         for (const r of usable.slice(0, list.length)) recordRead(r);
-        sendAtt([ATT.READ_TYPE_RSP, list[0].length, ...Buffer.concat(list)]);
+        sendAttList(ATT.READ_TYPE_RSP, list[0].length, list);
       },
       [ATT.READ_REQ]: (q) => {
         const r = byHandle.get(q.readUInt16LE(1));
         if (!r) { error(ATT.READ_REQ, q.readUInt16LE(1), ATT_ERROR.INVALID_HANDLE); return; }
         if (!readable(r)) { error(ATT.READ_REQ, r.handle, ATT_ERROR.READ_NOT_PERMITTED); return; }
         recordRead(r);
-        sendAtt([ATT.READ_RSP, ...rowValue(r).subarray(0, mtu - 1)]);
+        sendAttBuf(ATT.READ_RSP, rowValue(r).subarray(0, mtu - 1));
       },
       [ATT.READ_BLOB_REQ]: (q) => {
         const r = byHandle.get(q.readUInt16LE(1)); const offset = q.readUInt16LE(3);
@@ -309,7 +360,7 @@ export const blePeripheral = {
         if (!readable(r)) { error(ATT.READ_BLOB_REQ, r.handle, ATT_ERROR.READ_NOT_PERMITTED); return; }
         const value = rowValue(r);
         if (offset > value.length) { error(ATT.READ_BLOB_REQ, r.handle, ATT_ERROR.INVALID_OFFSET); return; }
-        sendAtt([ATT.READ_BLOB_RSP, ...value.subarray(offset, offset + mtu - 1)]);
+        sendAttBuf(ATT.READ_BLOB_RSP, value.subarray(offset, offset + mtu - 1));
       },
       [ATT.READ_GROUP_REQ]: (q) => {
         const start = q.readUInt16LE(1); const end = q.readUInt16LE(3); const type = q.length === 7 ? q.readUInt16LE(5) : -1;
@@ -318,7 +369,7 @@ export const blePeripheral = {
         const found = inRange(start, end).filter((r) => r.role === 'service');
         if (!found.length) { error(ATT.READ_GROUP_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
         const list = pack(found.map((r) => Buffer.from([...u16(r.handle), ...u16(r.service.end), ...r.value])), mtu - 2);
-        sendAtt([ATT.READ_GROUP_RSP, list[0].length, ...Buffer.concat(list)]);
+        sendAttList(ATT.READ_GROUP_RSP, list[0].length, list);
       },
       [ATT.WRITE_REQ]: (q) => {
         const handle = q.readUInt16LE(1); const r = byHandle.get(handle);
@@ -336,7 +387,7 @@ export const blePeripheral = {
         if (r.role !== 'value' || !(r.ch.bits & PROPERTY.write)) { error(ATT.PREPARE_REQ, handle, ATT_ERROR.WRITE_NOT_PERMITTED); return; }
         if (prepared.length >= MAX_PREPARED) { error(ATT.PREPARE_REQ, handle, ATT_ERROR.PREPARE_QUEUE_FULL); return; }
         prepared.push({ r, offset: q.readUInt16LE(3), part: Buffer.from(q.subarray(5)) });
-        sendAtt([ATT.PREPARE_RSP, ...q.subarray(1)]);
+        sendAttBuf(ATT.PREPARE_RSP, q.subarray(1));
       },
       [ATT.EXECUTE_REQ]: (q) => {
         if (q.length !== 2 || (q[1] !== 0 && q[1] !== 1)) { error(ATT.EXECUTE_REQ, 0, ATT_ERROR.INVALID_PDU); return; }
@@ -358,7 +409,7 @@ export const blePeripheral = {
     };
 
     /* ---------------- 场景动作 ---------------- */
-    const charFor = (args) => (args.uuid !== undefined ? allChars.find((c) => c.uuid === canonicalUuid(args.uuid)) : allChars.find((c) => c.handle === args.handle));
+    const charFor = (args) => (args.uuid !== undefined ? charByUuid.get(canonicalUuid(args.uuid)) : charByHandle.get(args.handle));
     const notify = (args) => {
       const ch = charFor(args);
       if (args.text !== undefined || args.data !== undefined) ch.value = bytesOf(args);
@@ -366,11 +417,11 @@ export const blePeripheral = {
       const base = { uuid: ch.uuid, handle: ch.handle, value: ch.value.toString('base64') };
       const result = (entry) => { notifications.push({ us: us(), ...entry }); log('notified', entry); };
       if (!connected) { result({ ...base, sent: false, via: null, reason: 'not-connected' }); return; }
-      if (ch.subscribed.notify) { sendAtt([ATT.NOTIFY, ...u16(ch.handle), ...value]); result({ ...base, sent: true, via: 'notification' }); return; }
+      if (ch.subscribed.notify) { sendAttHandleBuf(ATT.NOTIFY, ch.handle, value); result({ ...base, sent: true, via: 'notification' }); return; }
       if (ch.subscribed.indicate) {
         /* 同一时刻只能有一个未确认的指示（Vol 3 Part F §3.4.7.2） */
         if (pendingIndication) { result({ ...base, sent: false, via: 'indication', reason: 'indication-pending' }); return; }
-        pendingIndication = ch.handle; sendAtt([ATT.INDICATE, ...u16(ch.handle), ...value]); result({ ...base, sent: true, via: 'indication' }); return;
+        pendingIndication = ch.handle; sendAttHandleBuf(ATT.INDICATE, ch.handle, value); result({ ...base, sent: true, via: 'indication' }); return;
       }
       result({ ...base, sent: false, via: null, reason: 'not-subscribed' });
     };
@@ -396,6 +447,7 @@ export const blePeripheral = {
         set: (args) => {
           const before = p.advertising; const interval = p.interval;
           for (const key of Object.keys(SET)) if (args[key] !== undefined) p[key] = args[key];
+          cachedAdv = null;
           log('advertising', { enabled: p.advertising && !connected });
           if (p.advertising && (!before || interval !== p.interval)) schedule();
           if (!p.advertising) generation++;

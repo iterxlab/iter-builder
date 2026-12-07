@@ -151,7 +151,15 @@ export const bleCentral = {
   create(io) {
     const controller = io.ble(); let link = null; const opLog = []; const failures = [];
     let adv = { enabled: false, name: null, services: [] }; let scanName = null; let connected = false; let services = []; let mtu = ATT_DEFAULT_MTU; let received = [];
-    const sendAtt = (pdu) => link.sendAcl(Buffer.concat([Buffer.from([...u16(pdu.length), ...u16(ATT_CID)]), pdu]));
+    const sendAtt = (pdu) => {
+      const n = pdu.length;
+      const out = Buffer.allocUnsafe(4 + n);
+      out.writeUInt16LE(n, 0);
+      out.writeUInt16LE(ATT_CID, 2);
+      if (Buffer.isBuffer(pdu)) pdu.copy(out, 4);
+      else for (let i = 0; i < n; i++) out[4 + i] = pdu[i];
+      return link.sendAcl(out);
+    };
     const att = createAttClient(sendAtt);
     const allChars = () => services.flatMap((s) => s.characteristics.map((c) => ({ s, c })));
     /* 目标解析：uuid → 特征值；handle → 属性表里的任意句柄（特征值时给出它的特征，描述符时给出所属特征与描述符记录，声明只读结构） */
@@ -192,10 +200,12 @@ export const bleCentral = {
     }
     /* 动作串行化：等连接和服务发现完成，再等上一个 ATT 回合结束；顺序来自协议，不靠猜测时间点（QEMU 是墙钟，启动快慢不定）。
      * 全程同步：上一个回合结束的那一刻（同一仿真时刻）就开始下一个动作 */
-    const pending = []; let ready = false;
+    const pending = []; let pendingHead = 0; let ready = false;
     const runNext = () => {
-      if (!ready || att.current || !pending.length) return;
-      const { action, args, body } = pending.shift();
+      if (!ready || att.current || pendingHead >= pending.length) return;
+      const { action, args, body } = pending[pendingHead];
+      pending[pendingHead++] = undefined;
+      if (pendingHead === pending.length) { pending.length = 0; pendingHead = 0; }
       att.run(body(), (e) => { if (e) log('error', { message: e.message }); runNext(); }, { action, args });
     };
     const later = (action, args, body) => { pending.push({ action, args, body }); runNext(); };

@@ -47,7 +47,7 @@ const COMMANDS = {
   0x0c6c: C(24, 5, (c) => [c.hostFeatures & LE_HOST_BIT ? 1 : 0, c.hostFeatures & SIMULTANEOUS_HOST_BIT ? 1 : 0]),   // Read LE Host Support
   0x0c6d: C(24, 6, (c, p) => { c.hostFeatures = (p[0] ? LE_HOST_BIT : 0) | (p[1] ? SIMULTANEOUS_HOST_BIT : 0); return []; }),   // Write LE Host Support
   0x1001: C(14, 3, VERSION),                                                                // Read Local Version Information
-  0x1002: C(14, 4, () => supportedCommands()),                                              // Read Local Supported Commands
+  0x1002: C(14, 4, () => SUPPORTED_COMMANDS),                                               // Read Local Supported Commands
   0x1003: C(14, 5, LMP_FEATURES),                                                           // Read Local Supported Features
   /* Read Local Extended Features：第 0 页 = LMP 特性，第 1 页 = 主机写进来的主机特性；最大页号 1，其余页号参数不合法 */
   0x1004: C(14, 6, (c, [page]) => (page === 0 ? [0, 1, ...LMP_FEATURES] : page === 1 ? [1, 1, c.hostFeatures, 0, 0, 0, 0, 0, 0, 0] : { status: STATUS.INVALID_PARAMETERS, params: [page, 1, 0, 0, 0, 0, 0, 0, 0, 0] })),
@@ -93,11 +93,11 @@ const ASYNC = {
   0x2016: { bit: [27, 5], run: (c, p) => c.onLink(p, (h) => [EVENT.LE_META, [LE_EVENT.REMOTE_FEATURES, STATUS.OK, ...u16(h), ...LE_FEATURES]]) },   // LE Read Remote Features
 };
 
-function supportedCommands() {
+const SUPPORTED_COMMANDS = (() => {
   const out = new Array(64).fill(0);
   for (const { bit: [octet, bit] } of [...Object.values(COMMANDS), ...Object.values(ASYNC)]) out[octet] |= 1 << bit;
   return out;
-}
+})();
 
 /* Link Control（OGF 1）与 Link Policy（OGF 2）里按规范以 Command Status 应答的命令：不支持时同样以 Command Status 报 Unknown HCI Command，主机按它等待的事件收到失败 */
 const LC_COMPLETE = new Set([0x0402, 0x0403, 0x0404, 0x0408, 0x040b, 0x040c, 0x040d, 0x040e, 0x041a, 0x042b, 0x042c, 0x042d, 0x042e, 0x042f, 0x0430, 0x0433, 0x0434]);
@@ -116,14 +116,34 @@ export const BR_EDR_NAMES = {
 const addressKey = (type, bytes) => `${type & 1}:${Buffer.from(bytes).toString('hex')}`;
 const inWindow = (now, start, interval, window) => window >= interval || ((now - start) % interval) < window;
 
-const event = (code, params) => Buffer.from([H4.EVENT, code, params.length, ...params]);
-const commandComplete = (opcode, status, params) => event(EVENT.COMMAND_COMPLETE, [1, ...u16(opcode), status, ...params]);
-const commandStatus = (opcode, status) => event(EVENT.COMMAND_STATUS, [status, 1, ...u16(opcode)]);
+const EMPTY_EVENT = Buffer.alloc(0);
+const event = (code, params) => {
+  const n = params.length;
+  const out = Buffer.allocUnsafe(3 + n);
+  out[0] = H4.EVENT; out[1] = code; out[2] = n;
+  if (Buffer.isBuffer(params)) params.copy(out, 3);
+  else for (let i = 0; i < n; i++) out[3 + i] = params[i];
+  return out;
+};
+const commandComplete = (opcode, status, params) => {
+  const n = params.length;
+  const out = Buffer.allocUnsafe(7 + n);
+  out[0] = H4.EVENT; out[1] = EVENT.COMMAND_COMPLETE; out[2] = 4 + n;
+  out[3] = 1; out[4] = opcode & 0xff; out[5] = (opcode >> 8) & 0xff; out[6] = status;
+  for (let i = 0; i < n; i++) out[7 + i] = params[i];
+  return out;
+};
+const commandStatus = (opcode, status) => {
+  const out = Buffer.allocUnsafe(7);
+  out[0] = H4.EVENT; out[1] = EVENT.COMMAND_STATUS; out[2] = 4;
+  out[3] = status; out[4] = 1; out[5] = opcode & 0xff; out[6] = (opcode >> 8) & 0xff;
+  return out;
+};
 
 export class BleController {
   constructor({ nowUs = () => 0 } = {}) {
     this.nowUs = nowUs;
-    this.queue = []; this.peers = []; this.links = new Map(); this.refused = new Map();
+    this.queue = []; this.queueHead = 0; this.peers = []; this.links = new Map(); this.peerHandles = new Map(); this.refused = new Map();
     this.resetState();
   }
 
@@ -131,7 +151,9 @@ export class BleController {
   resetState() {
     for (const [, link] of this.links) link.peer.onLinkDown?.('reset');
     this.links.clear();
+    this.peerHandles.clear();
     this.queue.length = 0;
+    this.queueHead = 0;
     this.eventMask = DEFAULT_EVENT_MASK; this.leEventMask = DEFAULT_LE_MASK; this.hostFeatures = 0;
     this.scan = { type: 0, intervalUs: 0x10 * SLOT_US, windowUs: 0x10 * SLOT_US, filter: 0, enabled: false, filterDuplicates: false, startUs: 0, seen: new Set() };
     this.initiating = null; this.acceptList = new Set();
@@ -147,23 +169,31 @@ export class BleController {
 
   attachPeer(peer) {
     this.peers.push(peer);
-    const owned = () => [...this.links].find(([, l]) => l.peer === peer);
     const c = this;
     return {
-      get handle() { return owned()?.[0] ?? null; },
-      get connected() { return Boolean(owned()); },
+      get handle() { return c.peerHandles.get(peer) ?? null; },
+      get connected() { return c.peerHandles.has(peer); },
       /* 对端作为中心连上固件的广播（固件是外设，角色 0x01） */
       connect(address, addressType = 0) {
-        if (owned()) return owned()[0];
+        const existing = c.peerHandles.get(peer);
+        if (existing !== undefined) return existing;
         const handle = c.open(peer, 0x01, addressType, address, { intervalSlots: 24, latency: 0, timeout: 400 });
         return handle;
       },
       /* 对端发一次广播事件；返回固件这次收没收到（被扫描收到 / 发起连接连上） */
       advertise(adv) { return c.advertisement(peer, adv); },
       sendAcl(l2cap) {
-        const handle = owned()?.[0];
+        const handle = c.peerHandles.get(peer);
         if (handle === undefined) return false;
-        c.queue.push(Buffer.concat([Buffer.from([H4.ACL, ...u16(handle | 0x2000), ...u16(l2cap.length)]), l2cap]));
+        const n = l2cap.length;
+        const out = Buffer.allocUnsafe(5 + n);
+        out[0] = H4.ACL;
+        out[1] = handle & 0xff;
+        out[2] = ((handle >> 8) & 0x0f) | 0x20;
+        out[3] = n & 0xff;
+        out[4] = (n >> 8) & 0xff;
+        l2cap.copy(out, 5);
+        c.queue.push(out);
         return true;
       },
       /* 对端断开（Remote User Terminated）；drop：对端消失（掉电），固件的链路监督超时，原因 Connection Timeout（不等监督超时的时长） */
@@ -173,7 +203,13 @@ export class BleController {
   }
 
   /* 固件轮询取事件；空包表示暂时没有 */
-  nextEvent() { return this.queue.shift() ?? Buffer.alloc(0); }
+  nextEvent() {
+    if (this.queueHead >= this.queue.length) return EMPTY_EVENT;
+    const ev = this.queue[this.queueHead];
+    this.queue[this.queueHead++] = undefined;
+    if (this.queueHead === this.queue.length) { this.queue.length = 0; this.queueHead = 0; }
+    return ev;
+  }
 
   /* 事件掩码：被固件屏蔽的事件不发（Vol 4 Part E §7.3.1、§7.8.1） */
   emit(code, params) {
@@ -217,7 +253,10 @@ export class BleController {
 
   acl(packet) {
     const handle = packet.readUInt16LE(1) & 0x0fff; const length = packet.readUInt16LE(3); const payload = packet.subarray(5, 5 + length);
-    this.queue.push(event(EVENT.NUM_COMPLETED, [1, ...u16(handle), ...u16(1)]));
+    const ev = Buffer.allocUnsafe(8);
+    ev[0] = H4.EVENT; ev[1] = EVENT.NUM_COMPLETED; ev[2] = 5;
+    ev[3] = 1; ev[4] = handle & 0xff; ev[5] = (handle >> 8) & 0xff; ev[6] = 1; ev[7] = 0;
+    this.queue.push(ev);
     this.links.get(handle)?.peer.onAcl?.(payload);
   }
 
@@ -225,6 +264,7 @@ export class BleController {
     let handle = FIRST_HANDLE;
     while (this.links.has(handle)) handle++;
     this.links.set(handle, { peer, role });
+    this.peerHandles.set(peer, handle);
     this.emit(EVENT.LE_META, [LE_EVENT.CONNECTION_COMPLETE, STATUS.OK, ...u16(handle), role, addressType, ...address, ...u16(intervalSlots), ...u16(latency), ...u16(timeout), 0x00]);
     return handle;
   }
@@ -233,15 +273,17 @@ export class BleController {
     const link = this.links.get(handle);
     if (!link) return { status: STATUS.UNKNOWN_CONNECTION };
     this.links.delete(handle);
+    this.peerHandles.delete(link.peer);
     link.peer.onLinkDown?.('firmware');
     return { event: [EVENT.DISCONNECT_COMPLETE, [STATUS.OK, ...u16(handle), STATUS.LOCAL_HOST_TERMINATED]] };
   }
 
   peerGone(peer, reason) {
-    const hit = [...this.links].find(([, l]) => l.peer === peer);
-    if (!hit) return;
-    this.links.delete(hit[0]);
-    this.emit(EVENT.DISCONNECT_COMPLETE, [STATUS.OK, ...u16(hit[0]), reason]);
+    const handle = this.peerHandles.get(peer);
+    if (handle === undefined) return;
+    this.peerHandles.delete(peer);
+    this.links.delete(handle);
+    this.emit(EVENT.DISCONNECT_COMPLETE, [STATUS.OK, ...u16(handle), reason]);
   }
 
   /* LE Set Scan Parameters（§7.8.10）：扫描进行中不许改 */
@@ -282,17 +324,18 @@ export class BleController {
    * 否则扫描开着、落在扫描窗口里、过滤策略接受 → 广播报告；主动扫描遇到可扫描的广播再报一条扫描响应。重复过滤开着时同一地址的同类报告只报一次。
    */
   advertisement(peer, adv) {
+    const ini = this.initiating;
+    const s = this.scan;
+    if (!ini && !s.enabled) return { connected: false, reported: false, scanned: false };
     const now = this.nowUs(); const key = addressKey(adv.addressType, adv.address);
     const connectable = adv.type === 'ADV_IND';
-    const linked = [...this.links.values()].some((l) => l.peer === peer);
-    const ini = this.initiating;
+    const linked = this.peerHandles.has(peer);
     if (ini && connectable && !linked && (ini.filter ? this.acceptList.has(key) : ini.peer === key) && inWindow(now, ini.startUs, ini.intervalUs, ini.windowUs)) {
       this.initiating = null;
       const handle = this.open(peer, 0x00, adv.addressType, [...adv.address], ini);
       peer.onConnected?.({ handle, intervalSlots: ini.intervalSlots, latency: ini.latency, timeout: ini.timeout });
       return { connected: true, reported: false, scanned: false };
     }
-    const s = this.scan;
     if (!s.enabled || !inWindow(now, s.startUs, s.intervalUs, s.windowUs)) return { connected: false, reported: false, scanned: false };
     if ((s.filter & 1) && !this.acceptList.has(key)) return { connected: false, reported: false, scanned: false };
     const report = (type, data, seenKey) => {
