@@ -300,9 +300,26 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   async function resolution(cmd, files, { depfile = false } = {}) {
     if (!cmd.includeDirs) return { fixed: true };
     const dirs = includeDirs(cmd);
-    const { args } = await expand(cmd);
-    if (!(depfile && args.some((a) => a === '-MMD' || a === '-MM'))) {
-      const facts = await lookups.facts({ files, dirs, names: forcedIncludes(args) });
+    const cwd = path.resolve(cmd.cwd ?? process.cwd());
+    const argv = cmd.argv;
+    let hasMmd = false;
+    const directArgs = [];
+    const forced = [];
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a.startsWith('@')) {
+        const meta = await responseMeta(path.resolve(cwd, a.slice(1)));
+        if (meta.hasMmd) hasMmd = true;
+        for (let j = 0; j < meta.forced.length; j++) forced.push(meta.forced[j]);
+        continue;
+      }
+      if (a === '-MMD' || a === '-MM') hasMmd = true;
+      directArgs.push(a);
+    }
+    if (!(depfile && hasMmd)) {
+      const directForced = forcedIncludes(directArgs);
+      const names = forced.length && directForced.length ? [...forced, ...directForced] : forced.length ? forced : directForced;
+      const facts = await lookups.facts({ files, dirs, names });
       if (facts) return facts;
     }
     return { exact: lookups.exact(dirs) };

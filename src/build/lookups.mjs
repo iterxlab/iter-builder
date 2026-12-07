@@ -70,6 +70,18 @@ async function listDir(root) {
 /* 不可变目录（平台、工具、库存储的版本目录）的清单进程级记忆 */
 const fixedListings = new Map();
 const fixedStats = new Map();
+const preparedMemo = new Map();
+
+function prepareOne(name) {
+  let hit = preparedMemo.get(name);
+  if (!hit) {
+    const rel = path.posix.normalize(name.includes('\\') ? name.replace(/\\/g, '/') : name);
+    const key = rel === '..' || rel.startsWith('../') ? null : fold(rel.startsWith('./') ? rel.slice(2) : rel);
+    hit = { name, key };
+    preparedMemo.set(name, hit);
+  }
+  return hit;
+}
 
 const isFile = (p) => fs.stat(p).then((s) => s.isFile(), () => false);
 const absoluteName = (n) => path.isAbsolute(n) || /^[a-zA-Z]:/.test(n);
@@ -109,36 +121,70 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
    * SDK 头文件里这类名字不少，每个条目核对时对每个目录都要问一遍 */
   const localStats = new Map();
   const exists = (p) => remembered(p, localStats, fixedStats, () => isFile(p));
-  /* 名字在 dir 里有没有文件：不含 .. 的走清单，含 .. 的并行 stat（保序） */
-  const present = async (dir, names) => {
+  /* 名字在 dir 里有没有文件：不含 .. 的直接同步查清单（免 Promise.all 分配），含 .. 的仅对含 .. 项并行 stat（保序） */
+  const present = async (dir, names, hasDotted) => {
     const files = await listing(dir);
-    const checks = await Promise.all(names.map(({ name, key }) => (key === null ? exists(`${dir}/${name}`) : files.has(key))));
+    if (!hasDotted) {
+      if (!files.size) return [];
+      const out = [];
+      for (let i = 0; i < names.length; i++) {
+        const entry = names[i];
+        if (files.has(entry.key)) out.push(entry.name);
+      }
+      return out;
+    }
+    const dottedPromises = [];
+    for (let i = 0; i < names.length; i++) {
+      if (names[i].key === null) dottedPromises.push(exists(`${dir}/${names[i].name}`));
+    }
+    const dottedHits = await Promise.all(dottedPromises);
     const out = [];
-    for (let i = 0; i < names.length; i++) if (checks[i]) out.push(names[i].name);
+    let d = 0;
+    for (let i = 0; i < names.length; i++) {
+      const entry = names[i];
+      if (entry.key === null) {
+        if (dottedHits[d++]) out.push(entry.name);
+      } else if (files.has(entry.key)) {
+        out.push(entry.name);
+      }
+    }
     return out;
   };
-  /* 每个名字只规范化一次：清单里的相对路径（Windows 折叠大小写），含 .. 的为 null（要 stat） */
-  const prepare = (names) => names.map((name) => {
-    const rel = path.posix.normalize(name.replace(/\\/g, '/'));
-    return { name, key: rel === '..' || rel.startsWith('../') ? null : fold(rel.replace(/^\.\//, '')) };
-  });
 
   /** 事实摘要：dirs 按搜索顺序（重复的只算第一次，同 GCC），files 是打开过的文件（其中可变目录里的包含者所在目录另算）。 */
   async function digest(names, dirs, files) {
-    const relative = prepare(names.filter((n) => !absoluteName(n)));
+    const relative = [];
+    const absNames = [];
+    let hasDotted = false;
+    for (let i = 0; i < names.length; i++) {
+      const n = names[i];
+      if (absoluteName(n)) { absNames.push(n); continue; }
+      const entry = prepareOne(n);
+      if (entry.key === null) hasDotted = true;
+      relative.push(entry);
+    }
     const uniqueDirs = [];
     const seen = new Set();
-    for (const d of dirs.map((x) => path.resolve(x))) {
-      if (seen.has(fold(d))) continue;
-      seen.add(fold(d));
+    for (let i = 0; i < dirs.length; i++) {
+      const d = path.resolve(dirs[i]);
+      const fd = fold(d);
+      if (seen.has(fd)) continue;
+      seen.add(fd);
       uniqueDirs.push(d);
     }
-    const includers = [...new Set(files.map((f) => path.dirname(path.resolve(f))))].filter(mutable).map((d) => [normDir(d), d]).sort((a, b) => (a[0] < b[0] ? -1 : 1));
-    const absNames = names.filter(absoluteName);
+    const includerSeen = new Set();
+    const includers = [];
+    for (let i = 0; i < files.length; i++) {
+      const d = path.dirname(path.resolve(files[i]));
+      if (includerSeen.has(d)) continue;
+      includerSeen.add(d);
+      if (mutable(d)) includers.push([normDir(d), d]);
+    }
+    includers.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     const [dirHits, includerHits, absHits] = await Promise.all([
-      Promise.all(uniqueDirs.map((d) => present(d, relative))),
-      Promise.all(includers.map(([, d]) => present(d, relative))),
-      Promise.all(absNames.map((n) => isFile(n))),
+      Promise.all(uniqueDirs.map((d) => present(d, relative, hasDotted))),
+      includers.length ? Promise.all(includers.map(([, d]) => present(d, relative, hasDotted))) : [],
+      absNames.length ? Promise.all(absNames.map((n) => isFile(n))) : [],
     ]);
     const parts = [];
     for (let i = 0; i < uniqueDirs.length; i++) if (dirHits[i].length) parts.push(['dir', normDir(uniqueDirs[i]), dirHits[i]]);
@@ -195,7 +241,7 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
       if (queries === null) return false;
       for (const { name, next } of queries) {
         if (absoluteName(name)) continue;
-        const [{ key }] = prepare([name]);
+        const { key } = prepareOne(name);
         const hit = key === null ? (await Promise.all(extra.map((d) => exists(`${d}/${name}`)))).some(Boolean) : inAny(lists, key);
         if (!hit) continue;
         if (next) return false;
