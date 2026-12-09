@@ -1,9 +1,9 @@
 /**
- * [INPUT]: 依赖全局 fetch、node:zlib，./download、./extract，./indexes 的 compareVersions，core/config、core/fsx（withLock、renameRetry）。
- * [OUTPUT]: 对外提供 libraryCommand(ctx, args)（search/install/list/update）、installLibrary（含版本约束 >= ^ ~ 与依赖闭包；dependencies:false 只装这一个）、
+ * [INPUT]: 依赖全局 fetch、node:zlib，./download、./extract，./indexes 的 compareVersions，core/abort、core/net（重试/空闲超时/错误诊断）、core/config、core/fsx（withLock、renameRetry）。
+ * [OUTPUT]: 对外提供 libraryCommand(ctx, args, opts)（search/install/list/update）、updateLibraryIndex(ctx)、installLibrary（含版本约束 >= ^ ~ 与依赖闭包；dependencies:false 只装这一个；给定有效 archive 与精确版本时跳过 5 MB 库索引直接校验下载）、
  *           searchLibraries、satisfiesVersion、libraryIndexVersion（版本 → Arduino 库索引规范形）、parseLibraryPins（锁 → [{name, version}]）、
  *           storeLibraries(ctx)（库存储里全部已发布版本，顺带迁移旧的平铺安装）、storeView(entries, pins)（构建可见的存储库：给了锁只有锁定版本，否则每个库名的最高版本）。
- * [POS]: store 的库管理层；Arduino 官方 library_index（5 MB gzip，压缩为按名索引的精简缓存；配了 ITERB_MIRRORS 先取团队镜像里的同名缓存快照）。
+ * [POS]: store 的库管理层；Arduino 官方 library_index（5 MB gzip，流式进度读取 + 45 s 空闲超时 / 5 分钟硬上限 + 3 次重试 + 同 ctx 并发去重，压缩为按名索引的精简缓存；配了 ITERB_MIRRORS 先取团队镜像里的同名缓存快照；所有失败统一结构化为 INDEX_UNAVAILABLE 或 ABORTED）。
  *        库存储按版本分目录、发布后不可变（同 pnpm / Nix）：ITERB_HOME/libraries/<Name>/<规范版本>/。
  *        安装 = 每个 名称+版本 一把锁（先到者装，后到者等锁后直接复用）→ 解包到暂存目录 → rename 发布；已发布的版本永不替换。
  *        旧版平铺安装 libraries/<Name>/（library.properties 在名称目录下）按其 library.properties 版本确定性地搬进 <Name>/<规范版本>/，不需要联网。
@@ -12,17 +12,22 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { anySignal, throwIfAborted } from '../core/abort.mjs';
+import { abortError, anySignal, throwIfAborted } from '../core/abort.mjs';
 import { dirs } from '../core/config.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
 import { exists, readJson, renameRetry, rmrf, withLock, writeJsonAtomic } from '../core/fsx.mjs';
 import { teamMirrors } from '../core/mirror.mjs';
+import { createStallController, formatFetchError, isRetryableHttpStatus, positiveMs, raceAbort, readResponseBytes, retryBaseMs, sleepAbortable } from '../core/net.mjs';
 import { parseProperties } from '../arduino/properties.mjs';
 import { download } from './download.mjs';
 import { extractArchive } from './extract.mjs';
 import { compareVersions } from './indexes.mjs';
 
 const LIB_INDEX = 'https://downloads.arduino.cc/libraries/library_index.json.gz';
+const LIB_INDEX_STALL_MS = 45_000;
+const LIB_INDEX_HARD_MS = 5 * 60_000;
+const LIB_INDEX_ATTEMPTS = 3;
+const SNAPSHOT_TIMEOUT_MS = 60_000;
 const indexFile = (env) => path.join(dirs(env).indexes, 'libraries.json');
 const folderName = (name) => {
   const folder = name.replace(/[^A-Za-z0-9._-]/g, '_');
@@ -55,36 +60,98 @@ const sameName = sameLibraryName;
 const AUX = /\.(lock|reclaim|extract-\d+|migrate-\d+)$/;
 
 /* 团队镜像里 `iterb mirror export` 导出的精简缓存快照（indexes/libraries.json，与本机缓存同形） */
-async function libraryIndexSnapshot(ctx) {
+async function libraryIndexSnapshot(ctx, failed) {
+  const fetchImpl = ctx.fetch ?? globalThis.fetch;
+  const timeoutMs = positiveMs(ctx.env?.ITERB_INDEX_TIMEOUT_MS, SNAPSHOT_TIMEOUT_MS);
   for (const base of teamMirrors(ctx.env)) {
+    throwIfAborted(ctx.signal, 'download Arduino library index');
+    const url = `${base}/indexes/libraries.json`;
     try {
-      const res = await (ctx.fetch ?? globalThis.fetch)(`${base}/indexes/libraries.json`, { signal: anySignal([ctx.signal, AbortSignal.timeout(120_000)]) });
-      if (!res.ok) continue;
+      const res = await fetchImpl(url, { signal: anySignal([ctx.signal, AbortSignal.timeout(timeoutMs)]), redirect: 'follow' });
+      if (!res.ok) {
+        failed.push({ url, error: `HTTP ${res.status}` });
+        continue;
+      }
       const snapshot = await res.json();
       if (snapshot?.byName && typeof snapshot.byName === 'object') return snapshot.byName;
+      failed.push({ url, error: 'invalid library index snapshot (missing byName)' });
     } catch (e) {
-      if (ctx.signal?.aborted) throw e;
+      if (ctx.signal?.aborted) throw abortError(ctx.signal, 'download Arduino library index');
+      failed.push({ url, error: formatFetchError(e, 'library index snapshot', ctx.signal) });
     }
   }
   return null;
 }
 
-async function updateLibraryIndex(ctx) {
-  const mirrored = await libraryIndexSnapshot(ctx);
+export async function updateLibraryIndex(ctx) {
+  throwIfAborted(ctx.signal, 'download Arduino library index');
+  const failed = [];
+  const mirrored = await libraryIndexSnapshot(ctx, failed);
   if (mirrored) {
     await writeJsonAtomic(indexFile(ctx.env), { fetchedAt: new Date().toISOString(), byName: mirrored });
     ctx._libraryIndex = mirrored;
     return Object.keys(mirrored).length;
   }
-  ctx.log.step('download Arduino library index');
-  const res = await (ctx.fetch ?? globalThis.fetch)(LIB_INDEX, { signal: anySignal([ctx.signal, AbortSignal.timeout(120_000)]) });
-  if (!res.ok) throw fail('INDEX_UNAVAILABLE', `library index: HTTP ${res.status}`, { exit: EXIT.ENV });
-  const raw = JSON.parse(zlib.gunzipSync(Buffer.from(await res.arrayBuffer())).toString('utf8'));
-  const byName = {};
-  for (const l of raw.libraries) {
-    (byName[l.name] ??= []).push({
-      version: l.version, url: l.url, fileName: l.archiveFileName, checksum: l.checksum, size: l.size,
-      sentence: l.sentence, architectures: l.architectures, dependencies: l.dependencies ?? [],
+  ctx.log?.step?.('download Arduino library index');
+  const fetchImpl = ctx.fetch ?? globalThis.fetch;
+  const stallMs = positiveMs(ctx.env?.ITERB_LIBRARY_INDEX_STALL_MS, LIB_INDEX_STALL_MS);
+  const hardMs = positiveMs(ctx.env?.ITERB_LIBRARY_INDEX_TIMEOUT_MS, LIB_INDEX_HARD_MS);
+  const baseDelay = retryBaseMs(ctx.env);
+
+  let byName = null;
+  for (let attempt = 1; attempt <= LIB_INDEX_ATTEMPTS; attempt++) {
+    throwIfAborted(ctx.signal, 'download Arduino library index');
+    const ctrl = createStallController(ctx.signal, { stallMs, hardMs });
+    let reportedProgress = false;
+    try {
+      const res = await raceAbort(fetchImpl(LIB_INDEX, { signal: ctrl.signal, redirect: 'follow' }), ctrl.signal);
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}`);
+        err.httpStatus = res.status;
+        throw err;
+      }
+      ctrl.touch();
+      const bytes = await readResponseBytes(res, {
+        ctrl,
+        onProgress: (got, total) => {
+          reportedProgress = true;
+          ctx.log?.progress?.('library_index.json.gz', got, total);
+        },
+      });
+      if (reportedProgress) ctx.log?.done?.();
+      const raw = JSON.parse(zlib.gunzipSync(bytes).toString('utf8'));
+      if (!Array.isArray(raw?.libraries)) throw new Error('invalid library index (missing libraries[])');
+      const parsed = {};
+      for (const l of raw.libraries) {
+        if (!l?.name) continue;
+        (parsed[l.name] ??= []).push({
+          version: l.version, url: l.url, fileName: l.archiveFileName, checksum: l.checksum, size: l.size,
+          sentence: l.sentence, architectures: l.architectures, dependencies: l.dependencies ?? [],
+        });
+      }
+      byName = parsed;
+      break;
+    } catch (e) {
+      if (reportedProgress) ctx.log?.done?.();
+      if (ctx.signal?.aborted) throw abortError(ctx.signal, 'download Arduino library index');
+      const reason = formatFetchError(e, 'library index', ctx.signal);
+      failed.push({ url: LIB_INDEX, attempt, error: reason });
+      if (e?.httpStatus != null && !isRetryableHttpStatus(e.httpStatus)) break;
+      if (attempt < LIB_INDEX_ATTEMPTS) {
+        ctx.log?.info?.(`  retry ${attempt}: ${reason}`);
+        try { await sleepAbortable(baseDelay * attempt, ctx.signal); }
+        catch { throw abortError(ctx.signal, 'download Arduino library index'); }
+      }
+    } finally {
+      ctrl.dispose();
+    }
+  }
+  if (!byName) {
+    const last = failed.at(-1)?.error ?? 'unknown error';
+    throw fail('INDEX_UNAVAILABLE', `cannot download Arduino library index: ${last}`, {
+      exit: EXIT.ENV,
+      fix: 'check the network or proxy (HTTPS_PROXY / ITERB_MIRRORS), then retry',
+      details: { url: LIB_INDEX, failed },
     });
   }
   await writeJsonAtomic(indexFile(ctx.env), { fetchedAt: new Date().toISOString(), byName });
@@ -92,12 +159,25 @@ async function updateLibraryIndex(ctx) {
   return Object.keys(byName).length;
 }
 
+/* 并发调 libraryIndex 时合并同一 ctx 的冷缓存加载/拉取，失败后清理 WeakMap 以便重试 */
+const libraryIndexLoads = new WeakMap();
+
 async function libraryIndex(ctx) {
   if (ctx._libraryIndex) return ctx._libraryIndex;
-  const cached = await readJson(indexFile(ctx.env), null);
-  if (cached) { ctx._libraryIndex = cached.byName; return cached.byName; }
-  await updateLibraryIndex(ctx);
-  return ctx._libraryIndex;
+  let p = libraryIndexLoads.get(ctx);
+  if (!p) {
+    p = (async () => {
+      const cached = await readJson(indexFile(ctx.env), null);
+      if (cached?.byName && typeof cached.byName === 'object') {
+        ctx._libraryIndex = cached.byName;
+        return cached.byName;
+      }
+      await updateLibraryIndex(ctx);
+      return ctx._libraryIndex;
+    })().finally(() => { libraryIndexLoads.delete(ctx); });
+    libraryIndexLoads.set(ctx, p);
+  }
+  return p;
 }
 
 const latest = (versions) => {
@@ -264,23 +344,54 @@ async function publishVersion(ctx, entry, dir) {
   }, { signal: ctx.signal });
 }
 
+function archiveFileName(name, version, archive) {
+  const explicit = archive.fileName ?? archive.archiveFileName;
+  if (typeof explicit === 'string' && explicit.trim()) return path.basename(explicit.trim());
+  try {
+    const base = path.basename(new URL(archive.url).pathname);
+    if (base && /\.(zip|tar\.gz|tgz|tar\.bz2|tar\.xz|tar\.zst|tar)$/i.test(base)) return decodeURIComponent(base);
+  } catch { /* 无效 URL 交由 download 报错 */ }
+  return `${folderName(name)}-${version}.zip`;
+}
+
+function directArchiveEntry(name, version, archive) {
+  if (!archive || typeof archive !== 'object') return null;
+  if (typeof version !== 'string' || !LIB_VER_RE.test(version.trim())) return null;
+  const url = typeof archive.url === 'string' ? archive.url.trim() : '';
+  const checksum = typeof archive.checksum === 'string' ? archive.checksum.trim() : '';
+  if (!url || !checksum) return null;
+  const norm = libraryIndexVersion(version);
+  return {
+    version: norm,
+    url,
+    checksum,
+    size: archive.size,
+    fileName: archiveFileName(name, norm, archive),
+    dependencies: Array.isArray(archive.dependencies) ? archive.dependencies : [],
+  };
+}
+
 /**
  * 安装库与其依赖。精确版本目录已发布即复用；依赖没写版本、或已装的某个版本满足约束时用已装的（离线可用、不顺手升级），否则装满足约束的最新版。
- * @param {{dependencies?: boolean}} [o]  dependencies:false 只装这一个（锁里已经列全闭包时）
+ * 提供了有效 archive（含 url 与 checksum）且 spec 指明精确版本时，直接走校验归档下载，跳过 5 MB 全量库索引。
+ * @param {{dependencies?: boolean, archive?: {url: string, checksum: string, size?: number|string, fileName?: string, archiveFileName?: string, dependencies?: Array<{name: string, version?: string}>}}} [o]
  */
-export async function installLibrary(ctx, spec, seen = new Set(), { dependencies = true } = {}) {
+export async function installLibrary(ctx, spec, seen = new Set(), { dependencies = true, archive } = {}) {
   throwIfAborted(ctx.signal, 'install library');
   const { name, version } = parseSpec(spec);
-  const index = await libraryIndex(ctx);
   let realName = name;
-  let versions = index[name];
-  if (!versions) {
-    realName = lookupLibraryName(index, name);
-    versions = realName ? index[realName] : undefined;
+  let entry = directArchiveEntry(name, version, archive);
+  if (!entry) {
+    const index = await libraryIndex(ctx);
+    let versions = index[name];
+    if (!versions) {
+      realName = lookupLibraryName(index, name);
+      versions = realName ? index[realName] : undefined;
+    }
+    if (!versions) throw fail('LIBRARY_UNKNOWN', `library "${name}" not in the Arduino library index`, { exit: EXIT.USAGE, fix: `iterb lib search ${name}` });
+    entry = pickVersion(versions, version);
+    if (!entry) throw fail('LIBRARY_VERSION_UNKNOWN', `${name}@${version} not found`, { exit: EXIT.USAGE, details: { versions: versions.map((v) => v.version) } });
   }
-  if (!versions) throw fail('LIBRARY_UNKNOWN', `library "${name}" not in the Arduino library index`, { exit: EXIT.USAGE, fix: `iterb lib search ${name}` });
-  const entry = pickVersion(versions, version);
-  if (!entry) throw fail('LIBRARY_VERSION_UNKNOWN', `${name}@${version} not found`, { exit: EXIT.USAGE, details: { versions: versions.map((v) => v.version) } });
   const nameDir = path.join(dirs(ctx.env).libraries, folderName(realName));
   await migrateName(nameDir, ctx.signal);
   const dir = path.join(nameDir, versionFolder(entry.version));
@@ -426,9 +537,9 @@ const listLibraries = async (ctx) => (await storeLibraries(ctx)).map(({ name, ve
 
 export { satisfies as satisfiesVersion };
 
-export async function libraryCommand(ctx, [action, ...rest]) {
+export async function libraryCommand(ctx, [action, ...rest], opts) {
   if (action === 'search') return searchLibraries(ctx, rest.join(' '));
-  if (action === 'install' && rest[0]) return installLibrary(ctx, rest.join(' '));
+  if (action === 'install' && rest[0]) return installLibrary(ctx, rest.join(' '), new Set(), opts);
   if (action === 'list') return listLibraries(ctx);
   if (action === 'update') return { libraries: await updateLibraryIndex(ctx) };
   throw fail('USAGE', 'usage: iterb lib search <text> | install <name[@version]> | list | update', { exit: EXIT.USAGE });

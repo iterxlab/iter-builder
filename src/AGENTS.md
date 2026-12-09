@@ -13,7 +13,7 @@ version.mjs: VERSION 常量，唯一来源 package.json。
 runtime-info.mjs: runtimeInfo() 无参数公开身份合同（iterb.runtime/1）；包版本、API 版本与 bin/src/package.json 原始字节摘要分离（排除 .git/node_modules/AGENTS.md/CLAUDE.md，保证源码树与 npm 包摘要一致；目录遍历与文件读取并行化，按字典序喂入 SHA-256）；不建上下文、不安装、不联网，拒绝运行树内链接。
 
 子模块
-core/ - 错误、取消语义、配置/目录、文件原语（含跨进程安装锁）、子进程、日志
+core/ - 错误、取消语义、网络重试/超时诊断、配置/目录、文件原语（含跨进程安装锁）、子进程、日志
 store/ - 多源索引、宿主匹配、下载、解包、按需安装、库管理
 arduino/ - 属性语义、平台文件、构建上下文、sketch 预处理、库模型
 build/ - 配方执行、编译单元、依赖发现、core 与缓存、产物、编排入口

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 build/index 的 build/defaultBuildDir，arduino/context 的 resolveBoard/ensureReferencedTools，
  *          arduino/platform 的 loadPlatformFiles，build/recipe 的 recipeCommand，./discovery 的端口能力，core/proc。
- * [OUTPUT]: 对外提供 uploadSketch(ctx, {sketch, fqbn, platformVersion?, port?, buildDir?, inputDir?, verify?, virtual?, lockedLibraries?, data?, dataOnly?, signal?}) → {port, tool, command, data?, virtual?}、
+ * [OUTPUT]: 对外提供 uploadSketch(ctx, {sketch, fqbn, platformVersion?, port?, buildDir?, inputDir?, verify?, virtual?, lockedLibraries?, lockedLibraryArchives?, data?, dataOnly?, signal?}) → {port, tool, command, data?, virtual?}、
  *           data：true 或 {dir, filesystem, partition?}，固件之后用同一条上传配方把文件系统镜像写到数据分区偏移；dataOnly 只写镜像。
  *           prepareUpload(ctx, {fqbn, platformVersion, build?}) 预装上传与串口工具（build:true 连同编译配方引用的工具，之后离线可编译；开装前经 log.plan 报下载清单）、touch1200。
  *          --virtual：同一条配方命令烧进本机虚拟芯片（device/virtual），逐字节比对 + avr8js 运行读回的 Flash。
@@ -79,7 +79,7 @@ function uploadProps(board, tool, { port, inputDir, project, verbose, verify }) 
 
 async function artifactsReady(ctx, req) {
   if (req.inputDir) return { dir: path.resolve(req.inputDir), sketch: req.sketch ? await loadSketch(req.sketch) : null };
-  const r = await build(ctx, { sketch: req.sketch, fqbn: req.fqbn, buildDir: req.buildDir, platformVersion: req.platformVersion, lockedLibraries: req.lockedLibraries, data: req.data, signal: req.signal });
+  const r = await build(ctx, { sketch: req.sketch, fqbn: req.fqbn, buildDir: req.buildDir, platformVersion: req.platformVersion, lockedLibraries: req.lockedLibraries, lockedLibraryArchives: req.lockedLibraryArchives, data: req.data, signal: req.signal });
   return { dir: r.buildDir, sketch: await loadSketch(req.sketch), data: r.data };
 }
 

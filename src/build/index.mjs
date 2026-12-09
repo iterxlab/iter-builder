@@ -1,12 +1,12 @@
 /**
  * [INPUT]: 依赖 arduino/{context,sketch,libraries,properties}，./{recipe,compile,objcache,discover,early,core,outputs,data,progress}，store/libraries 的版本化库存储，core/{config,fsx,jobs}，native 的 useNativeTools。
- * [OUTPUT]: 对外提供 defaultBuildDir、build(ctx, {sketch, fqbn, buildDir?, outputDir?, clean?, lock?, libraries?, lockedLibraries?, properties?, extraSources?, onDemandSources?, data?, variant?}) → BuildResult（含 tools 闭包；给了 data 时含 data 段与镜像 artifact）。
+ * [OUTPUT]: 对外提供 defaultBuildDir、build(ctx, {sketch, fqbn, buildDir?, outputDir?, clean?, lock?, libraries?, lockedLibraries?, lockedLibraryArchives?, properties?, extraSources?, onDemandSources?, data?, variant?}) → BuildResult（含 tools 闭包；给了 data 时含 data 段与镜像 artifact）。
  *          onDemandSources：按需链接的额外编译单元，归档进 <buildDir>/extras/on-demand.a 放在链接目标的最后，像静态库成员一样只在被（强）引用时链进固件。
  *          variant：'device'（缺省）| 'sim'，只作进度事件的标签（prepareSimulation / simulate 的内部构建传 'sim'），并行的设备版与仿真版据此区分。
  *          properties：与 arduino-cli --build-property 同语义的 key=value 覆盖。
  *          存在 iterb.lock.json 时按锁定版本构建并核对，--lock 重写锁。
  *          构建目录跨进程互斥：从作废 / 建目录到产物列出与导出都持有 <buildDir>.lock（core/fsx 的 withLock），同一 cache/builds/<键> 上并行的另一个构建等这次整次结束。
- *          lockedLibraries（"Name@version"）或同平台 iterb.lock.json 的 libraries：库存储与 sketchbook 里只有锁定的确切版本可见，缺的确切版本按需装进存储。
+ *          lockedLibraries（"Name@version"）或同平台 iterb.lock.json 的 libraries：库存储与 sketchbook 里只有锁定的确切版本可见，缺的确切版本按需装进存储；给了 lockedLibraryArchives（spec → {url, checksum, size?, fileName?}）时跳过 5 MB 库索引直接校验下载。
  * [POS]: build 的编排入口；与 Arduino 构建流水线同序：prebuild → sketch → libraries → core → link → objcopy →
  *        bootloader 合并 → size（严格串行，与 Arduino 同语义），所有芯片差异都来自平台配方数据，这里没有任何芯片分支。
  *        sketch 提前编译（./early）：发现里 sketch 链一定下就并行编译 sketch，能证明串行时必然同样失败的编译错误立即报出并停掉发现（根因优先于随之而来的 ABORTED），
@@ -186,12 +186,28 @@ async function prepareBuildDir(buildDir, board, clean) {
   await writeJsonAtomic(file, options);
 }
 
+function findLockedArchive(archives, pin) {
+  if (!archives || typeof archives !== 'object') return undefined;
+  const norm = libraryIndexVersion(pin.version);
+  const direct = archives instanceof Map
+    ? (archives.get(`${pin.name}@${pin.version}`) ?? archives.get(`${pin.name}@${norm}`))
+    : (archives[`${pin.name}@${pin.version}`] ?? archives[`${pin.name}@${norm}`]);
+  if (direct) return direct;
+  const entries = archives instanceof Map ? archives.entries() : Object.entries(archives);
+  for (const [k, v] of entries) {
+    const at = String(k).lastIndexOf('@');
+    if (at <= 0) continue;
+    if (sameLibraryName(k.slice(0, at), pin.name) && libraryIndexVersion(k.slice(at + 1)) === norm) return v;
+  }
+  return undefined;
+}
+
 /* ------------------------------------------------------------------ *
  *  库候选。项目自己的库根（--library 目录、<sketch>/libraries）与平台库照常扫描；全局视图 = 版本化库存储 + Arduino sketchbook：
  *  - 没有锁：存储里每个库名的最高版本 + sketchbook 全部（与以前“装了什么用什么”一致，只是同名多版本时取最高）；
  *  - 有锁：全局视图里只留锁定的 名称+版本（存储按版本目录、sketchbook 按 library.properties 版本，都按索引规范形比较），
  *    任何根里与锁同名、版本不同的库都不可见（一次构建里同一个库只有一个版本），没锁的全局库不可见；
- *    锁里有、哪里都找不到的确切版本按需装进存储（不带依赖：锁本身就是闭包），装完重新解析。
+ *    锁里有、哪里都找不到的确切版本按需装进存储（不带依赖：锁本身就是闭包；有 lockedLibraryArchives 则直连校验归档跳过库索引），装完重新解析。
  * ------------------------------------------------------------------ */
 async function libraryCandidates(ctx, board, sketch, req, pins, installed = false) {
   /* --library 目录按调用方的 cwd 解析成绝对路径：配方在固定工作目录里执行（recipe 的 RECIPE_CWD），相对写法不能留到命令里 */
@@ -221,7 +237,12 @@ async function libraryCandidates(ctx, board, sketch, req, pins, installed = fals
       exit: EXIT.ENV, details: { unmet }, fix: 'check the locked names and versions against: iterb lib list',
     });
   }
-  for (const p of unmet) await installLibrary(ctx, `${p.name}@${p.version}`, new Set(), { dependencies: false });
+  for (const p of unmet) {
+    await installLibrary(ctx, `${p.name}@${p.version}`, new Set(), {
+      dependencies: false,
+      archive: findLockedArchive(req.lockedLibraryArchives, p),
+    });
+  }
   return libraryCandidates(ctx, board, sketch, req, pins, true);
 }
 
@@ -309,9 +330,10 @@ async function linkKey(buildDir, recipeText, objects) {
 
 /**
  * @param {{env, cfg, log}} ctx
- * @param {{sketch: string, fqbn: string, platformVersion?: string, buildDir?: string, outputDir?: string, clean?: boolean, lock?: boolean, libraries?: string[], lockedLibraries?: Array<string|{name: string, version: string}>, properties?: string[], extraSources?: string[], onDemandSources?: string[], data?: true|{dir?: string, filesystem?: string, partition?: string}, signal?: AbortSignal}} req
+ * @param {{sketch: string, fqbn: string, platformVersion?: string, buildDir?: string, outputDir?: string, clean?: boolean, lock?: boolean, libraries?: string[], lockedLibraries?: Array<string|{name: string, version: string}>, lockedLibraryArchives?: Record<string, {url: string, checksum: string, size?: number|string, fileName?: string}>, properties?: string[], extraSources?: string[], onDemandSources?: string[], data?: true|{dir?: string, filesystem?: string, partition?: string}, signal?: AbortSignal}} req
  *   platformVersion：显式钉平台版本（缺则按需安装该版本），优先于 iterb.lock；不给则锁文件 → 已装最高 → 索引最新。
  *   lockedLibraries：库的确切版本集（["Name@version"]，与 iterb lib install 同写法；也接受 {name, version}），优先于 iterb.lock 的 libraries；见 libraryCandidates。
+ *   lockedLibraryArchives：可选的已校验归档映射（"Name@version" → {url, checksum, size?, fileName?}），按需安装缺失锁库时直接走校验下载、跳过 5 MB 库索引。
  *   extraSources：额外的独立编译单元（绝对路径），与 sketch 同一组 include 编译并一起链接（仿真变体的固件替身）；链接时排在 sketch 的目标文件之前，sketch 与库的数据保持设备构建里的相邻关系。
  *   onDemandSources：按需链接的额外编译单元（绝对路径），同样编译，但归档进 <buildDir>/extras/on-demand.a、排在全部目标文件之后链接，只在被（强）引用时链进固件（onDemandArchive）。
  *   data：true（<sketch>/data，LittleFS）或 {dir, filesystem: 'littlefs'|'spiffs', partition?}：额外产出文件系统镜像 artifact 与结果的 data 段（build/data.mjs）。

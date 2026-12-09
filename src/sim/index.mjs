@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 node:util 的 inspect，./esp/random 的 DEFAULT_SEED/SEEDED_ENTRIES，core/abort 的 withSignal，build/index 的 build/buildIdentity（采用设备构建时核对构建身份），build/progress 的 buildProgress，arduino/sketch 的 loadSketch/sketchSourcesDigest，arduino/context 的 resolveBoard/ensureReferencedTools（读平台随库 sdkconfig），devices/index 的 DEVICE_TYPES（simCapabilities），arduino/platform 的 FQBN 工具，core/fsx 的 sha256File，store/gc 的 useBuildDir（运行期间占用用到的构建目录，不被容量淘汰），./engines/*（avr、espemu、qemu、rp2040、renode）、./simtime 的 simClock、./world/*（电路合同、设备世界、断言）、./esp/link-audit、device/monitor 的 parseDuration。
  * [OUTPUT]: 对外提供 simulateCmake(ctx, {sketch, chip?, buildType?, defines?, toolchainFile?, ...同 simulate})、
- *           simulate(ctx, {sketch, fqbn, duration, platformVersion, buildDir, libraries, lockedLibraries, properties, signal, onSerial, until, expect, gdb, cpu, circuit, onDeviceEvent, control, realtime, unsupported, eeprom, data, seed, mediaRoots})
+ *           simulate(ctx, {sketch, fqbn, duration, platformVersion, buildDir, libraries, lockedLibraries, lockedLibraryArchives, properties, signal, onSerial, until, expect, gdb, cpu, circuit, onDeviceEvent, control, realtime, unsupported, eeprom, data, seed, mediaRoots})
  *           → {engine, fqbn, simulatedMs, serial, pins, notes, stoppedBy, stoppedAtUs?, clock, firmware, random, fault?, expectations?, gdb?, cpu?, devices?, checks?, probes?, unsupported?, text?, boot?, warnings?, eeprom?, data?, radio?}；circuit.stopOnFailure 时确定失败按检查点返回 check-failed 与实际固件微秒时刻。
  *           mediaRoots：允许场景文件参数（vc0706 frame 的 file）读取的目录（绝对路径，world/media 按真实路径判定），不给即一律拒绝；不合法在构建前报 USAGE。
  *           seed：运行种子（非负安全整数，不给为固定默认值 DEFAULT_SEED，不合法报 USAGE）。random（总有）：ESP32 族接电路时 {level: 'library', via: 'hal-shim', seed}——固件的硬件随机数
@@ -457,7 +457,7 @@ const simVariant = (arch) => (arch === 'rp2040' ? rp2040SimVariant(arch) : espSi
 function simBuildRequest(req, fqbn, wired) {
   const variant = wired ? simVariant(parseFqbn(fqbn).arch) : {};
   return {
-    sketch: req.sketch, fqbn, platformVersion: req.platformVersion, buildDir: req.buildDir, signal: req.signal, libraries: req.libraries, lockedLibraries: req.lockedLibraries,
+    sketch: req.sketch, fqbn, platformVersion: req.platformVersion, buildDir: req.buildDir, signal: req.signal, libraries: req.libraries, lockedLibraries: req.lockedLibraries, lockedLibraryArchives: req.lockedLibraryArchives,
     extraSources: variant.extraSources, onDemandSources: variant.onDemandSources, properties: mergeProperties(req.properties ?? [], variant.properties ?? []), data: req.data,
   };
 }

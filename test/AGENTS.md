@@ -25,7 +25,7 @@ sim/tof.test.mjs / sim/tof.firmware.test.mjs: ToF 模型 I2C、时序、供电�
 
 build.test.mjs/objcache.test.mjs：GCC 发现参数优化、自定义/传统配方保留、日志命令不变但实际 argv 变化时缓存失效；ASCII 配方夹具不依赖可能含中文的系统 TEMP。
 
-library-index-refill.test.mjs: 索引缺失补取（假 fetch）：首次部分失败后查不到的平台 / builtin 工具补取缺的索引（已缓存的不重取）、补取仍失败报 INDEX_UNAVAILABLE 列出失败源且每个上下文只补一次、索引齐全时照旧 PLATFORM_UNKNOWN / TOOL_UNKNOWN 且不联网、补取中取消抛 ABORTED。
+index-refill.test.mjs: 索引缺失补取与瞬时重试（假 fetch）：首次部分失败后查不到的平台 / builtin 工具补取缺的索引（已缓存的不重取）、补取仍失败报 INDEX_UNAVAILABLE 列出失败源且每个上下文只补一次、索引齐全时照旧 PLATFORM_UNKNOWN / TOOL_UNKNOWN 且不联网、补取中取消抛 ABORTED、单源瞬时 503/超时重试成功且全部超时报 timed out。
 store.test.mjs: 版本库并存与 A/B/A 锁视图、空锁、冲突锁拒绝、离线迁移恢复、并发安装与独立取消。
 discover-cache.test.mjs 新增跨项目/设备仿真共享，以及本地头文件内容、遮蔽和宏变化失效检查。
 
@@ -51,7 +51,7 @@ sim/wifi-client.test.mjs: 虚拟手机离线协议回归（2026-11-20）：只�
 sim/softap-client.firmware.test.mjs: 虚拟手机连真实固件热点（2026-11-20）：C3 / S3 WebServer、C3 ESPAsyncWebServer、TB6612 小车命令与 500 ms 自动停车、错误口令与 SSID 不同连不上、没开 AP 的固件 no-ap（经典 ESP32 拒绝虚拟手机的能力判定在 capabilities.test.mjs）；ITERB_E2E=1 开启。
 sim/switch-actuator.firmware.test.mjs: UNO 与 ESP32-C3 真实 GPIO 固件驱动低有效蜂鸣器与高有效继电器，分别记录 150 ms、350 ms 两次工作区间；经典 ESP32（QEMU）只验证墙钟标记；ITERB_E2E=1 开启。
 properties.test.mjs: 属性解析、宿主覆盖、菜单、嵌套展开、命令切分（含空参数丢弃）、配方字典序、FQBN、USB 识别。
-store.test.mjs: 版本比较、宿主回退、校验和格式、tar.gz/zip 零依赖解包（符号链接、可执行位、路径穿越与逃逸链接拒绝），夹具现场生成；取消中的下载及时 ABORTED 且不留 .part/锁、整文件流式哈希校验零二次读盘与 206/416 回退 hashFile 复验、断点续传（镜像中断由下一个源 Range 接续、全部源网络失败保留 .part 下次续、校验不符作废）、ensureTools/ensureReferencedTools 多工具受控并发下载与去重、死进程的锁与暂存被回收、活进程的锁照常阻塞并报 STORE_LOCK_BUSY、等锁可取消、回收不放进两个持有者。
+store.test.mjs: 版本比较、宿主回退、校验和格式、tar.gz/zip 零依赖解包（符号链接、可执行位、路径穿越与逃逸链接拒绝），夹具现场生成；取消中的下载及时 ABORTED 且不留 .part/锁、整文件流式哈希校验零二次读盘与 206/416 回退 hashFile 复验、断点续传（镜像中断由下一个源 Range 接续、全部源网络失败保留 .part 下次续、校验不符作废）、HTTP 429/408 重试与 404 不重试、内部 ABORT_ERR 格式化为 timed out、ensureTools/ensureReferencedTools 多工具受控并发下载与去重、死进程的锁与暂存被回收、活进程的锁照常阻塞并报 STORE_LOCK_BUSY、等锁可取消、回收不放进两个持有者。
 prepare.test.mjs: prepare 离线回归（假索引 + 现造归档）：build:true 只装编译配方引用的工具、plan 下载清单（平台先报、完整清单含平台，fileName 与 progress label 一致、bytes 为索引字节数之和）、全部已装时清单为空不下载、不带 build 不装编译工具；mirror export 的树（归档 + 索引快照 + manifest）在上游全部不可达时足以装好同一块板、库索引取自快照。
 build.test.mjs: 原型生成、.ino 合并形状、sketch 命名规则、depfile 解析、bootloader 合并（覆盖语义、.bin bootloader、规范化 HEX）、锁文件版本与漂移判定。
 native.test.mjs: esptool 替身参数判定、merge-bin 填充、合成 ELF 的 elf2image 与真 esptool 5.3.1 黄金 sha256 一致（esp32 + esp32c6）、builtin 按标记识别真 esptool、gen_esp32part 记忆的键与不记忆的情形。
@@ -134,7 +134,7 @@ sim/artifact.test.mjs: 仿真产物复用：源码、产物文件、板卡、ske
 sim/esp-soft-i2c.test.mjs: ESP GPIO 行协议上的软件 I2C 写事务与 ACK 汇入接线的 I2cBus，硬件 Wire 只投递一次。
 core-key.test.mjs: core 缓存键：sketch 目录换位置、换写法不影响键，sketch 头文件内容变了键必变，以 sketch 路径为前缀的其他路径不被误换；编译工作目录入键（构建目录作 cwd 时为占位符）。
 recipe-cwd.test.mjs: 配方固定工作目录：另一个调用方 cwd（另一个工作树）里同内容的另一份 sketch，库单元全部从全局目标文件缓存复制、core 缓存命中，目标文件里嵌的是固定工作目录；改了库源文件照样重编；相对写法的 --library 按调用方 cwd 解析。
-library-store.test.mjs: 版本化库仓库：多版本并存、精确/空锁、旧布局迁移与恢复、同版本并发安装与独立取消。
+library-store.test.mjs: 版本化库仓库：多版本并存、精确/空锁、旧布局迁移与恢复、同版本并发安装与独立取消、库索引流式下载/空闲超时/3 次重试/Electron ABORT_ERR 结构化为 INDEX_UNAVAILABLE/冷缓存并发去重、镜像失败记录与 404 不重试、坏 gzip 重试，以及 installLibrary/api.lib/build lockedLibraryArchives 跳过库索引的已校验归档直连快路径。
 sim/sketches/: 上述固件的 sketch，每个文件头说明它验证什么。
 e2e/data.test.mjs: ITERB_E2E=1 时联网：ESP32-C3 LittleFS 镜像由 mklittlefs 解包回原文件、esp-emu 与 QEMU（经典 ESP32）里固件读出 data/、SPIFFS、ESP8266 boards.txt 布局、结构化错误、上传命令把镜像写到分区偏移。
 e2e/uno.test.mjs: ITERB_E2E=1 时联网：空 ITERB_HOME 安装 arduino:avr@1.8.8 → UNO 固件 sha256 与 arduino-cli 一致 → 仿真串口与 D13。

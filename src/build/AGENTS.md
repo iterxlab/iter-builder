@@ -6,7 +6,7 @@ GCC -E 库发现省去 -CC/-C 注释和输出行标记（-P），保留普通代
 
 构建身份的 recipe 摘要包含工具闭包的实际目录；仅工具联接目标变化时，也不能把旧设备产物直接交给仿真。
 
-版本库与共享缓存：build 的 lockedLibraries 精确闭包优先于同平台锁，空锁隐藏全局库；版本库目录发布后不可变。discover-v5 使用 objcache 的 commandKeyer 归一化命令、平台/工具身份与可变目录清单，核对实际打开的可变头文件内容，跨项目和设备/仿真构建共享；全部缓存发布完成后返回。显式库锁覆盖旧锁的库核对，平台/工具仍核对。
+版本库与共享缓存：build 的 lockedLibraries 精确闭包优先于同平台锁，空锁隐藏全局库；提供 lockedLibraryArchives 时缺失锁库直连校验归档跳过 5 MB 库索引；版本库目录发布后不可变。discover-v5 使用 objcache 的 commandKeyer 归一化命令、平台/工具身份与可变目录清单，核对实际打开的可变头文件内容，跨项目和设备/仿真构建共享；全部缓存发布完成后返回。显式库锁覆盖旧锁的库核对，平台/工具仍核对。
 
 成员清单
 index.mjs: 构建编排 build()（构建目录跨进程互斥：<buildDir>.lock 覆盖作废 / 建目录到产物导出，并行的同键构建排队；extraSources 的额外编译单元——仿真变体的固件替身——排在 sketch 的目标文件之前链接，sketch → 库 → core 的数据保持设备构建里的先后与相邻；onDemandSources 的按需链接单元经平台 recipe.ar.pattern 归档进 extras/on-demand.a、排在全部目标文件之后，像静态库成员一样只在被强引用时链进固件（弱引用不取，替身接管驱动时“驱动在不在固件里”与设备构建一致），成员没变不重归档；结果带构建身份 identity：iterb-build-identity/1 的 sketch 内容/配方/库候选三部分摘要与 data 摘要，不含构建目录与 sketch 位置，buildIdentity() 不构建算同一身份；进度：进入 discover/sketch/libraries/core/link/image/done 时发 phase（发现一结束就进入 sketch，未编完的提前编译算 sketch 阶段），三个编译阶段发 units，variant 'device'|'sim' 只作事件标签；全部配方子进程共用 processJobLimit(cfg.jobs)，并行构建合计不超过 jobs；platformVersion 显式钉平台版本 > iterb.lock > 已装最高；data 时编译前校验、objcopy 后出镜像），Arduino 同序流水线（prebuild → sketch → libraries → core → link → objcopy → size → postbuild，严格串行），构建选项变更整目录作废，链接戳让无改动重编跳过 link/objcopy/size，分段计时；<buildDir>.lock 即 store/gc 的 buildDirLock，也是容量淘汰与 gc 的互斥（构建中的目录不被移走）；编译了单元时结束前调用 store/gc 的 trimCaches 把全局目标文件 + 发现缓存 + 缺省位置的构建目录淘汰到容量上限（带本构建缓存写入结束的时刻 writtenBy，并行构建之后才开始的那次淘汰直接共用）。

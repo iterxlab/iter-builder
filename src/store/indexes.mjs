@@ -1,20 +1,22 @@
 /**
- * [INPUT]: 依赖 core/config 的 dirs/loadConfig，core/fsx 的原子写，core/mirror 的索引快照候选，全局 fetch。
+ * [INPUT]: 依赖 core/abort、core/net（重试/错误诊断）、core/config 的 dirs/loadConfig，core/fsx 的原子写，core/mirror 的索引快照候选，全局 fetch。
  * [OUTPUT]: 对外提供 updateIndexes、loadCatalog、findInCatalog（查不到且有索引从未取到时补取一次，仍缺则报 INDEX_UNAVAILABLE 并列出失败源）、
  *           findPlatform、findTool、searchBoards、compareVersions。
- * [POS]: store 的索引层；拉取并合并 Arduino package_index.json（多源，ctx.signal 取消即整体 ABORTED），是“有哪些板卡/平台/工具”的唯一真相源。
+ * [POS]: store 的索引层；拉取并合并 Arduino package_index.json（多源，每候选源对瞬时网络/超时/408/429/5xx 最多 3 次重试并将内部超时格式化为 timed out，ctx.signal 取消即整体 ABORTED），是“有哪些板卡/平台/工具”的唯一真相源。
  *        配了 ITERB_MIRRORS 时每个索引先取团队镜像里的同名快照，取不到再回上游（上游被墙或很慢时不卡在索引上）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { anySignal, throwIfAborted } from '../core/abort.mjs';
+import { abortError, anySignal, throwIfAborted } from '../core/abort.mjs';
 import { dirs } from '../core/config.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
 import { readJson, sha256, writeJsonAtomic } from '../core/fsx.mjs';
 import { indexCandidates } from '../core/mirror.mjs';
+import { formatFetchError, isRetryableHttpStatus, positiveMs, retryBaseMs, sleepAbortable } from '../core/net.mjs';
 
 const FETCH_TIMEOUT_MS = 60_000;
+const INDEX_ATTEMPTS = 3;
 
 /* ------------------------------------------------------------------ *
  *  版本比较：major.minor.patch[-pre]；预发布版低于正式版（零分配字符扫描）
@@ -89,21 +91,40 @@ function indexFile(env, url) {
 
 async function fetchIndex(url, env, fetchImpl, signal) {
   const file = indexFile(env, url);
+  const timeoutMs = positiveMs(env?.ITERB_INDEX_TIMEOUT_MS, FETCH_TIMEOUT_MS);
+  const baseDelay = retryBaseMs(env);
   const errors = [];
   for (const source of indexCandidates(url, path.basename(file), env)) {
-    try {
-      const res = await fetchImpl(source.url, { signal: anySignal([signal, AbortSignal.timeout(FETCH_TIMEOUT_MS)]), redirect: 'follow' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      /* 快照与本机缓存同形 {url, fetchedAt, body}，url 必须就是这个索引 */
-      const body = source.snapshot ? (json?.url === url ? json.body : null) : json;
-      if (!Array.isArray(body?.packages)) throw new Error(source.snapshot ? `not a snapshot of ${url}` : 'not a package_index (no packages[])');
-      await writeJsonAtomic(file, { url, fetchedAt: new Date().toISOString(), body });
-      return body.packages.length;
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      errors.push(source.snapshot ? `${new URL(source.url).host}: ${e.message}` : e.message);
+    let lastMsg = null;
+    for (let attempt = 1; attempt <= INDEX_ATTEMPTS; attempt++) {
+      if (signal?.aborted) throw abortError(signal, 'index update');
+      try {
+        const res = await fetchImpl(source.url, { signal: anySignal([signal, AbortSignal.timeout(timeoutMs)]), redirect: 'follow' });
+        if (!res.ok) {
+          const err = new Error(`HTTP ${res.status}`);
+          err.httpStatus = res.status;
+          throw err;
+        }
+        const json = await res.json();
+        /* 快照与本机缓存同形 {url, fetchedAt, body}，url 必须就是这个索引 */
+        const body = source.snapshot ? (json?.url === url ? json.body : null) : json;
+        if (!Array.isArray(body?.packages)) {
+          const err = new Error(source.snapshot ? `not a snapshot of ${url}` : 'not a package_index (no packages[])');
+          err.noRetry = true;
+          throw err;
+        }
+        await writeJsonAtomic(file, { url, fetchedAt: new Date().toISOString(), body });
+        return body.packages.length;
+      } catch (e) {
+        if (signal?.aborted) throw abortError(signal, 'index update');
+        lastMsg = formatFetchError(e, '', signal);
+        const stop = e?.noRetry || (e?.httpStatus != null && !isRetryableHttpStatus(e.httpStatus));
+        if (stop || attempt >= INDEX_ATTEMPTS) break;
+        try { await sleepAbortable(baseDelay * attempt, signal); }
+        catch { throw abortError(signal, 'index update'); }
+      }
     }
+    if (lastMsg) errors.push(source.snapshot ? `${new URL(source.url).host}: ${lastMsg}` : lastMsg);
   }
   throw new Error(errors.join('; '));
 }

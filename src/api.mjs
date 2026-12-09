@@ -167,7 +167,7 @@ export const simCapabilities = hosted(async (ctx, reqObj) => {
   return simCaps(ctx, expanded);
 });
 
-export const lib = hosted(async (ctx, args) => (await loadLibraries()).libraryCommand(ctx, args));
+export const lib = hosted(async (ctx, args, opts) => (await loadLibraries()).libraryCommand(ctx, args, opts));
 export const doctor = hosted(async (ctx) => (await loadDoctor()).runDoctor(ctx));
 export const gc = hosted(async (ctx, opts) => (await loadGc()).collectGarbage(ctx, opts));
 export const newSketch = hosted(async (ctx, dir) => (await loadSketch()).createSketch(dir));

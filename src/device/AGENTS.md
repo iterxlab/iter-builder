@@ -2,7 +2,7 @@
 
 > L2 | 父级: ../AGENTS.md
 
-upload/debug 的内部构建透传 lockedLibraries，与直接 build 使用同一项目精确库视图。
+upload/debug 的内部构建透传 lockedLibraries 与 lockedLibraryArchives，与直接 build 使用同一项目精确库视图。
 
 成员清单
 pluggable.mjs: Arduino pluggable 协议客户端（stdin/stdout JSON 流切分、call/next/close），builtinToolDep 选定 builtin 工具版本（已装最新，否则索引最新）、ensureBuiltinTool 按需安装。

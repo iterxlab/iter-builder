@@ -1,10 +1,10 @@
 /**
- * [INPUT]: 依赖全局 fetch、node:fs、node:crypto，core/fsx 的锁与原子 rename。
+ * [INPUT]: 依赖全局 fetch、node:fs、node:crypto，core/fsx 的锁与原子 rename，core/abort、core/net（重试判定/退避/错误诊断）。
  * [OUTPUT]: 对外提供 download({url, checksum, size, fileName}, {env, log, fetch, signal}) → 本地归档路径、parseChecksum、
  *           exportMirror（导出内容寻址镜像树 sha256/<hex>/<文件名> 与索引快照 indexes/，附 manifest.json）。
  * [POS]: store 的字节层；按校验和内容寻址落盘，依次尝试镜像候选（core/mirror）再回退官方源，Range 断点续传，
  *        整文件下载在流式落盘的同时计算校验和（省掉二次全量读盘；断点续传与 416 仍走 hashFile 复验），校验通过才提升为正式文件，已存在直接复用（离线安全）。
- *        调用方取消（ctx.signal）与 30 分钟超时合并成请求的 signal；取消即删 .part、释放锁、抛 ABORTED。
+ *        单源重试覆盖网络错误、内部超时及 HTTP 408/429/5xx（带可取消短退避，内部超时格式化为 timed out）；调用方取消（ctx.signal）与 30 分钟超时合并成请求的 signal，取消即删 .part、释放锁、抛 ABORTED。
  *        .part 只按校验和归属（同一份字节，换源接着续）：网络失败保留，下次调用（含进程重启后）从断点继续；只有校验不符才作废。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -19,6 +19,7 @@ import { fail, EXIT } from '../core/errors.mjs';
 import { abortError, anySignal } from '../core/abort.mjs';
 import { exists, renameRetry, withLock } from '../core/fsx.mjs';
 import { candidates } from '../core/mirror.mjs';
+import { formatFetchError, isRetryableHttpStatus, retryBaseMs, sleepAbortable } from '../core/net.mjs';
 
 const ALGOS = { 'SHA-256': 'sha256', 'SHA-1': 'sha1', MD5: 'md5' };
 
@@ -43,7 +44,11 @@ async function fetchRange(fetchImpl, url, offset, signal) {
   const headers = offset ? { Range: `bytes=${offset}-` } : {};
   const res = await fetchImpl(url, { headers, redirect: 'follow', signal });
   if (res.status === 416) return { done: true };
-  if (!res.ok) throw fail('DOWNLOAD_FAILED', `GET ${url} → HTTP ${res.status}`, { exit: EXIT.ENV, fix: 'check the network, then retry (download resumes)' });
+  if (!res.ok) {
+    const err = fail('DOWNLOAD_FAILED', `GET ${url} → HTTP ${res.status}`, { exit: EXIT.ENV, fix: 'check the network, then retry (download resumes)' });
+    err.httpStatus = res.status;
+    throw err;
+  }
   return { res, append: offset > 0 && res.status === 206 };
 }
 
@@ -90,7 +95,7 @@ export async function download(item, { env = process.env, log, fetch: fetchImpl 
     for (const url of candidates(item.url, { env, algo, hex, fileName: item.fileName })) {
       log.step(`download ${item.fileName}${url === item.url ? '' : ` (mirror ${new URL(url).host})`}`);
       try {
-        const streamed = await fetchWithRetry(fetchImpl, item, url, part, algo, log, signal);
+        const streamed = await fetchWithRetry(fetchImpl, item, url, part, algo, log, signal, env);
         const actual = streamed ?? await hashFile(part, algo);
         if (actual === hex) { await renameRetry(part, dest); return dest; }
         await fs.rm(part, { force: true });
@@ -98,7 +103,7 @@ export async function download(item, { env = process.env, log, fetch: fetchImpl 
       } catch (e) {
         /* 取消不是网络故障：不换下一个源，半截文件作废 */
         if (signal?.aborted) { await fs.rm(part, { force: true }); throw abortError(signal, `download ${item.fileName}`); }
-        errors.push(`${new URL(url).host}: ${e.message}`);
+        errors.push(`${new URL(url).host}: ${formatFetchError(e, '', signal)}`);
       }
     }
     /* 全部源都失败：网络故障留下的 .part 保留，联网后再调用从断点续传 */
@@ -109,10 +114,18 @@ export async function download(item, { env = process.env, log, fetch: fetchImpl 
   }, { signal });
 }
 
-async function fetchWithRetry(fetchImpl, item, url, part, algo, log, signal) {
+async function fetchWithRetry(fetchImpl, item, url, part, algo, log, signal, env) {
+  const baseDelay = retryBaseMs(env);
   for (let attempt = 1; ; attempt++) {
     try { return await fetchTo(fetchImpl, item, url, part, algo, log, signal); }
-    catch (e) { if (signal?.aborted || attempt >= 3 || /HTTP 4\d\d/.test(e.message)) throw e; log.info(`  retry ${attempt}: ${e.message}`); }
+    catch (e) {
+      if (signal?.aborted) throw e;
+      const status = e?.httpStatus ?? (/HTTP (\d{3})\b/.exec(e?.message ?? '')?.[1] ? Number(/HTTP (\d{3})\b/.exec(e.message)[1]) : null);
+      if (attempt >= 3 || (status !== null && !isRetryableHttpStatus(status))) throw e;
+      const reason = formatFetchError(e, '', signal);
+      log?.info?.(`  retry ${attempt}: ${reason}`);
+      await sleepAbortable(baseDelay * attempt, signal);
+    }
   }
 }
 

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 src/store/{indexes,hosts,download,extract,install}.mjs、src/arduino/context.mjs、src/context.mjs、core/fsx 的锁，node:zlib 现场造 tar.gz / zip 夹具，假 fetch。
  * [OUTPUT]: 版本比较、宿主回退、校验和格式、零依赖解包（含符号链接、可执行位、路径穿越拒绝）、取消中的下载（及时 ABORTED、不留 .part/锁）、
- *           整文件流式哈希校验零二次读盘与 206 续传 / 416 回退 hashFile 复验、断点续传（镜像中断由下一个源 Range 接续、全部源网络失败保留 .part 下次续、校验不符作废）、
+ *           整文件流式哈希校验零二次读盘与 206 续传 / 416 回退 hashFile 复验、断点续传（镜像中断由下一个源 Range 接续、全部源网络失败保留 .part 下次续、校验不符作废）、HTTP 429/408 重试与 404 不重试、内部超时格式化为 timed out、
  *           ensureTools / ensureReferencedTools 多工具受控并发安装与去重、
  *           锁回收（死进程的锁与暂存被回收、活进程的锁照常阻塞并以 STORE_LOCK_BUSY 失败、等锁可取消、回收不会放进两个持有者）的回归。
  * [POS]: test 的供应链测试；保证装进来的字节是对的、落点是安全的。
@@ -407,4 +407,52 @@ test('ensureTools and ensureReferencedTools download independent tools with boun
   assert.equal(dup.length, 3);
   assert.equal(dup[0].dir, dup[1].dir);
   assert.equal(dup[2].name, 't2');
+});
+
+test('download retries HTTP 429/408, does not retry 404, and formats internal ABORT_ERR as timed out', async () => {
+  const home = await tmp();
+  const env = { ITERB_HOME: home, ITERB_MIRROR: 'off', ITERB_RETRY_BASE_MS: '0' };
+  const hex = sha256hex(BODY);
+  const item = { url: 'https://example.invalid/retry429.bin', checksum: `SHA-256:${hex}`, fileName: 'retry429.bin' };
+  let calls = 0;
+  const dest = await download(item, {
+    env, log: quietLog,
+    fetch: async () => {
+      calls++;
+      if (calls === 1) return new Response('rate limited', { status: 429 });
+      if (calls === 2) return new Response('request timeout', { status: 408 });
+      return new Response(BODY, { status: 200, headers: { 'content-length': String(BODY.length) } });
+    },
+  });
+  assert.deepEqual(await fs.readFile(dest), BODY);
+  assert.equal(calls, 3, '429 and 408 are both retried');
+
+  /* 404 不重试 */
+  const item404 = { url: 'https://example.invalid/missing.bin', checksum: `SHA-256:${'11'.repeat(32)}`, fileName: 'missing.bin' };
+  let calls404 = 0;
+  await assert.rejects(download(item404, {
+    env, log: quietLog,
+    fetch: async () => { calls404++; return new Response('not found', { status: 404 }); },
+  }), (e) => e.code === 'DOWNLOAD_FAILED' && /HTTP 404/.test(e.message));
+  assert.equal(calls404, 1);
+
+  /* 内部超时 / Electron ABORT_ERR（调用方未取消）：重试 3 次，报 timed out 而非 The operation was aborted */
+  const itemTimeout = { url: 'https://example.invalid/slow.bin', checksum: `SHA-256:${'22'.repeat(32)}`, fileName: 'slow.bin' };
+  let callsTimeout = 0;
+  await assert.rejects(download(itemTimeout, {
+    env, log: quietLog,
+    fetch: async () => {
+      callsTimeout++;
+      const err = new Error('The operation was aborted');
+      err.name = 'AbortError';
+      err.code = 'ABORT_ERR';
+      throw err;
+    },
+  }), (e) => {
+    assert.equal(e.code, 'DOWNLOAD_FAILED');
+    assert.match(e.message, /timed out/i);
+    assert.doesNotMatch(e.message, /The operation was aborted/);
+    return true;
+  });
+  assert.equal(callsTimeout, 3);
 });

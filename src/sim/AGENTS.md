@@ -2,7 +2,7 @@
 
 > L2 | 父级: ../AGENTS.md
 
-simulate/prepareSimulation 的内部构建透传 lockedLibraries，设备与仿真构建共享版本库和依赖发现缓存；内部构建带 variant 'sim'（进度事件与并行的设备构建区分）。
+simulate/prepareSimulation 的内部构建透传 lockedLibraries 与 lockedLibraryArchives，设备与仿真构建共享版本库和依赖发现缓存；内部构建带 variant 'sim'（进度事件与并行的设备构建区分）。
 
 成员清单
 index.mjs: 仿真入口 simulate() 与 prepareSimulation()（构建一次得到仿真产物，simulate({artifact}) 只运行，运行前核对源码与产物指纹，不符报 SIM_ARTIFACT_STALE；给了 deviceBuild 时按构建身份逐项核对，相同且产物未改写就采用设备构建、不编译，否则照常构建并记 differs）、simulationBuildPlan()（不构建：仿真构建是否就是设备构建 sameAsDevice）；devices/index、world/circuit、world/world、5 套仿真引擎（avr/espemu/qemu/renode/rp2040）与 build/cmake 均按需懒加载（无电路仿真、prepareSimulation、simulationBuildPlan 与单引擎仿真零无关引擎和设备模型解析开销）；先构建（ESP32 自动切仿真变体：DIO Flash 仅 QEMU（esp-emu 直接跑 QIO，仿真与设备构建共用 core 缓存）、P4 v3 芯片版本、经典 ESP32（QEMU）的 CPUFreq 取平台 sdkconfig 的 IDF 启动频率——QEMU 换频时 CCOUNT 跳变丢 FreeRTOS 节拍，第三方缺陷的临时缓解，FIXME 在 SIM_OPTIONS；接电路时再链接固件替身并做链接审计），再按 build.mcu / build.chip / 板卡档案选引擎，不支持的芯片诚实返回 SIM_UNSUPPORTED；

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 arduino/context 的 resolveBoard/ensureReferencedTools，build/index 的 build/defaultBuildDir，arduino/sketch 的 loadSketch，node:child_process。
- * [OUTPUT]: 对外提供 debugInfo(ctx, {sketch, fqbn, platformVersion?}) → 调试配置、debugSession(ctx, {..., port?, lockedLibraries?, signal?}) → {info, reason}，
+ * [OUTPUT]: 对外提供 debugInfo(ctx, {sketch, fqbn, platformVersion?}) → 调试配置、debugSession(ctx, {..., port?, lockedLibraries?, lockedLibraryArchives?, signal?}) → {info, reason}，
  *           以及纯函数 debugProps / customConfig / openocdArgs（测试锁住语义）。
  * [POS]: device 的真板调试层；按 Arduino 平台规范的 debug.* 属性（+ debug.additional_config 合并的芯片段）解析
  *        GDB 服务器（OpenOCD）、gdb、elf 与 SVD——与 arduino-cli `debug --info` 同一套数据，零芯片专用代码；
@@ -70,7 +70,7 @@ export function openocdArgs(info, port) {
 /** 真板调试会话：编译 → OpenOCD 作 GDB 服务器 → 打印 gdb 命令，直到 signal 结束（CLI 的 Ctrl+C）/ OpenOCD 退出。 */
 export async function debugSession(ctx, req) {
   const port = req.port ?? 3333;
-  await build(ctx, { sketch: req.sketch, fqbn: req.fqbn, platformVersion: req.platformVersion, buildDir: req.buildDir, lockedLibraries: req.lockedLibraries, signal: req.signal });
+  await build(ctx, { sketch: req.sketch, fqbn: req.fqbn, platformVersion: req.platformVersion, buildDir: req.buildDir, lockedLibraries: req.lockedLibraries, lockedLibraryArchives: req.lockedLibraryArchives, signal: req.signal });
   const info = await debugInfo(ctx, req);
   if (info.server !== 'openocd') throw fail('DEBUG_SERVER_UNSUPPORTED', `debug server "${info.server}" is not supported yet (openocd only)`, { exit: EXIT.ENV });
   const args = openocdArgs(info, port);
