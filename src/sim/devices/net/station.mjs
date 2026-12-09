@@ -19,7 +19,12 @@ export const STATION_TCP = Object.freeze({ mss: 1460, window: 4 * 1460, portFirs
 /* RFC 9293 §3.7.1：对方 SYN 没带 MSS 选项时按 536 发 */
 const DEFAULT_MSS = 536;
 const DNS_PORT = 53;
-const macBytes = (text) => Buffer.from(text.split(':').map((h) => parseInt(h, 16)));
+const macBytes = (text) => {
+  const out = Buffer.allocUnsafe(6);
+  for (let i = 0; i < 6; i++) out[i] = parseInt(text.slice(i * 3, i * 3 + 2), 16);
+  return out;
+};
+const ipKey = (b) => ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
 const sameSubnet = (a, b, mask) => (
   ((a[0] ^ b[0]) & mask[0]) === 0 &&
   ((a[1] ^ b[1]) & mask[1]) === 0 &&
@@ -30,16 +35,41 @@ const sameIp = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3]
 
 export function createStation({ send, after, nowUs }) {
   let me = null; // {ip, ipText, mac, gateway, netmask, dns}（Buffer）
-  const arp = new Map(); const waiting = new Map(); // 下一跳 IP 文本 → MAC / 等着它的 IP 包
-  const conns = new Map(); const listeners = new Map(); const udps = new Map(); const dnsPending = new Map(); const pings = new Map();
+  const arp = new Map(); const waiting = new Map(); // 下一跳 32 位 IPv4 键 → MAC / 等着它的 IP 包
+  const connsByPort = new Map(); const listeners = new Map(); const udps = new Map(); const dnsPending = new Map(); const pings = new Map();
   let nextPort = STATION_TCP.portFirst; let iss = 1; let dnsId = 0; let pingSeq = 0;
+
+  const addConn = (c) => {
+    const slot = connsByPort.get(c.localPort);
+    if (slot === undefined) connsByPort.set(c.localPort, c);
+    else if (Array.isArray(slot)) slot.push(c);
+    else connsByPort.set(c.localPort, [slot, c]);
+  };
+  const removeConn = (c) => {
+    const slot = connsByPort.get(c.localPort);
+    if (slot === c) { connsByPort.delete(c.localPort); return; }
+    if (Array.isArray(slot)) {
+      const idx = slot.indexOf(c);
+      if (idx >= 0) slot.splice(idx, 1);
+      if (slot.length === 0) connsByPort.delete(c.localPort);
+      else if (slot.length === 1) connsByPort.set(c.localPort, slot[0]);
+    }
+  };
+  const findConn = (localPort, ipBuf, peerPort) => {
+    const slot = connsByPort.get(localPort);
+    if (slot === undefined) return undefined;
+    if (!Array.isArray(slot)) return slot.port === peerPort && sameIp(slot.ip, ipBuf) ? slot : undefined;
+    for (let i = 0; i < slot.length; i++) {
+      const c = slot[i];
+      if (c.port === peerPort && sameIp(c.ip, ipBuf)) return c;
+    }
+    return undefined;
+  };
   const ephemeral = () => {
     for (;;) {
       const p = nextPort; nextPort = nextPort + 1 >= STATION_TCP.portEnd ? STATION_TCP.portFirst : nextPort + 1;
-      if (udps.has(p) || listeners.has(p)) continue;
-      let used = false;
-      for (const c of conns.values()) { if (c.localPort === p) { used = true; break; } }
-      if (!used) return p;
+      if (udps.has(p) || listeners.has(p) || connsByPort.has(p)) continue;
+      return p;
     }
   };
 
@@ -47,7 +77,7 @@ export function createStation({ send, after, nowUs }) {
   const ipOut = (dst, proto, payload) => {
     if (!me) return;
     const hopBuf = sameSubnet(dst, me.ip, me.netmask) ? dst : me.gateway;
-    const hop = ipText(hopBuf);
+    const hop = ipKey(hopBuf);
     const mac = arp.get(hop);
     if (mac) {
       send(ipv4Frame({ dstMac: mac, srcMac: me.mac, src: me.ip, dst, proto, payload }));
@@ -61,8 +91,8 @@ export function createStation({ send, after, nowUs }) {
     send(arpFrame({ op: 1, senderMac: me.mac, senderIp: me.ip, targetIp: hopBuf }));
   };
   const onArp = (rx, frame) => {
-    const sender = ipText(rx.arp.senderIp);
-    if (rx.arp.op === 2 || (rx.arp.op === 1 && sender !== '0.0.0.0')) {
+    const sender = ipKey(rx.arp.senderIp);
+    if (rx.arp.op === 2 || (rx.arp.op === 1 && sender !== 0)) {
       const resolvedMac = Buffer.from(arpSenderMac(frame));
       arp.set(sender, resolvedMac);
       const queued = waiting.get(sender); waiting.delete(sender);
@@ -74,25 +104,25 @@ export function createStation({ send, after, nowUs }) {
   };
 
   /* ---------------- TCP ---------------- */
-  const keyOf = (localPort, ip, port) => `${localPort}:${ip}:${port}`;
   const segment = (c, flags, data, seq = c.tx ? c.tx.nxt() : c.iss, extra = {}) => {
     ipOut(c.ip, PROTO.TCP, tcpPayload({ src: me.ip, dst: c.ip, srcPort: c.localPort, dstPort: c.port, seq, ack: c.rcvNxt, flags, data, window: STATION_TCP.window, ...extra }));
   };
   const rst = (rx, seg) => {
     /* RFC 9293 §3.10.7.1：没有连接的端口收到段回 RST（带 ACK 的段用它的确认号作序号，否则序号 0 并确认它占的序号） */
     const hasAck = seg.flags & TCP_FLAG.ACK; const len = seg.data.length + (seg.flags & TCP_FLAG.SYN ? 1 : 0) + (seg.flags & TCP_FLAG.FIN ? 1 : 0);
-    ipOut(Buffer.from(rx.ip.src), PROTO.TCP, tcpPayload({ src: me.ip, dst: Buffer.from(rx.ip.src), srcPort: seg.dstPort, dstPort: seg.srcPort, seq: hasAck ? seg.ack : 0, ack: (seg.seq + len) >>> 0, flags: TCP_FLAG.RST | (hasAck ? 0 : TCP_FLAG.ACK), window: 0 }));
+    const dst = Buffer.from(rx.ip.src);
+    ipOut(dst, PROTO.TCP, tcpPayload({ src: me.ip, dst, srcPort: seg.dstPort, dstPort: seg.srcPort, seq: hasAck ? seg.ack : 0, ack: (seg.seq + len) >>> 0, flags: TCP_FLAG.RST | (hasAck ? 0 : TCP_FLAG.ACK), window: 0 }));
   };
   /* 连接作废（RST、断链）：立即拆掉 */
   const finish = (c, how) => {
     if (c.state === 'closed') return;
-    c.state = 'closed'; c.tx?.stop(); conns.delete(c.key);
+    c.state = 'closed'; c.tx?.stop(); removeConn(c);
     if (!c.notified) { c.notified = true; c.h.closed?.(how); }
   };
   /* 两个方向的 FIN 都有了：告诉调用方连接结束；我们的 FIN 被确认后再拆（LAST-ACK / TIME-WAIT 不对外可见） */
   const ended = (c) => {
     if (!c.notified) { c.notified = true; c.h.closed?.(c.localFirst ? 'local' : 'peer'); }
-    if (c.tx.done()) { c.state = 'closed'; c.tx.stop(); conns.delete(c.key); }
+    if (c.tx.done()) { c.state = 'closed'; c.tx.stop(); removeConn(c); }
   };
   const establish = (c, ack, wnd, mss) => {
     c.state = 'established';
@@ -128,14 +158,14 @@ export function createStation({ send, after, nowUs }) {
     get state() { return c.state; },
   });
   const onTcp = (rx) => {
-    const tcp = rx.ip.payload; const seg = parseTcp(tcp); const peer = ipText(rx.ip.src);
-    const c = conns.get(keyOf(seg.dstPort, peer, seg.srcPort));
+    const tcp = rx.ip.payload; const seg = parseTcp(tcp);
+    const c = findConn(seg.dstPort, rx.ip.src, seg.srcPort);
     if (!c) {
       const l = listeners.get(seg.dstPort);
       if (l && (seg.flags & (TCP_FLAG.SYN | TCP_FLAG.ACK | TCP_FLAG.RST)) === TCP_FLAG.SYN) {
-        const n = { key: keyOf(seg.dstPort, peer, seg.srcPort), ip: Buffer.from(rx.ip.src), port: seg.srcPort, localPort: seg.dstPort, iss: (iss++ * 1000) >>> 0, rcvNxt: (seg.seq + 1) >>> 0,
+        const n = { ip: Buffer.from(rx.ip.src), port: seg.srcPort, localPort: seg.dstPort, iss: (iss++ * 1000) >>> 0, rcvNxt: (seg.seq + 1) >>> 0,
           state: 'syn-received', peerMss: mssOption(tcp) ?? DEFAULT_MSS, tx: null, h: {}, marks: [], marksHead: 0, written: 0, closing: false, peerFin: false, accept: l };
-        conns.set(n.key, n);
+        addConn(n);
         segment(n, TCP_FLAG.SYN | TCP_FLAG.ACK, undefined, n.iss, { mss: STATION_TCP.mss });
         return;
       }
@@ -185,9 +215,10 @@ export function createStation({ send, after, nowUs }) {
   const onIcmp = (rx) => {
     const p = rx.ip.payload;
     if (p[0] !== 0) return;
-    const q = pings.get(p.readUInt16BE(6));
+    const seq = p.readUInt16BE(6);
+    const q = pings.get(seq);
     if (!q) return;
-    pings.delete(p.readUInt16BE(6));
+    pings.delete(seq);
     q.cb(nowUs() - q.at);
   };
 
@@ -199,7 +230,12 @@ export function createStation({ send, after, nowUs }) {
     },
     /** 断开：所有连接作废（不发任何段：链路已经没了），等待中的查询不再有结局 */
     down() {
-      for (const c of [...conns.values()]) finish(c, 'link-down');
+      const list = [];
+      for (const slot of connsByPort.values()) {
+        if (Array.isArray(slot)) for (let i = 0; i < slot.length; i++) list.push(slot[i]);
+        else list.push(slot);
+      }
+      for (let i = 0; i < list.length; i++) finish(list[i], 'link-down');
       me = null; arp.clear(); waiting.clear(); dnsPending.clear(); pings.clear();
     },
     onFrame(frame) {
@@ -222,8 +258,8 @@ export function createStation({ send, after, nowUs }) {
     connect(ip, port, handlers) {
       if (!me) return null;
       const localPort = ephemeral();
-      const c = { key: keyOf(localPort, ip, port), ip: ipBytes(ip), port, localPort, iss: (iss++ * 1000) >>> 0, rcvNxt: 0, state: 'syn-sent', tx: null, h: handlers, marks: [], marksHead: 0, written: 0, closing: false, peerFin: false };
-      conns.set(c.key, c);
+      const c = { ip: ipBytes(ip), port, localPort, iss: (iss++ * 1000) >>> 0, rcvNxt: 0, state: 'syn-sent', tx: null, h: handlers, marks: [], marksHead: 0, written: 0, closing: false, peerFin: false };
+      addConn(c);
       segment(c, TCP_FLAG.SYN, undefined, c.iss, { mss: STATION_TCP.mss });
       return handle(c);
     },
@@ -236,7 +272,11 @@ export function createStation({ send, after, nowUs }) {
       udps.set(port, onDatagram);
       return {
         port,
-        send: (data, ip, to) => { if (me) ipOut(ipBytes(ip), PROTO.UDP, udpPayload({ src: me.ip, dst: ipBytes(ip), srcPort: port, dstPort: to, data })); },
+        send: (data, ip, to) => {
+          if (!me) return;
+          const dst = ipBytes(ip);
+          ipOut(dst, PROTO.UDP, udpPayload({ src: me.ip, dst, srcPort: port, dstPort: to, data }));
+        },
         close: () => udps.delete(port),
       };
     },

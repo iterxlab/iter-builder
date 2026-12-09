@@ -96,7 +96,8 @@ const isMacOrMii = (bank, addr) => {
   return false;
 };
 
-const macText = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join(':');
+const HEX2 = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const macText = (b) => `${HEX2[b[0]]}:${HEX2[b[1]]}:${HEX2[b[2]]}:${HEX2[b[3]]}:${HEX2[b[4]]}:${HEX2[b[5]]}`;
 const isBroadcastMac = (b) => b[0] === 0xff && b[1] === 0xff && b[2] === 0xff && b[3] === 0xff && b[4] === 0xff && b[5] === 0xff;
 const isMulticastMac = (b) => (b[0] & 1) === 1 && !isBroadcastMac(b);
 
@@ -309,6 +310,7 @@ export const enc28j60 = {
       return !anyEnabled || andMode || anyHit;
     }
 
+    const rxPadBuf = Buffer.alloc(60);
     function receiveFrame(frame) {
       if (!effectiveLink() || isResetHeld()) return;
       if (!(econ1 & ECON1.RXEN) || !(macon1 & MACON1.MARXEN) || (econ1 & ECON1.RXRST)) return;
@@ -316,7 +318,12 @@ export const enc28j60 = {
       if (!passesFilter(frame)) return;
 
       /* IEEE 802.3 最小帧长 60B + 4B CRC-32 FCS = 64B */
-      const body = frame.length < 60 ? Buffer.concat([frame, Buffer.alloc(60 - frame.length)]) : frame;
+      let body = frame;
+      if (frame.length < 60) {
+        frame.copy(rxPadBuf, 0);
+        rxPadBuf.fill(0, frame.length);
+        body = rxPadBuf;
+      }
       const wireLen = body.length + 4;
 
       if (!(macon3 & 0x04) && mamxfl > 0 && wireLen > mamxfl) {
@@ -340,16 +347,12 @@ export const enc28j60 = {
       const status = 0x0080 | (isBroadcastMac(frame) ? 0x0200 : isMulticastMac(frame) ? 0x0100 : 0);
 
       let wp = erxwrpt;
-      const put = (b) => {
-        ram[wp] = b;
-        wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
-      };
-      put(nextPtr & 0xff);
-      put((nextPtr >> 8) & 0x1f);
-      put(wireLen & 0xff);
-      put((wireLen >> 8) & 0xff);
-      put(status & 0xff);
-      put((status >> 8) & 0xff);
+      ram[wp] = nextPtr & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = (nextPtr >> 8) & 0x1f; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = wireLen & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = (wireLen >> 8) & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = status & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = (status >> 8) & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
       if (erxnd >= erxst && wp >= erxst && wp <= erxnd) {
         const first = Math.min(body.length, erxnd - wp + 1);
         ram.set(body.subarray(0, first), wp);
@@ -360,13 +363,19 @@ export const enc28j60 = {
           wp = wp + rest > erxnd ? erxst : wp + rest;
         }
       } else {
-        for (let i = 0; i < body.length; i++) put(body[i]);
+        for (let i = 0; i < body.length; i++) {
+          ram[wp] = body[i];
+          wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+        }
       }
-      put(fcsVal & 0xff);
-      put((fcsVal >>> 8) & 0xff);
-      put((fcsVal >>> 16) & 0xff);
-      put((fcsVal >>> 24) & 0xff);
-      if (rawLen & 1) put(0x00);
+      ram[wp] = fcsVal & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = (fcsVal >>> 8) & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = (fcsVal >>> 16) & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      ram[wp] = (fcsVal >>> 24) & 0xff; wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      if (rawLen & 1) {
+        ram[wp] = 0x00;
+        wp = wp === erxnd ? erxst : ((wp + 1) & RAM_MASK);
+      }
 
       erxwrpt = nextPtr;
       epktcnt++;

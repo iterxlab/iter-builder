@@ -59,8 +59,12 @@ const SN_MR_BCASTB = 0x40;
 
 export const W5500 = Object.freeze({ CMN, SN, MR_PROTO, CR, IR: IR_BIT, SR, VERSION });
 
-const macText = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join(':');
-const isZero = (b) => b.every((x) => x === 0);
+const HEX2 = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const macText = (b) => `${HEX2[b[0]]}:${HEX2[b[1]]}:${HEX2[b[2]]}:${HEX2[b[3]]}:${HEX2[b[4]]}:${HEX2[b[5]]}`;
+const isZero4 = (b) => (b[0] | b[1] | b[2] | b[3]) === 0;
+const isZero6 = (b) => (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) === 0;
+const sameIp4 = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+const sameMac6 = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3] && a[4] === b[4] && a[5] === b[5];
 const isBroadcastIp = (b) => b[0] === 255 && b[1] === 255 && b[2] === 255 && b[3] === 255;
 
 const W5500_OBSERVATIONS = [
@@ -195,7 +199,7 @@ export const w5500 = {
     const updateInt = () => { if (hasInt) io.drive('int', isIntLow() ? 0 : 1); };
     const setSocketIr = (s, bit) => { s.ir |= bit; updateInt(); io.mark(); };
 
-    const effectiveMac = () => (isZero(shar) ? FALLBACK_MAC : shar);
+    const effectiveMac = () => (isZero6(shar) ? FALLBACK_MAC : shar);
     const rxUsed = (s) => (s.rxWr - s.rxRdCommitted) & 0xffff;
     const rxFree = (s) => Math.max(0, s.rxBuf.length - rxUsed(s));
     const txUsed = (s) => (s.txWr - s.txRd) & 0xffff;
@@ -326,7 +330,7 @@ export const w5500 = {
       if (sockets[0].sr === SR.SOCK_MACRAW) {
         const len = frame.length + 2;
         if (len <= rxFree(sockets[0])) {
-          const pkt = Buffer.alloc(len);
+          const pkt = Buffer.allocUnsafe(len);
           pkt.writeUInt16BE(len, 0);
           frame.copy(pkt, 2);
           appendRx(sockets[0], pkt);
@@ -337,17 +341,18 @@ export const w5500 = {
       }
       const rx = parseFrame(frame);
       if (rx.type === ETH.ARP) {
-        if (frame.length >= 42 && rx.arp.op === 1 && !isZero(sipr) && ipText(rx.arp.targetIp) === ipText(sipr)) {
+        if (frame.length >= 42 && rx.arp.op === 1 && !isZero4(sipr) && sameIp4(rx.arp.targetIp, sipr)) {
           lan.fromDevice(arpReply(rx.arp, frame, effectiveMac()));
         }
         return;
       }
       if (!rx.ip) return;
-      const dstIpStr = ipText(rx.ip.dst);
-      const myIpStr = ipText(sipr);
-      const isBcast = dstIpStr === '255.255.255.255';
-      const isMyMac = rx.dstMac.equals(effectiveMac()) || rx.dstMac.equals(BROADCAST_MAC);
-      if (dstIpStr !== myIpStr && !isBcast && !(isZero(sipr) && isMyMac)) return;
+      const isBcast = isBroadcastIp(rx.ip.dst);
+      if (!sameIp4(rx.ip.dst, sipr) && !isBcast) {
+        if (!isZero4(sipr)) return;
+        const myMac = effectiveMac();
+        if (!sameMac6(rx.dstMac, myMac) && !sameMac6(rx.dstMac, BROADCAST_MAC)) return;
+      }
 
       if (rx.ip.proto === PROTO.ICMP) {
         if (rx.ip.payload.length >= 8 && rx.ip.payload[0] === 8 && !(mr & MR_PB)) {
@@ -361,12 +366,13 @@ export const w5500 = {
       if (rx.ip.proto === PROTO.UDP) {
         if (rx.ip.payload.length < 8) return;
         const dgram = parseUdp(rx.ip.payload);
-        for (const s of sockets) {
+        for (let i = 0; i < SOCKETS; i++) {
+          const s = sockets[i];
           if (s.sr !== SR.SOCK_UDP || s.port !== dgram.dstPort) continue;
           if (isBcast && (s.mr & SN_MR_BCASTB)) continue;
           const total = 8 + dgram.data.length;
           if (total > rxFree(s)) continue;
-          const pkt = Buffer.alloc(total);
+          const pkt = Buffer.allocUnsafe(total);
           rx.ip.src.copy(pkt, 0, 0, 4);
           pkt.writeUInt16BE(dgram.srcPort, 4);
           pkt.writeUInt16BE(dgram.data.length, 6);
@@ -381,18 +387,27 @@ export const w5500 = {
       if (rx.ip.proto === PROTO.TCP) {
         if (rx.ip.payload.length < 20) return;
         const seg = parseTcp(rx.ip.payload);
-        const peerIp = ipText(rx.ip.src);
-        const matched = sockets.find((s) => s.tcp && s.tcp.localPort === seg.dstPort && ipText(s.tcp.peerIp) === peerIp && s.tcp.peerPort === seg.srcPort);
+        const srcIp = rx.ip.src;
+        let matched = null;
+        for (let i = 0; i < SOCKETS; i++) {
+          const s = sockets[i];
+          const t = s.tcp;
+          if (t && t.localPort === seg.dstPort && t.peerPort === seg.srcPort && sameIp4(t.peerIp, srcIp)) { matched = s; break; }
+        }
         if (matched) { onSocketTcp(matched, rx, seg, rx.ip.payload); return; }
         if ((seg.flags & (TCP_FLAG.SYN | TCP_FLAG.ACK | TCP_FLAG.RST)) === TCP_FLAG.SYN) {
-          const listener = sockets.find((s) => s.sr === SR.SOCK_LISTEN && s.port === seg.dstPort);
+          let listener = null;
+          for (let i = 0; i < SOCKETS; i++) {
+            const s = sockets[i];
+            if (s.sr === SR.SOCK_LISTEN && s.port === seg.dstPort) { listener = s; break; }
+          }
           if (listener) {
-            rx.ip.src.copy(listener.dipr);
+            srcIp.copy(listener.dipr);
             listener.dport = seg.srcPort;
             rx.srcMac.copy(listener.dhar);
             const iss = (nextIss += 1000) >>> 0;
             listener.tcp = {
-              peerIp: Buffer.from(rx.ip.src), peerPort: seg.srcPort, localPort: seg.dstPort,
+              peerIp: Buffer.from(srcIp), peerPort: seg.srcPort, localPort: seg.dstPort,
               peerMac: Buffer.from(rx.srcMac), iss, rcvNxt: (seg.seq + 1) >>> 0,
               peerMss: mssOption(rx.ip.payload) ?? 536, tx: null, state: 'syn-received',
               peerFin: false, localFin: false, synTimer: null,
@@ -420,14 +435,14 @@ export const w5500 = {
           else if (proto === MR_PROTO.MACRAW && s.index === 0) s.sr = SR.SOCK_MACRAW;
           else if (proto === MR_PROTO.CLOSED) s.sr = SR.SOCK_CLOSED;
           else unmodeled++;
-          if (!isZero(sipr)) lan.announceStation(effectiveMac(), ipText(sipr));
+          if (!isZero4(sipr)) lan.announceStation(effectiveMac(), ipText(sipr));
           io.mark();
           return;
         }
         case CR.LISTEN: {
           if (s.sr === SR.SOCK_INIT && (s.mr & 0x0f) === MR_PROTO.TCP) {
             s.sr = SR.SOCK_LISTEN;
-            if (!isZero(sipr)) lan.announceStation(effectiveMac(), ipText(sipr));
+            if (!isZero4(sipr)) lan.announceStation(effectiveMac(), ipText(sipr));
             io.mark();
           }
           return;
@@ -542,155 +557,156 @@ export const w5500 = {
     }
 
     function readCommon(a, track = false) {
-      if (a === CMN.MR) return mr;
-      if (a >= CMN.GAR && a < CMN.GAR + 4) return gar[a - CMN.GAR];
-      if (a >= CMN.SUBR && a < CMN.SUBR + 4) return subr[a - CMN.SUBR];
-      if (a >= CMN.SHAR && a < CMN.SHAR + 6) return shar[a - CMN.SHAR];
-      if (a >= CMN.SIPR && a < CMN.SIPR + 4) return sipr[a - CMN.SIPR];
-      if (a === CMN.INTLEVEL) return (intLevel >> 8) & 0xff;
-      if (a === CMN.INTLEVEL + 1) return intLevel & 0xff;
-      if (a === CMN.IR) return ir;
-      if (a === CMN.IMR) return imr;
-      if (a === CMN.SIR) return computeSir();
-      if (a === CMN.SIMR) return simr;
-      if (a === CMN.RTR) return (rtr >> 8) & 0xff;
-      if (a === CMN.RTR + 1) return rtr & 0xff;
-      if (a === CMN.RCR) return rcr;
-      if (a === CMN.PTIMER) return ptimer;
-      if (a === CMN.PMAGIC) return pmagic;
-      if (a >= CMN.PHAR && a < CMN.PHAR + 6) return phar[a - CMN.PHAR];
-      if (a === CMN.PSID) return (psid >> 8) & 0xff;
-      if (a === CMN.PSID + 1) return psid & 0xff;
-      if (a === CMN.PMRU) return (pmru >> 8) & 0xff;
-      if (a === CMN.PMRU + 1) return pmru & 0xff;
-      if (a >= CMN.UIPR && a < CMN.UIPR + 4) return uipr[a - CMN.UIPR];
-      if (a === CMN.UPORTR) return (uportr >> 8) & 0xff;
-      if (a === CMN.UPORTR + 1) return uportr & 0xff;
-      if (a === CMN.PHYCFGR) return phycfgrValue();
-      if (a === CMN.VERSIONR) return VERSION;
-      if (track && a > CMN.VERSIONR) unmodeled++;
-      return 0x00;
+      switch (a) {
+        case CMN.MR: return mr;
+        case 0x0001: case 0x0002: case 0x0003: case 0x0004: return gar[a - 0x0001];
+        case 0x0005: case 0x0006: case 0x0007: case 0x0008: return subr[a - 0x0005];
+        case 0x0009: case 0x000a: case 0x000b: case 0x000c: case 0x000d: case 0x000e: return shar[a - 0x0009];
+        case 0x000f: case 0x0010: case 0x0011: case 0x0012: return sipr[a - 0x000f];
+        case CMN.INTLEVEL: return (intLevel >> 8) & 0xff;
+        case CMN.INTLEVEL + 1: return intLevel & 0xff;
+        case CMN.IR: return ir;
+        case CMN.IMR: return imr;
+        case CMN.SIR: return computeSir();
+        case CMN.SIMR: return simr;
+        case CMN.RTR: return (rtr >> 8) & 0xff;
+        case CMN.RTR + 1: return rtr & 0xff;
+        case CMN.RCR: return rcr;
+        case CMN.PTIMER: return ptimer;
+        case CMN.PMAGIC: return pmagic;
+        case 0x001e: case 0x001f: case 0x0020: case 0x0021: case 0x0022: case 0x0023: return phar[a - 0x001e];
+        case CMN.PSID: return (psid >> 8) & 0xff;
+        case CMN.PSID + 1: return psid & 0xff;
+        case CMN.PMRU: return (pmru >> 8) & 0xff;
+        case CMN.PMRU + 1: return pmru & 0xff;
+        case 0x0028: case 0x0029: case 0x002a: case 0x002b: return uipr[a - 0x0028];
+        case CMN.UPORTR: return (uportr >> 8) & 0xff;
+        case CMN.UPORTR + 1: return uportr & 0xff;
+        case CMN.PHYCFGR: return phycfgrValue();
+        case CMN.VERSIONR: return VERSION;
+        default: if (track && a > CMN.VERSIONR) unmodeled++; return 0x00;
+      }
     }
 
     function writeCommon(a, val) {
-      if (a === CMN.MR) {
-        if (val & MR_RST) { resetChip(); return; }
-        mr = val & 0x3a;
-        return;
+      switch (a) {
+        case CMN.MR:
+          if (val & MR_RST) { resetChip(); return; }
+          mr = val & 0x3a;
+          return;
+        case 0x0001: case 0x0002: case 0x0003: case 0x0004: gar[a - 0x0001] = val; return;
+        case 0x0005: case 0x0006: case 0x0007: case 0x0008: subr[a - 0x0005] = val; return;
+        case 0x0009: case 0x000a: case 0x000b: case 0x000c: case 0x000d: case 0x000e:
+          shar[a - 0x0009] = val;
+          if (!isZero4(sipr) && !isZero6(shar)) lan.announceStation(shar, ipText(sipr));
+          return;
+        case 0x000f: case 0x0010: case 0x0011: case 0x0012:
+          sipr[a - 0x000f] = val;
+          if (!isZero4(sipr)) lan.announceStation(effectiveMac(), ipText(sipr));
+          return;
+        case CMN.INTLEVEL: intLevel = (val << 8) | (intLevel & 0xff); return;
+        case CMN.INTLEVEL + 1: intLevel = (intLevel & 0xff00) | val; return;
+        case CMN.IR: ir &= ~(val & 0xf0); updateInt(); return;
+        case CMN.IMR: imr = val & 0xf0; updateInt(); return;
+        case CMN.SIMR: simr = val; updateInt(); return;
+        case CMN.RTR: rtr = (val << 8) | (rtr & 0xff); return;
+        case CMN.RTR + 1: rtr = (rtr & 0xff00) | val; return;
+        case CMN.RCR: rcr = val; return;
+        case CMN.PTIMER: ptimer = val; return;
+        case CMN.PMAGIC: pmagic = val; return;
+        case 0x001e: case 0x001f: case 0x0020: case 0x0021: case 0x0022: case 0x0023: phar[a - 0x001e] = val; return;
+        case CMN.PSID: psid = (val << 8) | (psid & 0xff); return;
+        case CMN.PSID + 1: psid = (psid & 0xff00) | val; return;
+        case CMN.PMRU: pmru = (val << 8) | (pmru & 0xff); return;
+        case CMN.PMRU + 1: pmru = (pmru & 0xff00) | val; return;
+        case CMN.PHYCFGR: {
+          const wasUp = effectiveLink();
+          phyCtrl = val & 0xf8;
+          if (wasUp && !effectiveLink()) lan.dropAll('link-down');
+          io.mark();
+          return;
+        }
+        default: if (a > CMN.VERSIONR) unmodeled++;
       }
-      if (a >= CMN.GAR && a < CMN.GAR + 4) { gar[a - CMN.GAR] = val; return; }
-      if (a >= CMN.SUBR && a < CMN.SUBR + 4) { subr[a - CMN.SUBR] = val; return; }
-      if (a >= CMN.SHAR && a < CMN.SHAR + 6) {
-        shar[a - CMN.SHAR] = val;
-        if (!isZero(sipr) && !isZero(shar)) lan.announceStation(shar, ipText(sipr));
-        return;
-      }
-      if (a >= CMN.SIPR && a < CMN.SIPR + 4) {
-        sipr[a - CMN.SIPR] = val;
-        if (!isZero(sipr)) lan.announceStation(effectiveMac(), ipText(sipr));
-        return;
-      }
-      if (a === CMN.INTLEVEL) { intLevel = (val << 8) | (intLevel & 0xff); return; }
-      if (a === CMN.INTLEVEL + 1) { intLevel = (intLevel & 0xff00) | val; return; }
-      if (a === CMN.IR) { ir &= ~(val & 0xf0); updateInt(); return; }
-      if (a === CMN.IMR) { imr = val & 0xf0; updateInt(); return; }
-      if (a === CMN.SIMR) { simr = val; updateInt(); return; }
-      if (a === CMN.RTR) { rtr = (val << 8) | (rtr & 0xff); return; }
-      if (a === CMN.RTR + 1) { rtr = (rtr & 0xff00) | val; return; }
-      if (a === CMN.RCR) { rcr = val; return; }
-      if (a === CMN.PTIMER) { ptimer = val; return; }
-      if (a === CMN.PMAGIC) { pmagic = val; return; }
-      if (a >= CMN.PHAR && a < CMN.PHAR + 6) { phar[a - CMN.PHAR] = val; return; }
-      if (a === CMN.PSID) { psid = (val << 8) | (psid & 0xff); return; }
-      if (a === CMN.PSID + 1) { psid = (psid & 0xff00) | val; return; }
-      if (a === CMN.PMRU) { pmru = (val << 8) | (pmru & 0xff); return; }
-      if (a === CMN.PMRU + 1) { pmru = (pmru & 0xff00) | val; return; }
-      if (a === CMN.PHYCFGR) {
-        const wasUp = effectiveLink();
-        phyCtrl = val & 0xf8;
-        if (wasUp && !effectiveLink()) lan.dropAll('link-down');
-        io.mark();
-        return;
-      }
-      if (a > CMN.VERSIONR) unmodeled++;
     }
 
     function readSocketReg(s, a, track = false) {
-      if (a === SN.MR) return s.mr;
-      if (a === SN.CR) return 0x00;
-      if (a === SN.IR) return s.ir;
-      if (a === SN.SR) return s.sr;
-      if (a === SN.PORT) return (s.port >> 8) & 0xff;
-      if (a === SN.PORT + 1) return s.port & 0xff;
-      if (a >= SN.DHAR && a < SN.DHAR + 6) return s.dhar[a - SN.DHAR];
-      if (a >= SN.DIPR && a < SN.DIPR + 4) return s.dipr[a - SN.DIPR];
-      if (a === SN.DPORT) return (s.dport >> 8) & 0xff;
-      if (a === SN.DPORT + 1) return s.dport & 0xff;
-      if (a === SN.MSSR) return (s.mssr >> 8) & 0xff;
-      if (a === SN.MSSR + 1) return s.mssr & 0xff;
-      if (a === SN.TOS) return s.tos;
-      if (a === SN.TTL) return s.ttl;
-      if (a === SN.RXBUF_SIZE) return s.rxBufKb;
-      if (a === SN.TXBUF_SIZE) return s.txBufKb;
-      if (a === SN.TX_FSR) return (txFree(s) >> 8) & 0xff;
-      if (a === SN.TX_FSR + 1) return txFree(s) & 0xff;
-      if (a === SN.TX_RD) return (s.txRd >> 8) & 0xff;
-      if (a === SN.TX_RD + 1) return s.txRd & 0xff;
-      if (a === SN.TX_WR) return (s.txWr >> 8) & 0xff;
-      if (a === SN.TX_WR + 1) return s.txWr & 0xff;
-      if (a === SN.RX_RSR) return (rxUsed(s) >> 8) & 0xff;
-      if (a === SN.RX_RSR + 1) return rxUsed(s) & 0xff;
-      if (a === SN.RX_RD) return (s.rxRd >> 8) & 0xff;
-      if (a === SN.RX_RD + 1) return s.rxRd & 0xff;
-      if (a === SN.RX_WR) return (s.rxWr >> 8) & 0xff;
-      if (a === SN.RX_WR + 1) return s.rxWr & 0xff;
-      if (a === SN.IMR) return s.imr;
-      if (a === SN.FRAG) return (s.frag >> 8) & 0xff;
-      if (a === SN.FRAG + 1) return s.frag & 0xff;
-      if (a === SN.KPALVTR) return s.kpalvtr;
-      if (track && a > SN.KPALVTR) unmodeled++;
-      return 0x00;
+      switch (a) {
+        case SN.MR: return s.mr;
+        case SN.CR: return 0x00;
+        case SN.IR: return s.ir;
+        case SN.SR: return s.sr;
+        case SN.PORT: return (s.port >> 8) & 0xff;
+        case SN.PORT + 1: return s.port & 0xff;
+        case 0x0006: case 0x0007: case 0x0008: case 0x0009: case 0x000a: case 0x000b: return s.dhar[a - 0x0006];
+        case 0x000c: case 0x000d: case 0x000e: case 0x000f: return s.dipr[a - 0x000c];
+        case SN.DPORT: return (s.dport >> 8) & 0xff;
+        case SN.DPORT + 1: return s.dport & 0xff;
+        case SN.MSSR: return (s.mssr >> 8) & 0xff;
+        case SN.MSSR + 1: return s.mssr & 0xff;
+        case SN.TOS: return s.tos;
+        case SN.TTL: return s.ttl;
+        case SN.RXBUF_SIZE: return s.rxBufKb;
+        case SN.TXBUF_SIZE: return s.txBufKb;
+        case SN.TX_FSR: return (txFree(s) >> 8) & 0xff;
+        case SN.TX_FSR + 1: return txFree(s) & 0xff;
+        case SN.TX_RD: return (s.txRd >> 8) & 0xff;
+        case SN.TX_RD + 1: return s.txRd & 0xff;
+        case SN.TX_WR: return (s.txWr >> 8) & 0xff;
+        case SN.TX_WR + 1: return s.txWr & 0xff;
+        case SN.RX_RSR: return (rxUsed(s) >> 8) & 0xff;
+        case SN.RX_RSR + 1: return rxUsed(s) & 0xff;
+        case SN.RX_RD: return (s.rxRd >> 8) & 0xff;
+        case SN.RX_RD + 1: return s.rxRd & 0xff;
+        case SN.RX_WR: return (s.rxWr >> 8) & 0xff;
+        case SN.RX_WR + 1: return s.rxWr & 0xff;
+        case SN.IMR: return s.imr;
+        case SN.FRAG: return (s.frag >> 8) & 0xff;
+        case SN.FRAG + 1: return s.frag & 0xff;
+        case SN.KPALVTR: return s.kpalvtr;
+        default: if (track && a > SN.KPALVTR) unmodeled++; return 0x00;
+      }
     }
 
     function writeSocketReg(s, a, val) {
-      if (a === SN.MR) { s.mr = val; return; }
-      if (a === SN.CR) { execSocketCmd(s, val); return; }
-      if (a === SN.IR) { s.ir &= ~(val & 0x1f); updateInt(); return; }
-      if (a === SN.PORT) { s.port = (val << 8) | (s.port & 0xff); return; }
-      if (a === SN.PORT + 1) { s.port = (s.port & 0xff00) | val; return; }
-      if (a >= SN.DHAR && a < SN.DHAR + 6) { s.dhar[a - SN.DHAR] = val; return; }
-      if (a >= SN.DIPR && a < SN.DIPR + 4) { s.dipr[a - SN.DIPR] = val; return; }
-      if (a === SN.DPORT) { s.dport = (val << 8) | (s.dport & 0xff); return; }
-      if (a === SN.DPORT + 1) { s.dport = (s.dport & 0xff00) | val; return; }
-      if (a === SN.MSSR) { s.mssr = (val << 8) | (s.mssr & 0xff); return; }
-      if (a === SN.MSSR + 1) { s.mssr = (s.mssr & 0xff00) | val; return; }
-      if (a === SN.TOS) { s.tos = val; return; }
-      if (a === SN.TTL) { s.ttl = val; return; }
-      if (a === SN.RXBUF_SIZE) {
-        if (VALID_BUF_KB.has(val)) {
-          s.rxBufKb = val;
-          s.rxBuf = new Uint8Array(val * 1024);
-          s.rxRd = s.rxRdCommitted = s.rxWr = 0;
-        } else unmodeled++;
-        return;
+      switch (a) {
+        case SN.MR: s.mr = val; return;
+        case SN.CR: execSocketCmd(s, val); return;
+        case SN.IR: s.ir &= ~(val & 0x1f); updateInt(); return;
+        case SN.PORT: s.port = (val << 8) | (s.port & 0xff); return;
+        case SN.PORT + 1: s.port = (s.port & 0xff00) | val; return;
+        case 0x0006: case 0x0007: case 0x0008: case 0x0009: case 0x000a: case 0x000b: s.dhar[a - 0x0006] = val; return;
+        case 0x000c: case 0x000d: case 0x000e: case 0x000f: s.dipr[a - 0x000c] = val; return;
+        case SN.DPORT: s.dport = (val << 8) | (s.dport & 0xff); return;
+        case SN.DPORT + 1: s.dport = (s.dport & 0xff00) | val; return;
+        case SN.MSSR: s.mssr = (val << 8) | (s.mssr & 0xff); return;
+        case SN.MSSR + 1: s.mssr = (s.mssr & 0xff00) | val; return;
+        case SN.TOS: s.tos = val; return;
+        case SN.TTL: s.ttl = val; return;
+        case SN.RXBUF_SIZE:
+          if (VALID_BUF_KB.has(val)) {
+            s.rxBufKb = val;
+            s.rxBuf = new Uint8Array(val * 1024);
+            s.rxRd = s.rxRdCommitted = s.rxWr = 0;
+          } else unmodeled++;
+          return;
+        case SN.TXBUF_SIZE:
+          if (VALID_BUF_KB.has(val)) {
+            s.txBufKb = val;
+            s.txBuf = new Uint8Array(val * 1024);
+            s.txRd = s.txWr = 0;
+          } else unmodeled++;
+          return;
+        case SN.TX_WR: s.txWr = (val << 8) | (s.txWr & 0xff); return;
+        case SN.TX_WR + 1: s.txWr = (s.txWr & 0xff00) | val; return;
+        case SN.RX_RD: s.rxRd = (val << 8) | (s.rxRd & 0xff); return;
+        case SN.RX_RD + 1: s.rxRd = (s.rxRd & 0xff00) | val; return;
+        case SN.IMR: s.imr = val; updateInt(); return;
+        case SN.FRAG: s.frag = (val << 8) | (s.frag & 0xff); return;
+        case SN.FRAG + 1: s.frag = (s.frag & 0xff00) | val; return;
+        case SN.KPALVTR: s.kpalvtr = val; return;
+        default: if (a > SN.KPALVTR) unmodeled++;
       }
-      if (a === SN.TXBUF_SIZE) {
-        if (VALID_BUF_KB.has(val)) {
-          s.txBufKb = val;
-          s.txBuf = new Uint8Array(val * 1024);
-          s.txRd = s.txWr = 0;
-        } else unmodeled++;
-        return;
-      }
-      if (a === SN.TX_WR) { s.txWr = (val << 8) | (s.txWr & 0xff); return; }
-      if (a === SN.TX_WR + 1) { s.txWr = (s.txWr & 0xff00) | val; return; }
-      if (a === SN.RX_RD) { s.rxRd = (val << 8) | (s.rxRd & 0xff); return; }
-      if (a === SN.RX_RD + 1) { s.rxRd = (s.rxRd & 0xff00) | val; return; }
-      if (a === SN.IMR) { s.imr = val; updateInt(); return; }
-      if (a === SN.FRAG) { s.frag = (val << 8) | (s.frag & 0xff); return; }
-      if (a === SN.FRAG + 1) { s.frag = (s.frag & 0xff00) | val; return; }
-      if (a === SN.KPALVTR) { s.kpalvtr = val; return; }
-      if (a > SN.KPALVTR) unmodeled++;
     }
 
     function readBlock(block, a, trackUnmodeled = false) {
