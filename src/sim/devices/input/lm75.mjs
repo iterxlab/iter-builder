@@ -108,6 +108,7 @@ function sensor(type, chip) {
       const resolution = () => chip.resolutions[(r.configuration & chip.resolutionMask) >> RESOLUTION_SHIFT];
       const shutdown = () => Boolean(r.configuration & SD);
 
+      const hasOs = io.has('os');
       const stopRun = () => { run?.cancel(); run = null; };
       const stopNext = () => { next?.(); next = null; };
 
@@ -115,7 +116,7 @@ function sensor(type, chip) {
       const driveOs = () => {
         const active = r.configuration & TM ? r.pending : r.hot;
         if (active !== os) { os = active; io.emit('os', { active }); }
-        if (io.has('os')) io.drive('os', active !== Boolean(r.configuration & POL) ? 0 : null);
+        if (hasOs) io.drive('os', active !== Boolean(r.configuration & POL) ? 0 : null);
       };
 
       /* 每次转换结束比较一次；连续故障数够了才翻转越限态，中断模式把翻转锁存到 OS */
@@ -179,19 +180,20 @@ function sensor(type, chip) {
         driveOs();
       };
 
+      let bufLen = 0; let bufAccum = 0;
       io.i2c(io.params.address, {
         begin: (write) => {
           if (chip.accessRestartsConversion) { stopRun(); stopNext(); held = true; }
-          if (write) { got = 0; buffer = []; return; }
+          if (write) { got = 0; bufLen = 0; bufAccum = 0; return; }
           sent = 0; latched = r[REGISTERS[pointer].name]; reads++;
           if (r.pending) { r.pending = false; driveOs(); }
         },
         write(byte) {
           if (got++ === 0) { pointer = byte & POINTER_MASK; return true; }
           const reg = REGISTERS[pointer];
-          if (!reg.writable || buffer.length >= reg.bytes) { ignored++; return true; }
-          buffer.push(byte);
-          if (buffer.length === reg.bytes) WRITERS[reg.name](buffer.reduce((acc, b) => (acc << 8) | b, 0));
+          if (!reg.writable || bufLen >= reg.bytes) { ignored++; return true; }
+          bufAccum = (bufAccum << 8) | byte;
+          if (++bufLen === reg.bytes) WRITERS[reg.name](bufAccum);
           return true;
         },
         read() {

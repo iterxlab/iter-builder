@@ -52,20 +52,30 @@ export const w25qxx = {
     const { size, jedec, devId } = W25QXX_MODELS[model];
     const uid = [0x57, 0x32, 0x35, 0x51, ...jedec, devId];
     const pages = new Map();
-    const read = addr => pages.get(addr >>> 8)?.[addr & 255] ?? 255;
+    let lastPageIdx = -1; let lastPage = null;
+    const read = (addr) => {
+      const idx = addr >>> 8;
+      if (idx !== lastPageIdx) { lastPageIdx = idx; lastPage = pages.get(idx) ?? null; }
+      return lastPage ? lastPage[addr & 255] : 255;
+    };
     function put(addr, value) {
       const index = addr >>> 8;
-      let page = pages.get(index);
+      let page = index === lastPageIdx ? lastPage : pages.get(index);
       if (!page) {
         if (value === 255) return;
         page = new Uint8Array(256).fill(255);
         pages.set(index, page);
+        if (index === lastPageIdx) lastPage = page;
       }
       page[addr & 255] = value;
-      if (value === 255 && page.every(b => b === 255)) pages.delete(index);
+      if (value === 255 && page.every(b => b === 255)) {
+        pages.delete(index);
+        if (index === lastPageIdx) lastPage = null;
+      }
     }
     function initialize() {
       pages.clear();
+      lastPageIdx = -1; lastPage = null;
       for (const [k, v] of Object.entries(data)) put(literal(k), literal(v));
     }
     initialize();
@@ -88,9 +98,11 @@ export const w25qxx = {
       wel = volatileEnable = resetEnable = powerDown = false;
       clearFrame();
     }
+    const hasWp = io.has('wp');
+    const hasHold = io.has('hold');
+    const SR_MASKS = [0xfc, 0x7b, 0x64];
     const sr1 = () => sr[0] | (wel ? 2 : 0) | (cancel ? 1 : 0);
-    const pinLow = pin => io.has(pin) && io.level(pin) === 0;
-    const wpLocked = () => (sr[0] & 0x80) && pinLow('wp');
+    const wpLocked = () => (sr[0] & 0x80) && hasWp && io.level('wp') === 0;
     function protectedRange(start, length) {
       if (sr[2] & 4) return true; // Individual locks power up locked.
       const bp = (sr[0] >> 2) & 7;
@@ -121,8 +133,12 @@ export const w25qxx = {
         });
       } else {
         cycle(eraseUs, () => {
-          if (length === size) pages.clear();
-          else for (let p = start >>> 8; p < (start + length) / 256; p++) pages.delete(p);
+          if (length === size) { pages.clear(); lastPageIdx = -1; lastPage = null; }
+          else {
+            const pStart = start >>> 8; const pEnd = (start + length) >>> 8;
+            for (let p = pStart; p < pEnd; p++) pages.delete(p);
+            if (lastPageIdx >= pStart && lastPageIdx < pEnd) { lastPageIdx = -1; lastPage = null; }
+          }
           erases++;
         });
       }
@@ -131,11 +147,10 @@ export const w25qxx = {
       if (statusWrite.has(op)) {
         if (!count || count > (op === 1 ? 2 : 1)) return;
         if (!(wel || volatileEnable) || wpLocked() || (sr[1] & 1)) { ignored++; return; }
-        const masks = [0xfc, 0x7b, 0x64];
         for (const [i, byte] of staged) {
           const reg = statusWrite.get(op) + i;
           const otp = reg === 1 ? (saved[1] | (volatileEnable ? 0 : byte)) & 0x38 : 0;
-          sr[reg] = (byte & masks[reg] & (reg === 1 ? ~0x38 : 255)) | otp;
+          sr[reg] = (byte & SR_MASKS[reg] & (reg === 1 ? ~0x38 : 255)) | otp;
           if (!volatileEnable) saved[reg] = sr[reg] & (reg === 1 ? 0xfe : 0xff);
         }
         wel = volatileEnable = false;
@@ -152,7 +167,7 @@ export const w25qxx = {
         }
       }
     }
-    const held = () => !(sr[1] & 2) && pinLow('hold');
+    const held = () => hasHold && !(sr[1] & 2) && io.level('hold') === 0;
     const dataStart = () => op === 0x0b ? 4 : 3;
     function next() {
       if (held()) return;
@@ -181,7 +196,7 @@ export const w25qxx = {
         if (mode != null && mode !== 0 && mode !== 3) { reject({ mode }); return; }
         if (op === null) {
           if (byte !== 0x99) resetEnable = false;
-          if ((powerDown && byte !== 0xab) || (cancel && ![5, 0x35, 0x15, 0x66, 0x99].includes(byte))) {
+          if ((powerDown && byte !== 0xab) || (cancel && byte !== 5 && byte !== 0x35 && byte !== 0x15 && byte !== 0x66 && byte !== 0x99)) {
             ignored++; op = -1; return;
           }
           if (!commands.has(byte)) { reject({ opcode: byte }); return; }

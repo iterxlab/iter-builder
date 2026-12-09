@@ -123,7 +123,8 @@ export const at24cxx = {
     let activeBlock = 0; let writing = false; let addrGot = 0; let addrAccum = 0;
     let pageBase = 0; let pageOffset = 0; let staged = null;
 
-    const isWriteProtected = () => io.has('wp') && io.level('wp') === 1;
+    const hasWp = io.has('wp');
+    const isWriteProtected = () => hasWp && io.level('wp') === 1;
     const isBusy = () => io.nowUs() < busyUntil;
 
     const refreshSummary = () => {

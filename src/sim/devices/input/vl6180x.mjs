@@ -113,9 +113,10 @@ export const vl6180x = {
     const setAddress = (next) => { current = next; retarget(next); };
 
     /* 开漏：拉低 = 驱动 0，释放 = 交给上拉 */
+    const wiredGpios = GPIOS.filter((g) => io.has(g.key));
     const updateGpio = () => {
-      for (const g of GPIOS) {
-        if (!io.has(g.key)) continue;
+      for (let i = 0; i < wiredGpios.length; i++) {
+        const g = wiredGpios[i];
         const config = get(g.reg);
         if (phase === 'standby' || phase === 'boot') { if (!g.ce) io.drive(g.key, phase === 'standby' && g.standbyLow ? 0 : null); continue; }
         if ((g.ce && (config & g.ce)) || ((config >> 1) & 0x0f) !== INTERRUPT_OUTPUT) { io.drive(g.key, null); continue; }
