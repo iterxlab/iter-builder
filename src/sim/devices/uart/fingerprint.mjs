@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ../define 的 chipsByParam、int、oneOf、text、inputs、observe、observeInputs、publishes、publisher。
+ * [INPUT]: 依赖 ../define 的 chipsByParam、int、oneOf、text、inputs、observe、observeInputs、publishes。
  * [OUTPUT]: 对外提供 fingerprint（EF01 包协议的指纹模组：AS608、ZW111）设备定义、FINGERPRINT（指令码、确认码、包标识）、FINGERPRINT_SOURCES 与 fingerprintPacket(pid, payload, address)。
  * [POS]: sim/devices/uart 的指纹模组：模组内有图像缓冲 ImageBuffer、两个特征缓冲 CharBuffer1/2 与按页号存放的指纹库；
  *        “手指”是场景给出的名字（set finger），特征与模板就是这个名字——同名即同一根手指，不建模图像与特征值本身。
@@ -27,7 +27,7 @@
  *        HLK-FPM383C/F 用另一种帧（F1 1F E2 2E B6 6B A8 8A 包头、32 位错误码），不是本模型的协议，不在 chips 里。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { chipsByParam, int, oneOf, text, inputs, observe, observeInputs, publishes, publisher } from '../define.mjs';
+import { chipsByParam, int, oneOf, text, inputs, observe, observeInputs, publishes } from '../define.mjs';
 
 export const FINGERPRINT = Object.freeze({
   start: 0xef01,
@@ -56,13 +56,26 @@ export const FINGERPRINT_SOURCES = Object.freeze({
     + '按 Hi-Link 指纹模组用户手册 1.4（同一厂家、“所有类型的光学/半导体指纹模组”的 EF01 协议）建模——两份文件之间的对应是推断（规格书没有点名协议文件内容）',
 });
 
-const sum16 = (bytes) => bytes.reduce((a, b) => a + b, 0) & 0xffff;
 /** 一个完整的包：EF 01 + 地址 + 包标识 + 长度 + 内容 + 校验和 */
 export function fingerprintPacket(pid, payload, address = 0xffffffff) {
-  const length = payload.length + 2;
-  const body = [pid, length >> 8, length & 0xff, ...payload];
-  const sum = sum16(body);
-  return [0xef, 0x01, (address >>> 24) & 0xff, (address >>> 16) & 0xff, (address >>> 8) & 0xff, address & 0xff, ...body, sum >> 8, sum & 0xff];
+  const plen = payload.length;
+  const length = plen + 2;
+  const lenHi = (length >> 8) & 0xff;
+  const lenLo = length & 0xff;
+  const out = new Array(11 + plen);
+  out[0] = 0xef; out[1] = 0x01;
+  out[2] = (address >>> 24) & 0xff; out[3] = (address >>> 16) & 0xff;
+  out[4] = (address >>> 8) & 0xff; out[5] = address & 0xff;
+  out[6] = pid; out[7] = lenHi; out[8] = lenLo;
+  let sum = pid + lenHi + lenLo;
+  for (let i = 0; i < plen; i++) {
+    const b = payload[i];
+    out[9 + i] = b;
+    sum += b;
+  }
+  out[9 + plen] = (sum >> 8) & 0xff;
+  out[10 + plen] = sum & 0xff;
+  return out;
 }
 
 const TEMPLATES_PATTERN = '^\\s*(\\d+\\s*=\\s*[^,=]+(\\s*,\\s*\\d+\\s*=\\s*[^,=]+)*)?\\s*$';
@@ -122,6 +135,7 @@ export const fingerprint = {
     let address = io.params.address; let password = io.params.password; let passwordOk = password === 0;
     let security = 3; let packetSize = 2;
     const library = parseTemplates(io.params.templates);
+    let libRev = 0;
     let imageBuffer = null; const charBuffer = { 1: null, 2: null };
     let lastSearch = null; let commands = 0; let badPackets = 0; let unmodeled = 0; let ignored = 0; let booting = false;
     let rx = []; let rxHead = 0; let pending = null;
@@ -193,7 +207,7 @@ export const fingerprint = {
         const buffer = bufferOf(args[0]); const page = (args[1] << 8) | args[2];
         if (!inRange(page)) { ack(io.params.processMs, [E.badLocation]); return; }
         if (buffer === null || charBuffer[buffer] === null) { ack(io.params.processMs, [E.templateError]); return; }
-        library.set(page, charBuffer[buffer]);
+        if (library.get(page) !== charBuffer[buffer]) { library.set(page, charBuffer[buffer]); libRev++; }
         io.emit('store', { page, finger: charBuffer[buffer] });
         ack(io.params.processMs, [E.ok]);
       },
@@ -207,11 +221,11 @@ export const fingerprint = {
       [C.deleteChar]: (args) => {
         const page = (args[0] << 8) | args[1]; const count = (args[2] << 8) | args[3];
         if (!inRange(page) || count === 0 || page + count > chip.capacity) { ack(io.params.processMs, [E.deleteFail]); return; }
-        for (let p = page; p < page + count; p++) library.delete(p);
+        for (let p = page; p < page + count; p++) if (library.delete(p)) libRev++;
         io.emit('delete', { page, count });
         ack(io.params.processMs, [E.ok]);
       },
-      [C.empty]: () => { library.clear(); io.emit('empty', {}); ack(io.params.processMs, [E.ok]); },
+      [C.empty]: () => { if (library.size) { library.clear(); libRev++; } io.emit('empty', {}); ack(io.params.processMs, [E.ok]); },
       [C.writeReg]: (args) => {
         const [reg, value] = args;
         if (reg === 4 && value >= 1 && value <= 12) { ack(0, [E.ok], () => { baud = value * 9600; wire.setBaud(baud); io.emit('baud', { baud }); }); return; }
@@ -300,15 +314,28 @@ export const fingerprint = {
       if (rxHead > 64) { rx = rx.slice(rxHead); rxHead = 0; }
     };
 
+    const enrolledSnapshot = () => Object.fromEntries([...library].sort((a, b) => a[0] - b[0]));
     const state = () => ({
       model: io.params.model, finger, image, baud, passwordOk,
       buffers: { image: imageBuffer?.finger ?? null, char1: charBuffer[1], char2: charBuffer[2] },
-      templateCount: library.size, enrolled: Object.fromEntries([...library].sort((a, b) => a[0] - b[0])), lastSearch,
+      templateCount: library.size, enrolled: enrolledSnapshot(), lastSearch,
       commands, badPackets, ignored, unmodeled,
     });
+    let pubInit = false; let pubLibRev = -1;
+    let pubLsCode = null; let pubLsPage = null; let pubLsScore = null;
+    const publish = () => {
+      const ls = lastSearch;
+      const lsCode = ls ? ls.code : null;
+      const lsPage = ls ? ls.page : null;
+      const lsScore = ls ? ls.score : null;
+      if (pubInit && pubLibRev === libRev && pubLsCode === lsCode && pubLsPage === lsPage && pubLsScore === lsScore) return null;
+      pubInit = true; pubLibRev = libRev;
+      pubLsCode = lsCode; pubLsPage = lsPage; pubLsScore = lsScore;
+      return { kind: 'fingerprint', data: { templateCount: library.size, lastSearch, enrolled: enrolledSnapshot() } };
+    };
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish,
       /* 断电：缓冲区与口令验证状态丢失，指纹库、口令、地址与寄存器掉电保存 */
       power: (on) => {
         for (const cancel of [...timers]) cancel();

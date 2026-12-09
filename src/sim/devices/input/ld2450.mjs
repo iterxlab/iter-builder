@@ -56,7 +56,6 @@ const le16 = (v) => [v & 0xff, (v >> 8) & 0xff];
 const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
 const u16 = (b, i) => b[i] | (b[i + 1] << 8);
 const s16 = (b, i) => (u16(b, i) << 16) >> 16;
-const endsWith = (bytes, tail) => tail.every((b, i) => bytes[bytes.length - tail.length + i] === b);
 
 export const ld2450 = {
   type: 'ld2450', ...chipsByParam('model', MODELS), needs: ['uart'], pins: ['tx', 'rx'], actions: ['set'],
@@ -78,7 +77,7 @@ export const ld2450 = {
     let saved = { ...FACTORY, zones: [...FACTORY.zones], baudIndex: initialIndex };
     let pending = { baudIndex: null, factory: false, bluetooth: null };
     let activeBaud = LD2410_BAUDS[initialIndex];
-    let configMode = false; let rx = []; let reported = [];
+    let configMode = false; let rx = []; let reported = []; let reportedTargets = 0;
     let frames = 0; let commands = 0; let ignored = 0; let unmodeled = 0; let badFrames = 0;
     const timers = new Set();
     const later = (us, fn) => {
@@ -126,6 +125,7 @@ export const ld2450 = {
         slot++;
       }
       reported = nextReported;
+      reportedTargets = slot;
       out[28] = REPORT_TAIL[0]; out[29] = REPORT_TAIL[1];
       wire(out);
       frames++; io.mark();
@@ -136,9 +136,18 @@ export const ld2450 = {
     };
 
     const ack = (command, status, values = [], then = null) => {
-      const data = [...le16(command | ACK_BIT), ...le16(status), ...values];
-      const bytes = [...CONFIG_HEAD, ...le16(data.length), ...data, ...CONFIG_TAIL];
-      wire.afterSent(bytes, then);
+      const vlen = values.length;
+      const dataLen = 4 + vlen;
+      const out = new Uint8Array(10 + dataLen);
+      out[0] = CONFIG_HEAD[0]; out[1] = CONFIG_HEAD[1]; out[2] = CONFIG_HEAD[2]; out[3] = CONFIG_HEAD[3];
+      out[4] = dataLen & 0xff; out[5] = (dataLen >> 8) & 0xff;
+      const ackCmd = command | ACK_BIT;
+      out[6] = ackCmd & 0xff; out[7] = (ackCmd >> 8) & 0xff;
+      out[8] = status & 0xff; out[9] = (status >> 8) & 0xff;
+      for (let i = 0; i < vlen; i++) out[10 + i] = values[i];
+      const tailAt = 10 + vlen;
+      out[tailAt] = CONFIG_TAIL[0]; out[tailAt + 1] = CONFIG_TAIL[1]; out[tailAt + 2] = CONFIG_TAIL[2]; out[tailAt + 3] = CONFIG_TAIL[3];
+      wire.afterSent(out, then);
     };
     const ok = (command, values) => ack(command, 0, values);
     const failed = (command) => ack(command, 1);
@@ -185,22 +194,38 @@ export const ld2450 = {
       run[command](value);
       io.mark();
     };
+    const findHead = () => {
+      const len = rx.length;
+      for (let i = 0; i < len; i++) {
+        if (rx[i] !== 0xfd) continue;
+        if (i + 1 >= len || rx[i + 1] === 0xfc) {
+          if (i + 2 >= len || rx[i + 2] === 0xfb) {
+            if (i + 3 >= len || rx[i + 3] === 0xfa) return i;
+          }
+        }
+      }
+      return -1;
+    };
     const receive = (byte) => {
       rx.push(byte);
       for (;;) {
-        const at = rx.findIndex((_, i) => CONFIG_HEAD.every((b, j) => rx[i + j] === b || i + j >= rx.length));
-        if (at < 0) { rx = []; return; }
-        rx = rx.slice(at);
-        if (rx.length < CONFIG_HEAD.length + 2) return;
-        const length = u16(rx, CONFIG_HEAD.length);
+        const at = findHead();
+        if (at < 0) { rx.length = 0; return; }
+        if (at > 0) rx = rx.slice(at);
+        if (rx.length < 6) return;
+        const length = rx[4] | (rx[5] << 8);
         if (length < 2 || length > BUFFER_SIZE) { badFrames++; rx = rx.slice(1); continue; }
-        const total = CONFIG_HEAD.length + 2 + length + CONFIG_TAIL.length;
+        const total = 10 + length;
         if (rx.length < total) return;
-        const frame = rx.slice(0, total);
-        if (!endsWith(frame, CONFIG_TAIL)) { badFrames++; io.emit('bad-frame', { bytes: frame }); rx = rx.slice(1); continue; }
-        rx = rx.slice(total);
-        const body = frame.slice(CONFIG_HEAD.length + 2, CONFIG_HEAD.length + 2 + length);
-        execute(u16(body, 0), body.slice(2));
+        const t = total - 4;
+        if (rx[t] !== 0x04 || rx[t + 1] !== 0x03 || rx[t + 2] !== 0x02 || rx[t + 3] !== 0x01) {
+          badFrames++; io.emit('bad-frame', { bytes: rx.slice(0, total) }); rx = rx.slice(1); continue;
+        }
+        const command = rx[6] | (rx[7] << 8);
+        const value = rx.slice(8, 6 + length);
+        if (rx.length === total) rx.length = 0;
+        else rx = rx.slice(total);
+        execute(command, value);
       }
     };
 
@@ -218,13 +243,14 @@ export const ld2450 = {
     boot();
 
     const state = () => ({
-      ...scene, model: io.params.model, targets: reported.filter(Boolean).length, reported, tracking: saved.single ? 'single' : 'multi',
+      ...scene, model: io.params.model, targets: reportedTargets, reported, tracking: saved.single ? 'single' : 'multi',
       zoneType: saved.zoneType, zones: [...saved.zones], bluetooth: saved.bluetooth, configMode, baud: activeBaud, frames, commands, ignored, unmodeled, badFrames,
     });
+    const pubState = () => ({ targets: reportedTargets, tracking: saved.single ? 'single' : 'multi', zoneType: saved.zoneType, baud: activeBaud });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
-      power(on) { cancelAll(); rx = []; reported = []; if (on) boot(); },
+      publish: publisher(OUTPUTS, pubState),
+      power(on) { cancelAll(); rx = []; reported = []; reportedTargets = 0; if (on) boot(); },
       actions: { set(args) { for (const key of Object.keys(SCENE)) if (args[key] !== undefined) scene[key] = args[key]; io.mark(); } },
     };
   },

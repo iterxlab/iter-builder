@@ -178,7 +178,7 @@ export const scd30 = {
     io.i2c(ADDRESS, {
       accept: (write) => write || answer !== null,
       begin(write) {
-        if (write) { frame = []; op = null; return; }
+        if (write) { frame.length = 0; op = null; return; }
         out = answer === MEASUREMENT ? readout() : answer; sent = 0; answer = null;
       },
       write(byte) {
@@ -205,9 +205,13 @@ export const scd30 = {
       temperatureOffset: nvm.temperatureOffset, asc: nvm.asc, frcPpm: frc, calibrationPpm: nvm.calibration,
       booting: io.nowUs() < readyAt, dataReady: ready, measurements, reads, ignored, unmodeled, reading: buffer,
     });
+    const pubState = () => ({
+      continuous: nvm.continuous, intervalS: nvm.interval, asc: nvm.asc, altitudeM: nvm.altitude,
+      pressureMbar: pressure, temperatureOffset: nvm.temperatureOffset, dataReady: ready, reads,
+    });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       /* 断电：定时器与易失状态清掉，非易失设置留在 nvm，上电由 boot 接着来 */
       power: (on) => {
         if (on) { boot(); return; }

@@ -179,9 +179,16 @@ export const hc165 = {
       };
     };
 
+    const pubState = () => ({
+      inputs: effectiveByte(0),
+      qh: qhLevel(),
+      loading: isLoading(),
+      inhibited: isInhibited(),
+    });
+
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(powered) {
         on = powered;
         shift = new Array(count).fill(0);
