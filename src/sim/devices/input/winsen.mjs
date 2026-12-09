@@ -198,9 +198,10 @@ export const winsenGas = {
     const state = () => ({
       model: io.params.model, unit: m.unit, concentration, code: code(), fault, mode: qa ? 'qa' : 'active', preheated, frames, reads, ignored, unmodeled, badFrames,
     });
+    const pubState = () => ({ mode: qa ? 'qa' : 'active', preheated, frames, reads });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power: (on) => { cancelAll(); rx = []; if (on) powerUp(); },
       actions: { set: (a) => {
         const next = { concentration: a.concentration === undefined ? concentration : checked('concentration', a.concentration), fault: a.fault === undefined ? fault : checked('fault', a.fault) };

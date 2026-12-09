@@ -162,30 +162,74 @@ function epochLines(profile, scene, utcSec, epochNo, altitude) {
   const dop = (v) => (ok ? v.toFixed(d.dop) : profile.noFixDop);
   const pdop = pdopOf(scene);
   const knots = scene.speed / KMH_PER_KNOT;
-  const build = {
-    GGA: () => [[talker, [time, ...position, ok ? '1' : '0', pad(used, 2), dop(scene.hdop),
-      ok ? altitude.toFixed(d.alt) : '', ok ? 'M' : '', ok ? scene.geoid.toFixed(d.sep) : '', ok ? 'M' : '', '', '']]],
-    GLL: () => [[talker, [...position, time, status, mode]]],
-    /* 多系统联合时每个系统一句 GSA，DOP 都是联合解的；NMEA 4.1 用定位标识加 systemId，之前的版本用各系统标识 */
-    GSA: () => sky.map((s) => {
-      const ids = s.view.filter((v) => v.used).slice(0, GSA_SLOTS).map((v) => pad(v.svid, 2));
-      const slots = [...ids, ...Array(GSA_SLOTS - ids.length).fill('')];
-      const fields = ['A', String(navMode), ...slots, dop(pdop), dop(scene.hdop), dop(scene.vdop)];
-      return profile.nmea41 ? [talker, [...fields, String(s.system.systemId)]] : [s.system.talker, fields];
-    }),
-    GSV: () => (epochNo % profile.gsvEvery ? [] : sky.flatMap((s) => {
-      const total = Math.max(1, Math.ceil(s.view.length / GSV_PER_MESSAGE));
-      return Array.from({ length: total }, (_, m) => {
-        const group = s.view.slice(m * GSV_PER_MESSAGE, (m + 1) * GSV_PER_MESSAGE).flatMap((v) => [pad(v.svid, 2), pad(v.elevation, 2), pad(v.azimuth, 3), pad(v.cn0, 2)]);
-        return [s.system.talker, [String(total), String(m + 1), pad(s.view.length, 2), ...group, ...(profile.nmea41 ? ['0'] : [])]];
-      });
-    })),
-    RMC: () => [[talker, [time, status, ...position, ok ? knots.toFixed(d.knots) : '', course(d.rmcCourse),
-      `${day}${month}${pad(year % 100, 2)}`, '', '', mode, ...(profile.nmea41 ? ['V'] : [])]]],
-    VTG: () => [[talker, ok ? [course(d.vtgCourse), 'T', '', 'M', knots.toFixed(d.knots), 'N', scene.speed.toFixed(d.kph), 'K', mode] : ['', '', '', '', '', '', '', '', mode]]],
-    ZDA: () => [[talker, [time, day, month, String(year), '00', '00']]],
-  };
-  return profile.sentences.flatMap((type) => build[type]().map(([id, fields]) => nmeaLine(id, type, fields)));
+  const lines = [];
+  const sentences = profile.sentences;
+  for (let si = 0; si < sentences.length; si++) {
+    const type = sentences[si];
+    switch (type) {
+      case 'GGA':
+        lines.push(nmeaLine(talker, type, [time, ...position, ok ? '1' : '0', pad(used, 2), dop(scene.hdop),
+          ok ? altitude.toFixed(d.alt) : '', ok ? 'M' : '', ok ? scene.geoid.toFixed(d.sep) : '', ok ? 'M' : '', '', '']));
+        break;
+      case 'GLL':
+        lines.push(nmeaLine(talker, type, [...position, time, status, mode]));
+        break;
+      /* 多系统联合时每个系统一句 GSA，DOP 都是联合解的；NMEA 4.1 用定位标识加 systemId，之前的版本用各系统标识 */
+      case 'GSA':
+        for (let k = 0; k < sky.length; k++) {
+          const s = sky[k];
+          const fields = new Array(profile.nmea41 ? 18 : 17);
+          fields[0] = 'A'; fields[1] = String(navMode);
+          let slot = 0;
+          for (let j = 0; j < s.view.length && slot < GSA_SLOTS; j++) {
+            if (s.view[j].used) fields[2 + slot++] = pad(s.view[j].svid, 2);
+          }
+          for (; slot < GSA_SLOTS; slot++) fields[2 + slot] = '';
+          fields[14] = dop(pdop); fields[15] = dop(scene.hdop); fields[16] = dop(scene.vdop);
+          if (profile.nmea41) fields[17] = String(s.system.systemId);
+          lines.push(nmeaLine(profile.nmea41 ? talker : s.system.talker, type, fields));
+        }
+        break;
+      case 'GSV':
+        if (epochNo % profile.gsvEvery === 0) {
+          for (let k = 0; k < sky.length; k++) {
+            const s = sky[k];
+            const view = s.view;
+            const total = Math.max(1, Math.ceil(view.length / GSV_PER_MESSAGE));
+            const totalStr = String(total);
+            const viewLenStr = pad(view.length, 2);
+            for (let m = 0; m < total; m++) {
+              const fields = [totalStr, String(m + 1), viewLenStr];
+              const start = m * GSV_PER_MESSAGE;
+              const end = Math.min(view.length, start + GSV_PER_MESSAGE);
+              for (let j = start; j < end; j++) {
+                const v = view[j];
+                fields.push(pad(v.svid, 2), pad(v.elevation, 2), pad(v.azimuth, 3), pad(v.cn0, 2));
+              }
+              if (profile.nmea41) fields.push('0');
+              lines.push(nmeaLine(s.system.talker, type, fields));
+            }
+          }
+        }
+        break;
+      case 'RMC': {
+        const fields = [time, status, ...position, ok ? knots.toFixed(d.knots) : '', course(d.rmcCourse),
+          `${day}${month}${pad(year % 100, 2)}`, '', '', mode];
+        if (profile.nmea41) fields.push('V');
+        lines.push(nmeaLine(talker, type, fields));
+        break;
+      }
+      case 'VTG':
+        lines.push(nmeaLine(talker, type, ok
+          ? [course(d.vtgCourse), 'T', '', 'M', knots.toFixed(d.knots), 'N', scene.speed.toFixed(d.kph), 'K', mode]
+          : ['', '', '', '', '', '', '', '', mode]));
+        break;
+      case 'ZDA':
+        lines.push(nmeaLine(talker, type, [time, day, month, String(year), '00', '00']));
+        break;
+    }
+  }
+  return lines;
 }
 
 export const gnss = {
@@ -198,7 +242,8 @@ export const gnss = {
     const scene = Object.fromEntries(SCENE.map((k) => [k, io.params[k]]));
     let base = { utcMs: Date.parse(scene.utc), us: io.nowUs() };
     let readyAt = null; let epochAt = 0; let epochs = 0; let epochTimer = null; let lastUtc = null; let lastLines = [];
-    let outbox = []; let line = null; let at = 0; let txTimer = null;
+    let outbox = []; let outHead = 0; let line = null; let at = 0; let txTimer = null;
+    const oneByte = [0];
     let sentBytes = 0; let dropped = 0; let received = 0;
     /* u-blox 2D 高度：最后一次 3D 历元的海拔；还没有 3D 时是创建时的海拔（热启动记住的位置）。和 UTC 一样跨断电保留（当作有备用电池） */
     let heldAltitude = scene.altitude;
@@ -208,18 +253,21 @@ export const gnss = {
     /* 8N1 一字节 10 位；语句生成后超过 lifetimeUs 还没开始发就丢弃（已开始的那句发完） */
     const transmit = () => {
       txTimer = null;
-      while (!line && outbox.length) {
-        const next = outbox.shift();
+      while (!line && outHead < outbox.length) {
+        const next = outbox[outHead++];
+        if (outHead === outbox.length) { outbox.length = 0; outHead = 0; }
+        else if (outHead >= 32 && outHead * 2 >= outbox.length) { outbox = outbox.slice(outHead); outHead = 0; }
         if (io.nowUs() - next.born > profile.lifetimeUs) { dropped++; continue; }
         line = next.bytes; at = 0;
       }
       if (!line) return;
-      wire([line[at++]]); sentBytes++;
+      oneByte[0] = line[at++];
+      wire(oneByte); sentBytes++;
       if (at === line.length) line = null;
       txTimer = io.after(byteUs, transmit);
     };
     const send = (text) => {
-      outbox.push({ bytes: [...Buffer.from(`${text}\r\n`, 'ascii')], born: io.nowUs() });
+      outbox.push({ bytes: Buffer.from(`${text}\r\n`, 'ascii'), born: io.nowUs() });
       if (!txTimer) transmit();
     };
 
@@ -243,7 +291,7 @@ export const gnss = {
       epochTimer?.();
       schedule(earliest + (onSecond ? (inclusive ? 0 : EPOCH_US) : (1000 - frac) * 1000));
     };
-    const stop = () => { epochTimer?.(); txTimer?.(); epochTimer = null; txTimer = null; outbox = []; line = null; readyAt = null; };
+    const stop = () => { epochTimer?.(); txTimer?.(); epochTimer = null; txTimer = null; outbox = []; outHead = 0; line = null; readyAt = null; };
     /* readyAt = 本次上电热启动结束的时刻；之前不出任何历元 */
     const start = () => { epochs = 0; readyAt = io.nowUs() + STARTUP_US; alignFrom(readyAt, true); };
     start();

@@ -196,9 +196,10 @@ export const mhz19 = {
       model: io.params.model, ppm, reading: reading(), range, abc, preheated, hdHeld: Boolean(hdTimer),
       calibration: { offset: zero, slope: span }, zeroCalibrations, spanCalibrations, reads, unmodeled, badFrames,
     });
+    const pubState = () => ({ range, abc, preheated, reads, zeroCalibrations, spanCalibrations });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power: (on) => { cancelAll(); rx = []; preheated = false; if (on) powerUp(); },
       actions: { set: (a) => { if (a.ppm !== undefined) ppm = quantity('ppm', a.ppm); } },
     };

@@ -86,9 +86,10 @@ export const triggerPlayer = {
     for (const key of wired) io.onPin(key, () => changed(key));
 
     const state = () => ({ ...card, inputs: wired.map((key) => (low(key) ? '0' : '1')).join(''), status: clock.status, track: selected, triggers, finished, unmodeled });
+    const pubState = () => ({ status: clock.status, track: selected, triggers, finished });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(on) { pending?.(); pending = null; clock.off(); selected = 0; held = 0; pressed = wired.filter(low); if (on) { clock.idle(); pending = io.after(debounceUs, settled); } io.mark(); },
       actions: { set(args) { for (const key of Object.keys(CARD)) if (args[key] !== undefined) card[key] = args[key]; io.mark(); } },
     };
