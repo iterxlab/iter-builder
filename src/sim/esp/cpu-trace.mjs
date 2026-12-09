@@ -33,9 +33,8 @@ export function createCpuTrace({ functions, every, depth = 512 }) {
   let total = 0;
   return {
     sample(emu) {
-      const harts = emu.num_harts();
       if (ring === null) {
-        numHarts = harts;
+        numHarts = emu.num_harts();
         ring = new Uint32Array(depth * numHarts);
       }
       const base = next * numHarts;
@@ -50,6 +49,15 @@ export function createCpuTrace({ functions, every, depth = 512 }) {
       const start = count < depth ? 0 : next;
       const lastSlot = (next === 0 ? depth : next) - 1;
       const lastBase = lastSlot * numHarts;
+      const pcName = new Map();
+      const resolveName = (pc) => {
+        let name = pcName.get(pc);
+        if (name === undefined) {
+          name = functionAt(functions, pc) ?? hex(pc);
+          pcName.set(pc, name);
+        }
+        return name;
+      };
       const harts = new Array(numHarts);
       for (let h = 0; h < numHarts; h++) {
         const pc = ring[lastBase + h];
@@ -64,7 +72,7 @@ export function createCpuTrace({ functions, every, depth = 512 }) {
         for (let i = 0; i < count; i++) {
           const slot = (start + i) % depth;
           const pc = ring[slot * numHarts + hart];
-          const name = functionAt(functions, pc) ?? hex(pc);
+          const name = resolveName(pc);
           counts.set(name, (counts.get(name) ?? 0) + 1);
           if (i >= recentStart) recentPcs.push(hex(pc));
         }

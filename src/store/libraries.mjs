@@ -34,9 +34,13 @@ const folderName = (name) => {
  *  （缺的次版本/修订号补 0，预发布与构建元数据原样保留；Bounce2 的 library.properties 写 2.71，索引登记 2.71.0）。
  *  不符合宽松 semver 数字核心的版本原样返回，只与完全相同的字符串相等。与宿主库版本规范化规则一致。
  * ------------------------------------------------------------------ */
+const LIB_VER_RE = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?((?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+const CONSTRAINT_SPLIT = /[\s,]+/;
+const CONSTRAINT_PART = /^(>=|<=|>|<|=|\^|~)?\s*v?(.+)$/;
+
 export function libraryIndexVersion(version) {
   const trimmed = String(version ?? '').trim();
-  const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?((?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/.exec(trimmed);
+  const m = LIB_VER_RE.exec(trimmed);
   if (!m) return trimmed;
   const [, major, minor = '0', patch = '0', suffix = ''] = m;
   return `${major}.${minor}.${patch}${suffix}`;
@@ -144,23 +148,55 @@ function lookupLibraryName(index, name) {
  *  "1.2.3" 精确；">=0.4.2"、"<2"、"^1.2"（同主版本）、"~1.2"（同次版本），空格或逗号组合
  * ------------------------------------------------------------------ */
 function satisfies(version, constraint) {
-  return String(constraint).split(/[\s,]+/).filter(Boolean).every((c) => {
-    const m = /^(>=|<=|>|<|=|\^|~)?\s*v?(.+)$/.exec(c);
-    const [op = '=', want] = [m[1], m[2]];
+  const parts = String(constraint).split(CONSTRAINT_SPLIT);
+  for (let i = 0; i < parts.length; i++) {
+    const c = parts[i];
+    if (!c) continue;
+    const m = CONSTRAINT_PART.exec(c);
+    const op = m[1] ?? '=';
+    const want = m[2];
     const d = compareVersions(version, want);
-    const [maj, min] = want.split('.');
-    if (op === '^') return d >= 0 && version.split('.')[0] === maj;
-    if (op === '~') return d >= 0 && version.split('.').slice(0, 2).join('.') === `${maj}.${min ?? '0'}`;
-    return { '>=': d >= 0, '<=': d <= 0, '>': d > 0, '<': d < 0, '=': d === 0 }[op];
-  });
+    if (op === '>=') { if (d < 0) return false; }
+    else if (op === '<=') { if (d > 0) return false; }
+    else if (op === '>') { if (d <= 0) return false; }
+    else if (op === '<') { if (d >= 0) return false; }
+    else if (op === '=') { if (d !== 0) return false; }
+    else if (op === '^') {
+      if (d < 0) return false;
+      const wDot = want.indexOf('.');
+      const vDot = version.indexOf('.');
+      const wMaj = wDot < 0 ? want : want.slice(0, wDot);
+      const vMaj = vDot < 0 ? version : version.slice(0, vDot);
+      if (vMaj !== wMaj) return false;
+    } else if (op === '~') {
+      if (d < 0) return false;
+      const wDot1 = want.indexOf('.');
+      const wMaj = wDot1 < 0 ? want : want.slice(0, wDot1);
+      const wDot2 = wDot1 < 0 ? -1 : want.indexOf('.', wDot1 + 1);
+      const wMin = wDot1 < 0 ? '0' : (wDot2 < 0 ? want.slice(wDot1 + 1) : want.slice(wDot1 + 1, wDot2));
+      const vDot1 = version.indexOf('.');
+      const vMaj = vDot1 < 0 ? version : version.slice(0, vDot1);
+      if (vMaj !== wMaj) return false;
+      const vDot2 = vDot1 < 0 ? -1 : version.indexOf('.', vDot1 + 1);
+      const vMin = vDot1 < 0 ? '' : (vDot2 < 0 ? version.slice(vDot1 + 1) : version.slice(vDot1 + 1, vDot2));
+      if (vMin !== wMin) return false;
+    }
+  }
+  return true;
 }
 
 function pickVersion(versions, constraint) {
   if (!constraint) return latest(versions);
-  const exact = versions.find((v) => libraryIndexVersion(v.version) === libraryIndexVersion(constraint));
-  if (exact) return exact;
-  const ok = versions.filter((v) => satisfies(v.version, constraint));
-  return ok.length ? latest(ok) : null;
+  const target = libraryIndexVersion(constraint);
+  for (let i = 0; i < versions.length; i++) {
+    if (libraryIndexVersion(versions[i].version) === target) return versions[i];
+  }
+  let best = null;
+  for (let i = 0; i < versions.length; i++) {
+    const v = versions[i];
+    if (satisfies(v.version, constraint) && (!best || compareVersions(v.version, best.version) > 0)) best = v;
+  }
+  return best;
 }
 
 export async function searchLibraries(ctx, q) {
