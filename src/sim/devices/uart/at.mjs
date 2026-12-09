@@ -20,54 +20,86 @@ export const SILENT = Object.freeze({ silent: true });
 /* V.250 表 1：数字结果码 */
 export const RESULT_CODES = { OK: 0, CONNECT: 1, RING: 2, 'NO CARRIER': 3, ERROR: 4, 'NO DIALTONE': 6, BUSY: 7, 'NO ANSWER': 8 };
 
+const EXT_CHAR = new Uint8Array(128);
+for (const s of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!%-./:_') EXT_CHAR[s.charCodeAt(0)] = 1;
+const BASIC_CHAR = new Uint8Array(128);
+for (const s of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz&%\\') BASIC_CHAR[s.charCodeAt(0)] = 1;
+const isDigit = (c) => c >= 48 && c <= 57;
+
 /** 扩展命令参数：逗号分隔，引号内的逗号与空格保留，外层引号去掉；空串 → [] */
 export function splitArgs(text) {
-  const out = []; let cur = ''; let quoted = false; let any = false;
-  for (const ch of text) {
-    if (ch === '"') { quoted = !quoted; any = true; continue; }
-    if (ch === ',' && !quoted) { out.push(cur); cur = ''; any = true; continue; }
-    cur += ch; any = true;
+  const len = text.length;
+  if (len === 0) return [];
+  const out = [];
+  let cur = '';
+  let segStart = 0;
+  let quoted = false;
+  for (let i = 0; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 34) {
+      if (i > segStart) cur += text.slice(segStart, i);
+      quoted = !quoted;
+      segStart = i + 1;
+    } else if (c === 44 && !quoted) {
+      const item = cur ? (i > segStart ? cur + text.slice(segStart, i) : cur) : text.slice(segStart, i);
+      out.push(item.trim());
+      cur = '';
+      segStart = i + 1;
+    }
   }
-  if (any) out.push(cur);
-  return out.map((s) => s.trim());
+  const last = cur ? (len > segStart ? cur + text.slice(segStart, len) : cur) : text.slice(segStart, len);
+  out.push(last.trim());
+  return out;
 }
 
 /* 一条命令行 → 命令序列 [{name, op, args, raw}]：name 规范为大写（'E'、'&F'、'+CSQ'、'D'），op 为 '' | '?' | '=?' | '=' */
 function parseLine(body) {
   const cmds = []; let i = 0;
-  while (i < body.length) {
-    const c = body[i];
-    if (c === ' ' || c === ';') { i++; continue; }
-    if (c === '+' || c === '^' || c === '*' || c === '$' || c === '#') {
+  const len = body.length;
+  while (i < len) {
+    const cc = body.charCodeAt(i);
+    if (cc === 32 || cc === 59) { i++; continue; } // ' ' | ';'
+    if (cc === 43 || cc === 94 || cc === 42 || cc === 36 || cc === 35) { // + ^ * $ #
       /* 扩展命令：名字到 '=' / '?' / ';' 为止；参数到不在引号内的 ';' 为止 */
       let j = i + 1;
-      while (j < body.length && /[A-Za-z0-9!%\-./:_]/.test(body[j])) j++;
+      while (j < len) {
+        const ch = body.charCodeAt(j);
+        if (ch >= 128 || !EXT_CHAR[ch]) break;
+        j++;
+      }
       const name = body.slice(i, j).toUpperCase();
       /* 只有前缀没有名字：不合语法 */
       if (name.length === 1) { cmds.push({ name: null, op: '', args: '', raw: body.slice(i) }); break; }
       let op = ''; let args = '';
-      if (body.startsWith('=?', j)) { op = '=?'; j += 2; } else if (body[j] === '?') { op = '?'; j++; } else if (body[j] === '=') { op = '='; j++; }
+      if (j + 1 < len && body.charCodeAt(j) === 61 && body.charCodeAt(j + 1) === 63) { op = '=?'; j += 2; }
+      else if (j < len && body.charCodeAt(j) === 63) { op = '?'; j++; }
+      else if (j < len && body.charCodeAt(j) === 61) { op = '='; j++; }
       let k = j; let quoted = false;
-      while (k < body.length && (quoted || body[k] !== ';')) { if (body[k] === '"') quoted = !quoted; k++; }
+      while (k < len) {
+        const ch = body.charCodeAt(k);
+        if (!quoted && ch === 59) break;
+        if (ch === 34) quoted = !quoted;
+        k++;
+      }
       args = body.slice(j, k);
       cmds.push({ name, op, args, raw: body.slice(i, k) });
       i = k;
       continue;
     }
-    if (/[A-Za-z&%\\]/.test(c)) {
-      let name = c.toUpperCase(); let j = i + 1;
-      if ((c === '&' || c === '%' || c === '\\') && j < body.length) { name += body[j].toUpperCase(); j++; }
+    if (cc < 128 && BASIC_CHAR[cc]) {
+      let name = body[i].toUpperCase(); let j = i + 1;
+      if ((cc === 38 || cc === 37 || cc === 92) && j < len) { name += body[j].toUpperCase(); j++; } // & % \
       if (name === 'D') { cmds.push({ name, op: '=', args: body.slice(j), raw: body.slice(i) }); break; }
       if (name === 'S') {
         /* Sn? / Sn=v */
-        let k = j; while (k < body.length && /\d/.test(body[k])) k++;
+        let k = j; while (k < len && isDigit(body.charCodeAt(k))) k++;
         const reg = body.slice(j, k);
-        if (body[k] === '?') { cmds.push({ name: 'S' + reg, op: '?', args: '', raw: body.slice(i, k + 1) }); i = k + 1; continue; }
-        if (body[k] === '=') { let m = k + 1; while (m < body.length && /\d/.test(body[m])) m++; cmds.push({ name: 'S' + reg, op: '=', args: body.slice(k + 1, m), raw: body.slice(i, m) }); i = m; continue; }
+        if (k < len && body.charCodeAt(k) === 63) { cmds.push({ name: 'S' + reg, op: '?', args: '', raw: body.slice(i, k + 1) }); i = k + 1; continue; }
+        if (k < len && body.charCodeAt(k) === 61) { let m = k + 1; while (m < len && isDigit(body.charCodeAt(m))) m++; cmds.push({ name: 'S' + reg, op: '=', args: body.slice(k + 1, m), raw: body.slice(i, m) }); i = m; continue; }
         cmds.push({ name: 'S' + reg, op: '', args: '', raw: body.slice(i, k) }); i = k; continue;
       }
-      let k = j; while (k < body.length && /\d/.test(body[k])) k++;
-      if (body[k] === '?') { cmds.push({ name, op: '?', args: '', raw: body.slice(i, k + 1) }); i = k + 1; continue; }
+      let k = j; while (k < len && isDigit(body.charCodeAt(k))) k++;
+      if (k < len && body.charCodeAt(k) === 63) { cmds.push({ name, op: '?', args: '', raw: body.slice(i, k + 1) }); i = k + 1; continue; }
       cmds.push({ name, op: '', args: body.slice(j, k), raw: body.slice(i, k) });
       i = k;
       continue;
@@ -92,10 +124,22 @@ export function atCommandLine(o) {
   let line = []; let last = null; let sawA = false; let busy = false; let raw = null; let justEnded = false;
   /* 命令行的应答在终止序列结束前留在 held 里 */
   let holding = false; let held = [];
-  const send = (b) => { if (holding) held.push(...b); else o.write(b); };
+  const send = (b) => {
+    if (holding) { for (let i = 0; i < b.length; i++) held.push(b[i]); }
+    else o.write(b);
+  };
+  const sendStr = (s) => {
+    const len = s.length;
+    if (holding) {
+      for (let i = 0; i < len; i++) held.push(s.charCodeAt(i) & 0xff);
+    } else {
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) out[i] = s.charCodeAt(i) & 0xff;
+      o.write(out);
+    }
+  };
   const release = () => { if (!holding) return; holding = false; const out = held; held = []; if (out.length) o.write(out); };
   const answer = (body) => { holding = true; run(body); if (o.whenQuiet) o.whenQuiet(release); else release(); };
-  const bytes = (s) => [...Buffer.from(s, 'latin1')];
   const crlf = () => String.fromCharCode(settings.s3, settings.s4);
   const info = (text) => (settings.verbose ? `${crlf()}${text}${crlf()}` : `${text}${crlf()}`);
   const finalText = (result) => {
@@ -108,10 +152,10 @@ export function atCommandLine(o) {
   const api = {
     settings,
     /** 主动结果码（URC）与信息行：按当前 V 格式加行尾 */
-    urc: (text) => send(bytes(info(text))),
+    urc: (text) => sendStr(info(text)),
     /** 原样字节（提示符、正文） */
-    raw: (s) => send(typeof s === 'string' ? bytes(s) : s),
-    final: (result) => { busy = false; send(bytes(finalText(result))); },
+    raw: (s) => (typeof s === 'string' ? sendStr(s) : send(s)),
+    final: (result) => { busy = false; sendStr(finalText(result)); },
     /** 异步命令结束但模型给不出最终结果（设备已计 unmodeled）：不发结果码，重新受理命令行 */
     idle: () => { busy = false; },
     /** 正在执行异步命令：期间不受理新命令行（V.250 §5.6.1 由 DCE 决定，模型取“忽略”） */
@@ -122,22 +166,22 @@ export function atCommandLine(o) {
 
   function run(body) {
     const cmds = parseLine(body);
-    const out = [];
+    let out = '';
     for (let n = 0; n < cmds.length; n++) {
       const cmd = cmds[n];
-      if (cmd.name === null) { send(bytes(out.join('') + finalText('ERROR'))); return; }
+      if (cmd.name === null) { sendStr(out + finalText('ERROR')); return; }
       const handler = o.commands[cmd.name];
       const r = handler ? handler(cmd, api) : undefined;
       if (r === undefined || r === SILENT) {
-        if (out.length) send(bytes(out.join('')));
+        if (out.length) sendStr(out);
         if (r === undefined) o.onUnknown(cmd);
         return;
       }
-      for (const text of r.info ?? []) out.push(info(text));
-      if (r.result === null) { if (out.length) send(bytes(out.join(''))); busy = true; return; }
-      if (r.result !== 'OK') { send(bytes(out.join('') + finalText(r.result))); return; }
+      if (r.info) for (let i = 0; i < r.info.length; i++) out += info(r.info[i]);
+      if (r.result === null) { if (out.length) sendStr(out); busy = true; return; }
+      if (r.result !== 'OK') { sendStr(out + finalText(r.result)); return; }
     }
-    send(bytes(out.join('') + finalText('OK')));
+    sendStr(out + finalText('OK'));
   }
 
   function receive(byte) {
@@ -159,7 +203,7 @@ export function atCommandLine(o) {
     if (byte === settings.s5) { line.pop(); return; }
     if (byte === settings.s3) {
       justEnded = true;
-      const text = Buffer.from(line).toString('latin1'); line = [];
+      const text = Buffer.from(line).toString('latin1'); line.length = 0;
       /* 行首的 "AT" 之前的字符是噪声（V.250 §5.2.1：DCE 一直在找 "AT"） */
       const at = text.search(/at/i);
       if (at < 0) return;
@@ -170,7 +214,7 @@ export function atCommandLine(o) {
       return;
     }
     line.push(byte);
-    if (line.length > 1024) line = [];
+    if (line.length > 1024) line.length = 0;
   }
   return api;
 }

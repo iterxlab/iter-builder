@@ -41,6 +41,8 @@ const FN = { READ_HOLDING: 0x03, READ_INPUT: 0x04, WRITE_SINGLE: 0x06, WRITE_MUL
 export function createModbusSlave({ config, send, after, charUs, baud, emit }) {
   const holding = new Map(Object.entries(config.holding ?? {}).map(([k, v]) => [Number(k), v]));
   const input = new Map(Object.entries(config.input ?? {}).map(([k, v]) => [Number(k), v]));
+  const holdingKeys = [...holding.keys()].sort((a, b) => a - b);
+  const inputKeys = [...input.keys()].sort((a, b) => a - b);
   const requests = []; const writes = [];
   let frame = []; let cancelGap = null;
   /* SL §2.5.1.1：t3.5 = 3.5 个字符时间（线上实际的字符帧，charUs），波特率 > 19200 时固定 1750 µs */
@@ -73,9 +75,15 @@ export function createModbusSlave({ config, send, after, charUs, baud, emit }) {
       Object.assign(record, { start, quantity: n });
       if (n < 1 || n > 125) { exception(fn, 3); return; }
       if (!span(table, start, n)) { exception(fn, 2); return; }
-      const data = [];
-      for (let a = start; a < start + n; a++) data.push(table.get(a) >> 8, table.get(a) & 0xff);
-      reply([fn, data.length, ...data]);
+      const pdu = new Array(2 + n * 2);
+      pdu[0] = fn;
+      pdu[1] = n * 2;
+      for (let i = 0; i < n; i++) {
+        const v = table.get(start + i);
+        pdu[2 + i * 2] = v >> 8;
+        pdu[3 + i * 2] = v & 0xff;
+      }
+      reply(pdu);
       return;
     }
     if (fn === FN.WRITE_SINGLE) {
@@ -99,19 +107,27 @@ export function createModbusSlave({ config, send, after, charUs, baud, emit }) {
     if (!broadcast) exception(fn, 1);
   };
 
+  const onGap = () => { cancelGap = null; const f = frame; frame = []; handle(f); };
+
   return {
     /** 总线上的一个字节（任何一方发的）：静默满 t3.5 认定一帧结束 */
     byte(b) {
       frame.push(b);
       cancelGap?.();
-      cancelGap = after(t35(), () => { cancelGap = null; const f = frame; frame = []; handle(f); });
+      cancelGap = after(t35(), onGap);
     },
     cancel() { cancelGap?.(); cancelGap = null; frame = []; },
-    state: () => ({
-      address: config.address,
-      holding: Object.fromEntries([...holding].sort((a, b) => a[0] - b[0])),
-      input: Object.fromEntries([...input].sort((a, b) => a[0] - b[0])),
-      requests: requests.map((r) => ({ ...r })), writes: writes.map((w) => ({ ...w })),
-    }),
+    state() {
+      const hObj = {};
+      for (let i = 0; i < holdingKeys.length; i++) { const k = holdingKeys[i]; hObj[k] = holding.get(k); }
+      const iObj = {};
+      for (let i = 0; i < inputKeys.length; i++) { const k = inputKeys[i]; iObj[k] = input.get(k); }
+      return {
+        address: config.address,
+        holding: hObj,
+        input: iObj,
+        requests: requests.map((r) => ({ ...r })), writes: writes.map((w) => ({ ...w })),
+      };
+    },
   };
 }
