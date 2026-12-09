@@ -19,8 +19,10 @@ const GRAY4_RGB565 = Uint16Array.from({ length: 16 }, (_, n) => {
   const g6 = (n << 2) | (n >> 2);
   return (r5 << 11) | (g6 << 5) | r5;
 });
+const GRAY4_HI = Uint8Array.from(GRAY4_RGB565, (w) => w >> 8);
+const GRAY4_LO = Uint8Array.from(GRAY4_RGB565, (w) => w & 0xff);
 
-const rgb332To565 = (b) => {
+const RGB332_565 = Uint16Array.from({ length: 256 }, (_, b) => {
   const r3 = (b >> 5) & 7;
   const g3 = (b >> 2) & 7;
   const b2 = b & 3;
@@ -28,7 +30,14 @@ const rgb332To565 = (b) => {
   const g6 = (g3 << 3) | g3;
   const b5 = (b2 << 3) | (b2 << 1) | (b2 >> 1);
   return (r5 << 11) | (g6 << 5) | b5;
-};
+});
+
+function makeArgTable(map) {
+  const lut = new Uint8Array(256);
+  for (const [k, v] of Object.entries(map)) lut[Number(k)] = v;
+  return lut;
+}
+const EMPTY_ARGS = [];
 
 /* Solomon/Sino Wealth 共用 I2C 控制字节：Co=0 流式、Co=1 单字节；D/C#=1 数据、0 命令 */
 function attachOledI2c(io, core) {
@@ -56,23 +65,25 @@ function attachOledI2c(io, core) {
 /* ================================================================
  *  1. SSD1327 — 128x128 4-bit 灰阶 OLED (I2C / SPI)
  * ================================================================ */
-const SSD1327_ARGS = {
+const SSD1327_ARGC = makeArgTable({
   0x15: 2, 0x26: 6, 0x27: 6, 0x75: 2, 0x81: 1, 0xa0: 1, 0xa1: 1, 0xa2: 1,
   0xa8: 1, 0xab: 1, 0xb1: 1, 0xb3: 1, 0xb5: 1, 0xb6: 1, 0xb8: 15, 0xbc: 1,
   0xbe: 1, 0xd5: 1, 0xfd: 1,
-};
+});
 
 function createSsd1327(io) {
   const { width, height, xOffset, yOffset } = io.params;
   const ram = new Uint8Array(64 * 128);
+  const frameOut = new Uint8Array(width * height * 2);
   const fresh = () => ({
     colStart: 0, colEnd: 63, colMin: 0, colMax: 63, rowStart: 0, rowEnd: 127, rowMin: 0, rowMax: 127, col: 0, row: 0,
     contrast: 0x7f, remap: 0, startLine: 0, offset: 0,
     on: false, inverted: false, allOn: false, allOff: false, locked: false,
   });
   let r = fresh();
-  let pendingOp = null;
-  let args = [];
+  let pendingOp = -1;
+  let pendingNeed = 0;
+  const args = [];
   let cachedFrame = null;
 
   const mappingKey = () => r.remap | (r.startLine << 8) | (r.offset << 15);
@@ -101,14 +112,15 @@ function createSsd1327(io) {
   };
 
   const command = (byte) => {
-    if (pendingOp === null) {
-      if (SSD1327_ARGS[byte]) { pendingOp = byte; args = []; }
-      else run(byte, []);
+    if (pendingOp < 0) {
+      const need = SSD1327_ARGC[byte];
+      if (need) { pendingOp = byte; pendingNeed = need; args.length = 0; }
+      else run(byte, EMPTY_ARGS);
     } else {
       args.push(byte);
-      if (args.length === SSD1327_ARGS[pendingOp]) {
+      if (args.length === pendingNeed) {
         const op = pendingOp;
-        pendingOp = null;
+        pendingOp = -1;
         run(op, args);
       }
     }
@@ -129,31 +141,31 @@ function createSsd1327(io) {
 
   const buildFrame = () => {
     if (cachedFrame === null) {
-      const out = new Uint8Array(width * height * 2);
-      const colRemap = Boolean(r.remap & 0x01);
-      const nibbleRemap = Boolean(r.remap & 0x02);
-      const comRemap = Boolean(r.remap & 0x10);
+      const out = frameOut;
+      const colRemap = (r.remap & 0x01) !== 0;
+      const nibbleRemap = (r.remap & 0x02) !== 0;
+      const comRemap = (r.remap & 0x10) !== 0;
+      const lineShift = r.startLine + r.offset;
+      let to = 0;
       for (let y = 0; y < height; y++) {
-        const row = ((comRemap ? y + yOffset : 127 - (y + yOffset)) + r.startLine + r.offset) & 0x7f;
+        const row = ((comRemap ? y + yOffset : 127 - (y + yOffset)) + lineShift) & 0x7f;
         const rowBase = row * 64;
-        for (let x = 0; x < width; x++) {
-          const px = xOffset + x;
-          let col;
-          let takeHigh;
-          if (colRemap) {
-            col = px >> 1;
-            takeHigh = ((px & 1) === 0) !== nibbleRemap;
-          } else {
-            const seg = 127 - px;
-            col = seg >> 1;
-            takeHigh = ((seg & 1) === 1) !== nibbleRemap;
+        if (colRemap) {
+          for (let x = 0; x < width; x++) {
+            const px = xOffset + x;
+            const byte = ram[rowBase + (px >> 1)];
+            const gray = (((px & 1) === 0) !== nibbleRemap) ? (byte >> 4) & 0x0f : byte & 0x0f;
+            out[to++] = GRAY4_HI[gray];
+            out[to++] = GRAY4_LO[gray];
           }
-          const byte = ram[rowBase + col];
-          const gray = takeHigh ? (byte >> 4) & 0x0f : byte & 0x0f;
-          const word = GRAY4_RGB565[gray];
-          const to = (y * width + x) * 2;
-          out[to] = word >> 8;
-          out[to + 1] = word & 0xff;
+        } else {
+          for (let x = 0; x < width; x++) {
+            const seg = 127 - (xOffset + x);
+            const byte = ram[rowBase + (seg >> 1)];
+            const gray = (((seg & 1) === 1) !== nibbleRemap) ? (byte >> 4) & 0x0f : byte & 0x0f;
+            out[to++] = GRAY4_HI[gray];
+            out[to++] = GRAY4_LO[gray];
+          }
         }
       }
       cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes: out });
@@ -162,7 +174,7 @@ function createSsd1327(io) {
   };
 
   const frames = framePublisher(buildFrame, () => ({ on: r.on && !r.allOff, inverted: r.inverted, allOn: r.allOn }));
-  const reset = () => { ram.fill(0); r = fresh(); pendingOp = null; args = []; cachedFrame = null; io.mark(); };
+  const reset = () => { ram.fill(0); r = fresh(); pendingOp = -1; pendingNeed = 0; args.length = 0; cachedFrame = null; io.mark(); };
 
   return {
     command,
@@ -226,12 +238,12 @@ export const ssd1327Spi = {
 /* ================================================================
  *  2. SSD1331 — 96x64 RGB565 SPI OLED
  * ================================================================ */
-const SSD1331_ARGS = {
+const SSD1331_ARGC = makeArgTable({
   0x15: 2, 0x21: 7, 0x22: 10, 0x23: 6, 0x24: 4, 0x25: 4, 0x26: 1, 0x27: 5,
   0x75: 2, 0x81: 1, 0x82: 1, 0x83: 1, 0x87: 1, 0x8a: 1, 0x8b: 1, 0x8c: 1,
   0xa0: 1, 0xa1: 1, 0xa2: 1, 0xa8: 1, 0xab: 5, 0xad: 1, 0xb0: 1, 0xb1: 1,
   0xb3: 1, 0xb8: 32, 0xbb: 1, 0xbe: 1, 0xfd: 1,
-};
+});
 
 const ssd1331Color = (c, b, a) => (((c >> 1) & 0x1f) << 11) | ((b & 0x3f) << 5) | ((a >> 1) & 0x1f);
 
@@ -256,15 +268,17 @@ export const ssd1331 = {
   create(io) {
     const { width, height, xOffset, yOffset } = io.params;
     const ram = new Uint8Array(96 * 64 * 2);
+    const frameOut = new Uint8Array(width * height * 2);
     const fresh = () => ({
-      colStart: 0, colEnd: 95, rowStart: 0, rowEnd: 63, col: 0, row: 0,
+      colStart: 0, colEnd: 95, colMin: 0, colMax: 95, rowStart: 0, rowEnd: 63, rowMin: 0, rowMax: 63, col: 0, row: 0,
       remap: 0x40, startLine: 0, offset: 0, fillEnable: false,
       on: false, inverted: false, allOn: false, allOff: false, locked: false,
     });
     let r = fresh();
-    let pendingOp = null;
-    let args = [];
-    let hiByte = null;
+    let pendingOp = -1;
+    let pendingNeed = 0;
+    const args = [];
+    let hiByte = -1;
     let pixelBytes = 0;
     let cachedFrame = null;
 
@@ -333,8 +347,8 @@ export const ssd1331 = {
       if (r.locked) return;
       const before = mappingKey();
       switch (op) {
-        case 0x15: r.colStart = Math.min(95, a[0]); r.colEnd = Math.min(95, a[1]); r.col = r.colStart; break;
-        case 0x75: r.rowStart = Math.min(63, a[0]); r.rowEnd = Math.min(63, a[1]); r.row = r.rowStart; break;
+        case 0x15: r.colStart = Math.min(95, a[0]); r.colEnd = Math.min(95, a[1]); r.colMin = Math.min(r.colStart, r.colEnd); r.colMax = Math.max(r.colStart, r.colEnd); r.col = r.colStart; break;
+        case 0x75: r.rowStart = Math.min(63, a[0]); r.rowEnd = Math.min(63, a[1]); r.rowMin = Math.min(r.rowStart, r.rowEnd); r.rowMax = Math.max(r.rowStart, r.rowEnd); r.row = r.rowStart; break;
         case 0x21: drawLine(a[0], a[1], a[2], a[3], ssd1331Color(a[4], a[5], a[6])); break;
         case 0x22: drawRect(a[0], a[1], a[2], a[3], ssd1331Color(a[4], a[5], a[6]), ssd1331Color(a[7], a[8], a[9])); break;
         case 0x23: copyWindow(a[0], a[1], a[2], a[3], a[4], a[5]); break;
@@ -345,7 +359,7 @@ export const ssd1331 = {
           break;
         }
         case 0x26: r.fillEnable = Boolean(a[0] & 1); break;
-        case 0xa0: r.remap = a[0]; hiByte = null; break;
+        case 0xa0: r.remap = a[0]; hiByte = -1; break;
         case 0xa1: r.startLine = a[0] & 0x3f; break;
         case 0xa2: r.offset = a[0] & 0x3f; break;
         case 0xa4: r.allOn = false; r.allOff = false; r.inverted = false; break;
@@ -361,15 +375,16 @@ export const ssd1331 = {
     };
 
     const command = (byte) => {
-      hiByte = null;
-      if (pendingOp === null) {
-        if (SSD1331_ARGS[byte]) { pendingOp = byte; args = []; }
-        else run(byte, []);
+      hiByte = -1;
+      if (pendingOp < 0) {
+        const need = SSD1331_ARGC[byte];
+        if (need) { pendingOp = byte; pendingNeed = need; args.length = 0; }
+        else run(byte, EMPTY_ARGS);
       } else {
         args.push(byte);
-        if (args.length === SSD1331_ARGS[pendingOp]) {
+        if (args.length === pendingNeed) {
           const op = pendingOp;
-          pendingOp = null;
+          pendingOp = -1;
           run(op, args);
         }
       }
@@ -377,15 +392,11 @@ export const ssd1331 = {
 
     const putPixel = (word) => {
       setRamPixel(r.col, r.row, word);
-      const colMin = Math.min(r.colStart, r.colEnd);
-      const colMax = Math.max(r.colStart, r.colEnd);
-      const rowMin = Math.min(r.rowStart, r.rowEnd);
-      const rowMax = Math.max(r.rowStart, r.rowEnd);
       if (r.remap & 0x01) {
-        if (++r.row > rowMax) { r.row = rowMin; if (++r.col > colMax) r.col = colMin; }
-      } else if (++r.col > colMax) {
-        r.col = colMin;
-        if (++r.row > rowMax) r.row = rowMin;
+        if (++r.row > r.rowMax) { r.row = r.rowMin; if (++r.col > r.colMax) r.col = r.colMin; }
+      } else if (++r.col > r.colMax) {
+        r.col = r.colMin;
+        if (++r.row > r.rowMax) r.row = r.rowMin;
       }
       pixelBytes += 2;
       io.mark();
@@ -393,33 +404,40 @@ export const ssd1331 = {
 
     const data = (byte) => {
       if (r.locked) return;
-      const colorMode = (r.remap >> 6) & 3;
-      if (colorMode === 0) {
-        putPixel(rgb332To565(byte));
+      if ((r.remap & 0xc0) === 0) {
+        putPixel(RGB332_565[byte]);
         return;
       }
-      if (hiByte === null) { hiByte = byte; return; }
+      if (hiByte < 0) { hiByte = byte; return; }
       const word = (hiByte << 8) | byte;
-      hiByte = null;
+      hiByte = -1;
       putPixel(word);
     };
 
-    const reset = () => { ram.fill(0); r = fresh(); pendingOp = null; args = []; hiByte = null; cachedFrame = null; io.mark(); };
+    const reset = () => { ram.fill(0); r = fresh(); pendingOp = -1; pendingNeed = 0; args.length = 0; hiByte = -1; cachedFrame = null; io.mark(); };
     dcSpi(io, { command, data, reset });
 
     const buildFrame = () => {
       if (cachedFrame === null) {
-        const out = new Uint8Array(width * height * 2);
-        const colRemap = Boolean(r.remap & 0x02);
-        const comRemap = Boolean(r.remap & 0x10);
+        const out = frameOut;
+        const colRemap = (r.remap & 0x02) !== 0;
+        const comRemap = (r.remap & 0x10) !== 0;
+        const lineShift = r.startLine + r.offset;
+        const rowBytes = width * 2;
         for (let y = 0; y < height; y++) {
-          const row = ((comRemap ? y + yOffset : 63 - (y + yOffset)) + r.startLine + r.offset) & 0x3f;
-          for (let x = 0; x < width; x++) {
-            const col = colRemap ? xOffset + x : 95 - xOffset - x;
-            const from = (row * 96 + col) * 2;
-            const to = (y * width + x) * 2;
-            out[to] = ram[from];
-            out[to + 1] = ram[from + 1];
+          const row = ((comRemap ? y + yOffset : 63 - (y + yOffset)) + lineShift) & 0x3f;
+          const toBase = y * rowBytes;
+          if (colRemap) {
+            const fromBase = (row * 96 + xOffset) * 2;
+            out.set(ram.subarray(fromBase, fromBase + rowBytes), toBase);
+          } else {
+            let from = (row * 96 + (95 - xOffset)) * 2;
+            let to = toBase;
+            for (let x = 0; x < width; x++) {
+              out[to++] = ram[from];
+              out[to++] = ram[from + 1];
+              from -= 2;
+            }
           }
         }
         cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes: out });
@@ -443,11 +461,11 @@ export const ssd1331 = {
  *  3. SSD1322 — 256x64 4-bit 灰阶宽屏 SPI OLED
  *     4-wire SPI: DC=0 操作码，DC=1 命令参数或 0x5C 写显存数据
  * ================================================================ */
-const SSD1322_ARGS = {
+const SSD1322_ARGC = makeArgTable({
   0x15: 2, 0x75: 2, 0xa0: 2, 0xa1: 1, 0xa2: 1, 0xa8: 2, 0xab: 1, 0xb1: 1,
   0xb3: 1, 0xb4: 2, 0xb5: 1, 0xb6: 1, 0xb8: 15, 0xbb: 1, 0xbe: 1, 0xc1: 1,
   0xc7: 1, 0xca: 1, 0xd1: 2, 0xfd: 1,
-};
+});
 
 export const ssd1322 = {
   type: 'ssd1322', chips: ['SSD1322'], needs: ['spi'], pins: ['mosi', 'sck', 'dc'], optionalPins: ['cs', 'rst'],
@@ -472,15 +490,16 @@ export const ssd1322 = {
     const { width, height, colOffset } = io.params;
     /* 120 列地址 × 2 字节/列（4 像素/列）× 128 行 */
     const ram = new Uint8Array(120 * 2 * 128);
+    const frameOut = new Uint8Array(width * height * 2);
     const fresh = () => ({
-      colStart: 0, colEnd: 119, rowStart: 0, rowEnd: 127, col: 0, row: 0, subByte: 0,
+      colStart: 0, colEnd: 119, colMin: 0, colMax: 119, rowStart: 0, rowEnd: 127, rowMin: 0, rowMax: 127, col: 0, row: 0, subByte: 0,
       remap: 0x00, dualCom: 0x01, startLine: 0, offset: 0,
       contrast: 0x7f, masterContrast: 0x0f,
       on: false, inverted: false, allOn: false, allOff: false, locked: false,
     });
     let r = fresh();
-    let cmd = null;
-    let args = [];
+    let cmd = -1;
+    const args = [];
     let cachedFrame = null;
 
     const mappingKey = () => r.remap | (r.startLine << 8) | (r.offset << 15);
@@ -490,8 +509,8 @@ export const ssd1322 = {
       if (r.locked) return;
       const before = mappingKey();
       switch (op) {
-        case 0x15: r.colStart = Math.min(119, a[0] & 0x7f); r.colEnd = Math.min(119, a[1] & 0x7f); r.col = r.colStart; r.subByte = 0; break;
-        case 0x75: r.rowStart = a[0] & 0x7f; r.rowEnd = a[1] & 0x7f; r.row = r.rowStart; break;
+        case 0x15: r.colStart = Math.min(119, a[0] & 0x7f); r.colEnd = Math.min(119, a[1] & 0x7f); r.colMin = Math.min(r.colStart, r.colEnd); r.colMax = Math.max(r.colStart, r.colEnd); r.col = r.colStart; r.subByte = 0; break;
+        case 0x75: r.rowStart = a[0] & 0x7f; r.rowEnd = a[1] & 0x7f; r.rowMin = Math.min(r.rowStart, r.rowEnd); r.rowMax = Math.max(r.rowStart, r.rowEnd); r.row = r.rowStart; break;
         case 0xa0: r.remap = a[0]; r.dualCom = a[1]; break;
         case 0xa1: r.startLine = a[0] & 0x7f; break;
         case 0xa2: r.offset = a[0] & 0x7f; break;
@@ -505,7 +524,7 @@ export const ssd1322 = {
 
     const command = (byte) => {
       cmd = byte;
-      args = [];
+      args.length = 0;
       if (r.locked && byte !== 0xfd) return;
       switch (byte) {
         case 0x5c: r.col = r.colStart; r.row = r.rowStart; r.subByte = 0; break;
@@ -525,67 +544,86 @@ export const ssd1322 = {
       if (ram[at] !== byte) { ram[at] = byte; cachedFrame = null; }
       if (++r.subByte < 2) { io.mark(); return; }
       r.subByte = 0;
-      const colMin = Math.min(r.colStart, r.colEnd);
-      const colMax = Math.max(r.colStart, r.colEnd);
-      const rowMin = Math.min(r.rowStart, r.rowEnd);
-      const rowMax = Math.max(r.rowStart, r.rowEnd);
       if (r.remap & 0x01) {
-        if (++r.row > rowMax) { r.row = rowMin; if (++r.col > colMax) r.col = colMin; }
-      } else if (++r.col > colMax) {
-        r.col = colMin;
-        if (++r.row > rowMax) r.row = rowMin;
+        if (++r.row > r.rowMax) { r.row = r.rowMin; if (++r.col > r.colMax) r.col = r.colMin; }
+      } else if (++r.col > r.colMax) {
+        r.col = r.colMin;
+        if (++r.row > r.rowMax) r.row = r.rowMin;
       }
       io.mark();
     };
 
     const data = (byte) => {
       if (cmd === 0x5c) { writeRam(byte); return; }
-      const need = SSD1322_ARGS[cmd];
+      if (cmd < 0) return;
+      const need = SSD1322_ARGC[cmd];
       if (!need) return;
       args.push(byte);
       if (args.length === need) {
-        const collected = args;
-        args = [];
-        runWithArgs(cmd, collected);
+        runWithArgs(cmd, args);
+        args.length = 0;
       }
     };
 
-    const reset = () => { ram.fill(0); r = fresh(); cmd = null; args = []; cachedFrame = null; io.mark(); };
+    const reset = () => { ram.fill(0); r = fresh(); cmd = -1; args.length = 0; cachedFrame = null; io.mark(); };
     dcSpi(io, { command, data, reset });
 
     const buildFrame = () => {
       if (cachedFrame === null) {
-        const out = new Uint8Array(width * height * 2);
-        const colRemap = Boolean(r.remap & 0x02);
-        const nibbleRemap = Boolean(r.remap & 0x04);
-        const comRemap = Boolean(r.remap & 0x10);
+        const out = frameOut;
+        const colRemap = (r.remap & 0x02) !== 0;
+        const nibbleRemap = (r.remap & 0x04) !== 0;
+        const comRemap = (r.remap & 0x10) !== 0;
+        const lineShift = r.startLine + r.offset;
+        const segStart = colOffset * 4;
+        const fastRow = !colRemap && (width & 3) === 0;
+        let to = 0;
         for (let y = 0; y < height; y++) {
-          const row = ((comRemap ? y : height - 1 - y) + r.startLine + r.offset) & 0x7f;
-          const rowBase = row * 120 * 2;
-          for (let x = 0; x < width; x++) {
-            const seg = colOffset * 4 + x;
-            const physSeg = colRemap ? 479 - seg : seg;
-            const ramCol = physSeg >> 2;
-            const sub = physSeg & 3;
-            const base = rowBase + ramCol * 2;
-            const b0 = ram[base];
-            const b1 = ram[base + 1];
-            let gray;
+          const row = ((comRemap ? y : height - 1 - y) + lineShift) & 0x7f;
+          const rowBase = row * 240;
+          if (fastRow) {
+            let base = rowBase + colOffset * 2;
+            const cols = width >> 2;
             if (nibbleRemap) {
-              gray = sub === 0 ? (b0 >> 4) & 0x0f
-                : sub === 1 ? b0 & 0x0f
-                  : sub === 2 ? (b1 >> 4) & 0x0f
-                    : b1 & 0x0f;
+              for (let c = 0; c < cols; c++) {
+                const b0 = ram[base++];
+                const b1 = ram[base++];
+                const g0 = (b0 >> 4) & 0x0f; const g1 = b0 & 0x0f;
+                const g2 = (b1 >> 4) & 0x0f; const g3 = b1 & 0x0f;
+                out[to++] = GRAY4_HI[g0]; out[to++] = GRAY4_LO[g0];
+                out[to++] = GRAY4_HI[g1]; out[to++] = GRAY4_LO[g1];
+                out[to++] = GRAY4_HI[g2]; out[to++] = GRAY4_LO[g2];
+                out[to++] = GRAY4_HI[g3]; out[to++] = GRAY4_LO[g3];
+              }
             } else {
-              gray = sub === 0 ? b1 & 0x0f
-                : sub === 1 ? (b1 >> 4) & 0x0f
-                  : sub === 2 ? b0 & 0x0f
-                    : (b0 >> 4) & 0x0f;
+              for (let c = 0; c < cols; c++) {
+                const b0 = ram[base++];
+                const b1 = ram[base++];
+                const g0 = b1 & 0x0f; const g1 = (b1 >> 4) & 0x0f;
+                const g2 = b0 & 0x0f; const g3 = (b0 >> 4) & 0x0f;
+                out[to++] = GRAY4_HI[g0]; out[to++] = GRAY4_LO[g0];
+                out[to++] = GRAY4_HI[g1]; out[to++] = GRAY4_LO[g1];
+                out[to++] = GRAY4_HI[g2]; out[to++] = GRAY4_LO[g2];
+                out[to++] = GRAY4_HI[g3]; out[to++] = GRAY4_LO[g3];
+              }
             }
-            const word = GRAY4_RGB565[gray];
-            const to = (y * width + x) * 2;
-            out[to] = word >> 8;
-            out[to + 1] = word & 0xff;
+          } else {
+            for (let x = 0; x < width; x++) {
+              const seg = segStart + x;
+              const physSeg = colRemap ? 479 - seg : seg;
+              const base = rowBase + ((physSeg >> 2) << 1);
+              const sub = physSeg & 3;
+              let gray;
+              if (nibbleRemap) {
+                gray = sub < 2 ? (sub === 0 ? (ram[base] >> 4) & 0x0f : ram[base] & 0x0f)
+                  : (sub === 2 ? (ram[base + 1] >> 4) & 0x0f : ram[base + 1] & 0x0f);
+              } else {
+                gray = sub < 2 ? (sub === 0 ? ram[base + 1] & 0x0f : (ram[base + 1] >> 4) & 0x0f)
+                  : (sub === 2 ? ram[base] & 0x0f : (ram[base] >> 4) & 0x0f);
+              }
+              out[to++] = GRAY4_HI[gray];
+              out[to++] = GRAY4_LO[gray];
+            }
           }
         }
         cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes: out });
@@ -610,22 +648,25 @@ export const ssd1322 = {
  *  4. CH1115 — 128x64 单色页寻址 OLED (I2C / SPI)，兼容 SH1106 列偏移
  * ================================================================ */
 const CH1115_RAM_W = 132;
-const CH1115_ARGS = {
+const CH1115_ARGC = makeArgTable({
   0x81: 1, 0x82: 1, 0xa8: 1, 0xad: 1, 0xd3: 1, 0xd5: 1, 0xd6: 1,
   0xd9: 1, 0xda: 1, 0xdb: 1, 0xdc: 1,
-};
+});
 
 function createCh1115(io) {
   const { width, height, xOffset } = io.params;
   const ram = new Uint8Array(CH1115_RAM_W * 8);
+  const stride = Math.ceil(width / 8);
+  const frameOut = new Uint8Array(stride * height);
   const fresh = () => ({
     col: 0, page: 0, contrast: 0x80,
     on: false, inverted: false, allOn: false, remap: false, comFlip: false,
     startLine: 0, offset: 0,
   });
   let r = fresh();
-  let pendingOp = null;
-  let args = [];
+  let pendingOp = -1;
+  let pendingNeed = 0;
+  const args = [];
   let cachedFrame = null;
 
   const mappingKey = () => r.startLine | (r.offset << 6) | (Number(r.remap) << 12) | (Number(r.comFlip) << 13);
@@ -648,14 +689,15 @@ function createCh1115(io) {
   };
 
   const command = (byte) => {
-    if (pendingOp === null) {
-      if (CH1115_ARGS[byte]) { pendingOp = byte; args = []; }
-      else run(byte, []);
+    if (pendingOp < 0) {
+      const need = CH1115_ARGC[byte];
+      if (need) { pendingOp = byte; pendingNeed = need; args.length = 0; }
+      else run(byte, EMPTY_ARGS);
     } else {
       args.push(byte);
-      if (args.length === CH1115_ARGS[pendingOp]) {
+      if (args.length === pendingNeed) {
         const op = pendingOp;
-        pendingOp = null;
+        pendingOp = -1;
         run(op, args);
       }
     }
@@ -672,16 +714,38 @@ function createCh1115(io) {
 
   const buildFrame = () => {
     if (cachedFrame === null) {
-      const stride = Math.ceil(width / 8);
-      const out = new Uint8Array(stride * height);
+      const out = frameOut;
+      const lineShift = r.startLine + r.offset;
+      const remap = r.remap;
+      const comFlip = r.comFlip;
+      const revStart = CH1115_RAM_W - 1 - xOffset;
       for (let y = 0; y < height; y++) {
-        const row = r.comFlip ? y : height - 1 - y;
-        const line = (row + r.startLine + r.offset) & 63;
+        const row = comFlip ? y : height - 1 - y;
+        const line = (row + lineShift) & 63;
         const pageBase = (line >> 3) * CH1115_RAM_W;
         const bitMask = 1 << (line & 7);
-        for (let x = 0; x < width; x++) {
-          const col = r.remap ? xOffset + x : CH1115_RAM_W - 1 - xOffset - x;
-          if (ram[pageBase + col] & bitMask) out[y * stride + (x >> 3)] |= 0x80 >> (x & 7);
+        const outRow = y * stride;
+        let bx = 0;
+        if (remap) {
+          let col = pageBase + xOffset;
+          for (let x = 0; x < width; x += 8) {
+            let acc = 0;
+            const lim = width - x < 8 ? width - x : 8;
+            for (let b = 0; b < lim; b++) {
+              if (ram[col++] & bitMask) acc |= 0x80 >> b;
+            }
+            out[outRow + bx++] = acc;
+          }
+        } else {
+          let col = pageBase + revStart;
+          for (let x = 0; x < width; x += 8) {
+            let acc = 0;
+            const lim = width - x < 8 ? width - x : 8;
+            for (let b = 0; b < lim; b++) {
+              if (ram[col--] & bitMask) acc |= 0x80 >> b;
+            }
+            out[outRow + bx++] = acc;
+          }
         }
       }
       cachedFrame = encodeFrame({ format: 'mono1-msb-rows', width, height, bytes: out });
@@ -690,7 +754,7 @@ function createCh1115(io) {
   };
 
   const frames = framePublisher(buildFrame, () => ({ on: r.on, inverted: r.inverted, allOn: r.allOn }));
-  const reset = () => { ram.fill(0); r = fresh(); pendingOp = null; args = []; cachedFrame = null; io.mark(); };
+  const reset = () => { ram.fill(0); r = fresh(); pendingOp = -1; pendingNeed = 0; args.length = 0; cachedFrame = null; io.mark(); };
 
   return {
     command,

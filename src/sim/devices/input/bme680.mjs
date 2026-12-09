@@ -56,11 +56,18 @@ const GAS_TOP = 1023;
 const withUnit = (spec, unit) => ({ ...spec, hint: `${spec.hint} ${unit}` });
 
 /* 控制寄存器的可写位：设定点 0x50..0x6D 整字节；其余只留手册定义的位；run_gas 的位置与 BME688 的 gas_wait_shared 按型号 */
-const writable = (chip) => new Map([
-  ...Array.from({ length: 3 * PROFILES }, (_, i) => [REG.IDAC + i, 0xff]),
-  ...(chip.sharedWait ? [[REG.GAS_WAIT_SHARED, 0xff]] : []),
-  [REG.CTRL_GAS_0, HEAT_OFF], [REG.CTRL_GAS_1, chip.runGas | 0x0f], [REG.CTRL_HUM, 0x47], [REG.STATUS, SPI_PAGE], [REG.CTRL_MEAS, 0xff], [REG.CONFIG, 0x1d],
-]);
+function buildWriteMask(chip) {
+  const mask = new Uint8Array(256);
+  for (let i = 0; i < 3 * PROFILES; i++) mask[REG.IDAC + i] = 0xff;
+  if (chip.sharedWait) mask[REG.GAS_WAIT_SHARED] = 0xff;
+  mask[REG.CTRL_GAS_0] = HEAT_OFF;
+  mask[REG.CTRL_GAS_1] = chip.runGas | 0x0f;
+  mask[REG.CTRL_HUM] = 0x47;
+  mask[REG.STATUS] = SPI_PAGE;
+  mask[REG.CTRL_MEAS] = 0xff;
+  mask[REG.CONFIG] = 0x1d;
+  return mask;
+}
 
 /* 手册 3.3 节浮点补偿式；温度给出 t_fine，气压用 t_fine，湿度用补偿后的温度 */
 const tFine = (c, x) => (x / 16384 - c.par_t1 / 1024) * c.par_t2 + (x / 131072 - c.par_t1 / 8192) ** 2 * (c.par_t3 * 16);
@@ -110,13 +117,18 @@ const gasOhms = (rse, adc, range) => (gasVar1(rse, range) * GAS_RANGES[range][1]
 
 /* 闭式反解；每档覆盖约 0.72..1.6 × const_array2，相邻档重叠，取最靠近中点的码；gas 规格保证任何 range_switching_error 下都有档可用，端点钳位只是兜底 */
 function gasCode(rse, ohms) {
-  let best = null;
-  GAS_RANGES.forEach(([, k2], range) => {
-    const v1 = gasVar1(rse, range);
-    const adc = Math.round((v1 * k2) / ohms - v1 + 512);
-    if (adc >= 0 && adc <= GAS_TOP && (!best || Math.abs(adc - 512) < Math.abs(best.adc - 512))) best = { adc, range };
-  });
-  if (best) return best;
+  let bestAdc = -1; let bestRange = -1; let bestDist = Infinity;
+  const base = 1340 + 5 * rse;
+  for (let range = 0; range < GAS_RANGES.length; range++) {
+    const row = GAS_RANGES[range];
+    const v1 = base * row[0];
+    const adc = Math.round((v1 * row[1]) / ohms - v1 + 512);
+    if (adc >= 0 && adc <= GAS_TOP) {
+      const dist = Math.abs(adc - 512);
+      if (dist < bestDist) { bestAdc = adc; bestRange = range; bestDist = dist; }
+    }
+  }
+  if (bestRange >= 0) return { adc: bestAdc, range: bestRange };
   return ohms > gasOhms(rse, 0, 0) ? { adc: 0, range: 0 } : { adc: GAS_TOP, range: GAS_RANGES.length - 1 };
 }
 
@@ -124,12 +136,16 @@ function gasCode(rse, ohms) {
    R = 10^6 · var1 / var2，与 range_switching_error 无关；每档码 0..1023 覆盖 var2 2560..5629，相邻档重叠，取最靠近中点的码 */
 const gas688Ohms = (adc, range) => (1e6 * (262144 >> range)) / (4096 + 3 * (adc - 512));
 function gas688Code(ohms) {
-  let best = null;
+  let bestAdc = -1; let bestRange = -1; let bestDist = Infinity;
   for (let range = 0; range < 16; range++) {
     const adc = Math.round(((1e6 * (262144 >> range)) / ohms - 4096) / 3 + 512);
-    if (adc >= 0 && adc <= GAS_TOP && (!best || Math.abs(adc - 512) < Math.abs(best.adc - 512))) best = { adc, range };
+    if (adc >= 0 && adc <= GAS_TOP) {
+      const dist = Math.abs(adc - 512);
+      if (dist < bestDist) { bestAdc = adc; bestRange = range; bestDist = dist; }
+    }
   }
-  return best ?? (ohms > gas688Ohms(0, 0) ? { adc: 0, range: 0 } : { adc: GAS_TOP, range: 15 });
+  if (bestRange >= 0) return { adc: bestAdc, range: bestRange };
+  return ohms > gas688Ohms(0, 0) ? { adc: 0, range: 0 } : { adc: GAS_TOP, range: 15 };
 }
 
 /* 型号差异是数据：芯片 ID 同为 0x61；variant_id（0xF0，BME688 为 0x01，BME680 手册没有这个寄存器）、run_gas 位（BME680 ctrl_gas_1<4>，BME688 <5>）、
@@ -147,6 +163,8 @@ const CHIPS = {
     gas: withUnit(num(1422, 102.4e6, 100000), 'Ω, the span the BME688 16 ranges × 10-bit ADC cover (3.7)'),
   },
 };
+CHIPS.bme680.writeMask = buildWriteMask(CHIPS.bme680);
+CHIPS.bme688.writeMask = buildWriteMask(CHIPS.bme688);
 
 /* 可由 set 改的物理量：电路参数与 set 共用同一份规格 */
 const envFor = (chip) => ({
@@ -212,19 +230,27 @@ function invert(f, target, lo, hi) {
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 function createBme680(io, type, chip) {
-  const ENV = envFor(chip); const WRITABLE = writable(chip);
+  const ENV = envFor(chip); const writeMask = chip.writeMask;
   const cal = Object.fromEntries(TRIM.map(([name, , , def]) => [name, io.params.trim[name] ?? def]));
   const env = Object.fromEntries(Object.keys(ENV).map((n) => [n, io.params[n]]));
   let unmodeled = 0;
   const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
   const image = new Uint8Array(256);
+  const shadowBuf = new Uint8Array(256);
   const tphMemo = {};
+  let gasMemoOhms = NaN; let gasMemoCode = null;
   let words = {}; let gasRaw = null; let filtered = {}; let measuring = false; let pending = null;
   let conversions = 0; let timer = null; let shadow = null; let last = null;
 
   const putWord = (reg, width, v) => {
-    const n = Math.ceil(width / 8); const aligned = v * 2 ** (n * 8 - width);
-    for (let i = 0; i < n; i++) image[reg + i] = Math.floor(aligned / 2 ** (8 * (n - 1 - i))) & 0xff;
+    if (width === 20) {
+      image[reg] = (v >> 12) & 0xff;
+      image[reg + 1] = (v >> 4) & 0xff;
+      image[reg + 2] = (v & 0x0f) << 4;
+    } else {
+      image[reg] = (v >> 8) & 0xff;
+      image[reg + 1] = v & 0xff;
+    }
   };
   const setWord = (name, v) => { words[name] = v; putWord(CHANNELS[name].reg, CHANNELS[name].width, v); };
   const setStatus = (bits, on) => { image[REG.MEAS_STATUS] = on ? image[REG.MEAS_STATUS] | bits : image[REG.MEAS_STATUS] & ~bits; };
@@ -283,8 +309,12 @@ function createBme680(io, type, chip) {
   /* 气体槽：真转换写 10 位码与量程并置 gas_valid，dummy 槽只清两个状态位 */
   const convertGas = (p) => {
     const stable = p.run && p.heaterOn && p.waitMs >= io.params.heatUpMs;
-    if (p.run) gasRaw = chip.code(cal, env.gas);
-    const { adc = 0, range = 0 } = gasRaw ?? {};
+    if (p.run) {
+      if (gasMemoOhms !== env.gas) { gasMemoOhms = env.gas; gasMemoCode = chip.code(cal, env.gas); }
+      gasRaw = gasMemoCode;
+    }
+    const adc = gasRaw ? gasRaw.adc : 0;
+    const range = gasRaw ? gasRaw.range : 0;
     image[chip.gasReg] = adc >> 2;
     image[chip.gasReg + 1] = ((adc & 3) << 6) | (p.run ? GAS_BITS.valid : 0) | (stable ? GAS_BITS.stable : 0) | range;
     return { valid: p.run, stable };
@@ -313,7 +343,7 @@ function createBme680(io, type, chip) {
   };
 
   const apply = (reg, value) => {
-    image[reg] = value & WRITABLE.get(reg);
+    image[reg] = value & writeMask[reg];
     if (reg === REG.CONFIG) filtered = {};
     if (reg !== REG.CTRL_MEAS) return;
     const mode = value & 3;
@@ -323,7 +353,7 @@ function createBme680(io, type, chip) {
   };
   /* 测量中：ctrl_meas 推迟到结束；已有推迟的模式切换时，控制寄存器（含 status 的 spi_mem_page 与 reset）的写入一律忽略（3.1 节、表 20 图例） */
   const write = (reg, value) => {
-    if (reg !== REG.RESET && !WRITABLE.has(reg)) return;
+    if (reg !== REG.RESET && !writeMask[reg]) return;
     if (measuring && reg === REG.CTRL_MEAS) { pending ??= value; return; }
     if (measuring && pending !== null) return;
     if (reg === REG.RESET) { if (value === RESET_WORD) por(); return; }
@@ -352,7 +382,7 @@ function createBme680(io, type, chip) {
     read: (reg) => (shadow ?? image)[reg & 0xff],
     write,
     page: () => (image[REG.STATUS] & SPI_PAGE ? 1 : 0),
-    lock: () => { shadow = image.slice(); },
+    lock: () => { shadowBuf.set(image); shadow = shadowBuf; },
     release: () => { shadow = null; },
     device: {
       state: () => {
