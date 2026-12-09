@@ -58,10 +58,14 @@ export const mcp3008 = {
     const spec = CHIPS[chipKey];
     const maxCode = (1 << spec.bits) - 1;
     const scale = 1 << spec.bits;
+    const hasMiso = io.has('miso');
     const q = {
       vref: io.params.vref,
       ...Object.fromEntries(CHANNEL_NAMES.map((name) => [name, io.params[name]])),
     };
+    const chVolts = new Float64Array(8);
+    for (let i = 0; i < 8; i++) chVolts[i] = io.params[CHANNEL_NAMES[i]];
+    const outBits = new Uint8Array(spec.bits * 2);
 
     let lastChannel = -1;
     let lastDifferential = false;
@@ -74,7 +78,6 @@ export const mcp3008 = {
     let phase = 'wait-start';
     let cmd = 0;
     let cmdCount = 0;
-    let outBits = null;
     let outIdx = 0;
     let dout = null;
     let bitBangActive = false;
@@ -82,14 +85,13 @@ export const mcp3008 = {
     let prevSck = io.level('sck');
 
     const releaseMiso = () => {
-      if (io.has('miso')) io.drive('miso', null);
+      if (hasMiso) io.drive('miso', null);
     };
 
     const resetFrame = () => {
       phase = 'wait-start';
       cmd = 0;
       cmdCount = 0;
-      outBits = null;
       outIdx = 0;
       dout = null;
       bitBangActive = false;
@@ -99,16 +101,16 @@ export const mcp3008 = {
 
     const sampleAndConvert = (sgl, d2d0) => {
       const chIdx = spec.channels === 4 ? (d2d0 & 3) : (d2d0 & 7);
-      const pos = q[CHANNEL_NAMES[chIdx]];
-      const neg = sgl ? 0 : q[CHANNEL_NAMES[chIdx ^ 1]];
+      const pos = chVolts[chIdx];
+      const neg = sgl ? 0 : chVolts[chIdx ^ 1];
       const vin = pos - neg;
       const raw = Math.max(0, Math.min(maxCode, Math.round((vin / q.vref) * scale)));
 
       /* DS21295D / DS21298E §5.0: Null(0) + MSB-first B[bits-1..0] + LSB-first repeat B[1..bits-1] */
-      const bits = [0];
-      for (let b = spec.bits - 1; b >= 0; b--) bits.push((raw >> b) & 1);
-      for (let b = 1; b < spec.bits; b++) bits.push((raw >> b) & 1);
-      outBits = bits;
+      let idx = 0;
+      outBits[idx++] = 0;
+      for (let b = spec.bits - 1; b >= 0; b--) outBits[idx++] = (raw >> b) & 1;
+      for (let b = 1; b < spec.bits; b++) outBits[idx++] = (raw >> b) & 1;
       outIdx = 0;
 
       lastChannel = chIdx;
@@ -187,10 +189,11 @@ export const mcp3008 = {
         onRisingEdge(io.level('mosi') === 1 ? 1 : 0);
       } else {
         onFallingEdge();
-        if (io.has('miso')) io.drive('miso', dout);
+        if (hasMiso) io.drive('miso', dout);
       }
     });
 
+    const pubState = () => ({ lastChannel, lastDifferential, lastRaw, lastVolts, conversions });
     const state = () => ({
       lastChannel,
       lastDifferential,
@@ -206,7 +209,7 @@ export const mcp3008 = {
 
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(on) {
         selected = on && io.level('cs') === 0;
         resetFrame();
@@ -223,8 +226,9 @@ export const mcp3008 = {
         set(args) {
           let changed = false;
           if (args.vref !== undefined) { q.vref = args.vref; changed = true; }
-          for (const name of CHANNEL_NAMES) {
-            if (args[name] !== undefined) { q[name] = args[name]; changed = true; }
+          for (let i = 0; i < 8; i++) {
+            const name = CHANNEL_NAMES[i];
+            if (args[name] !== undefined) { q[name] = chVolts[i] = args[name]; changed = true; }
           }
           if (changed) io.mark();
         },

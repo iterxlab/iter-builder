@@ -34,25 +34,29 @@ const OUTPUTS = publishes('converter', {
   lastAdc: ['number', 'Most recent 8-bit ADC conversion result held in the output pipeline register (0x80 at POR).'],
 });
 
+const quantizeUnsigned = (v, vref) => Math.max(0, Math.min(255, Math.round((v / vref) * 256)));
+const quantizeSigned = (v, vref) => Math.max(-128, Math.min(127, Math.round((v / vref) * 256))) & 0xff;
+
 function sampleChannel(mode, channel, q) {
   const { vref, ain0, ain1, ain2, ain3 } = q;
-  const inputs = [ain0, ain1, ain2, ain3];
-  const quantizeUnsigned = (v) => Math.max(0, Math.min(255, Math.round((v / vref) * 256)));
-  const quantizeSigned = (v) => Math.max(-128, Math.min(127, Math.round((v / vref) * 256))) & 0xff;
-
   switch (mode) {
-    case 0: // Four single-ended inputs: AIN0..AIN3
-      return quantizeUnsigned(inputs[channel & 3]);
+    case 0: { // Four single-ended inputs: AIN0..AIN3
+      const ch = channel & 3;
+      return quantizeUnsigned(ch === 0 ? ain0 : ch === 1 ? ain1 : ch === 2 ? ain2 : ain3, vref);
+    }
     case 1: // Three differential inputs: AIN0-AIN3, AIN1-AIN3, AIN2-AIN3
-      return channel < 3 ? quantizeSigned(inputs[channel] - ain3) : 0;
+      if (channel === 0) return quantizeSigned(ain0 - ain3, vref);
+      if (channel === 1) return quantizeSigned(ain1 - ain3, vref);
+      if (channel === 2) return quantizeSigned(ain2 - ain3, vref);
+      return 0;
     case 2: // Mixed: AIN0, AIN1 single-ended; AIN2-AIN3 differential
-      if (channel === 0) return quantizeUnsigned(ain0);
-      if (channel === 1) return quantizeUnsigned(ain1);
-      if (channel === 2) return quantizeSigned(ain2 - ain3);
+      if (channel === 0) return quantizeUnsigned(ain0, vref);
+      if (channel === 1) return quantizeUnsigned(ain1, vref);
+      if (channel === 2) return quantizeSigned(ain2 - ain3, vref);
       return 0;
     case 3: // Two differential inputs: AIN0-AIN1, AIN2-AIN3
-      if (channel === 0) return quantizeSigned(ain0 - ain1);
-      if (channel === 1) return quantizeSigned(ain2 - ain3);
+      if (channel === 0) return quantizeSigned(ain0 - ain1, vref);
+      if (channel === 1) return quantizeSigned(ain2 - ain3, vref);
       return 0;
     default:
       return 0;
@@ -82,6 +86,7 @@ export const pcf8591 = {
   ],
   create(io) {
     const addr = io.params.address;
+    const hasAout = io.has('aout');
     const q = {
       vref: io.params.vref,
       ...Object.fromEntries(AIN_NAMES.map((name) => [name, io.params[name]])),
@@ -90,6 +95,7 @@ export const pcf8591 = {
     let control = 0x00;
     let dacCode = 0x00;
     let adcBuffer = 0x80; // Rev. 7 §8.4: first byte read after POR is 0x80
+    let aoutVal = 0;
     let writes = 0;
     let reads = 0;
     let conversions = 0;
@@ -99,10 +105,10 @@ export const pcf8591 = {
     const inputMode = () => (control >> 4) & 3;
     const autoIncrement = () => Boolean(control & 0x04);
     const activeChannel = () => control & 3;
-    const aoutVolts = () => (dacEnabled() ? +((q.vref * dacCode) / 256).toFixed(6) : 0);
 
     const syncAout = () => {
-      if (io.has('aout')) io.analog('aout', aoutVolts());
+      aoutVal = (control & 0x40) ? +((q.vref * dacCode) / 256).toFixed(6) : 0;
+      if (hasAout) io.analog('aout', aoutVal);
     };
 
     const resetChip = () => {
@@ -147,15 +153,18 @@ export const pcf8591 = {
       },
     });
 
-    const state = () => ({
+    const pubState = () => ({
       control,
       inputMode: inputMode(),
       autoIncrement: autoIncrement(),
       channel: activeChannel(),
       dacEnabled: dacEnabled(),
       dacCode,
-      aout: aoutVolts(),
+      aout: aoutVal,
       lastAdc: adcBuffer,
+    });
+    const state = () => ({
+      ...pubState(),
       ...q,
       address: addr,
       writes,
@@ -165,10 +174,10 @@ export const pcf8591 = {
 
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(on) {
         resetChip();
-        if (!on && io.has('aout')) io.analog('aout', 0);
+        if (!on && hasAout) io.analog('aout', 0);
         io.mark();
       },
       actions: {

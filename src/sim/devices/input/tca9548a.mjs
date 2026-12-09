@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ../define 的 address、observe、publisher、publishes；协议依据公开数据手册：
+ * [INPUT]: 依赖 ../define 的 address、observe、publishes；协议依据公开数据手册：
  *          Texas Instruments《TCA9548A Low-Voltage 8-Channel I2C Switch with Reset》SCPS207G（May 2012, Rev. Nov 2019）§§8.3–8.5, 9.5
  *          与 NXP《PCA9548A Low-voltage 8-channel I2C-bus switch with reset》Rev. 6（19 June 2014）§§6–7。
  * [OUTPUT]: 对外提供 tca9548a（TCA9548A / PCA9548A 8 通道 I2C 多路复用开关）设备定义。
@@ -10,17 +10,15 @@
  *        - 导出 mask、channels（8 布尔数组）、reset 发布状态及地址/计数观测。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { address, observe, publisher, publishes } from '../define.mjs';
+import { address, observe, publishes } from '../define.mjs';
 
-const CHANNELS = 8;
+const POPCOUNT8 = new Uint8Array(256);
+for (let i = 1; i < 256; i++) POPCOUNT8[i] = POPCOUNT8[i >> 1] + (i & 1);
 
-const popcount8 = (byte) => {
-  let n = 0;
-  for (let i = 0; i < CHANNELS; i++) if ((byte >> i) & 1) n++;
-  return n;
-};
-
-const channelFlags = (mask) => Array.from({ length: CHANNELS }, (_, i) => Boolean((mask >> i) & 1));
+const channelFlags = (mask) => [
+  Boolean(mask & 1), Boolean(mask & 2), Boolean(mask & 4), Boolean(mask & 8),
+  Boolean(mask & 16), Boolean(mask & 32), Boolean(mask & 64), Boolean(mask & 128),
+];
 
 const OUTPUTS = publishes('mux', {
   mask: ['number', 'Raw 8-bit TCA9548A/PCA9548A control register mask (bit n enables downstream I2C channel n).'],
@@ -47,11 +45,12 @@ export const tca9548a = {
   ],
   create(io) {
     const addr = io.params.address;
+    const hasRst = io.has('rst');
     let mask = 0;
     let writes = 0;
     let reads = 0;
     let resets = 0;
-    const inReset = () => io.has('rst') && io.level('rst') === 0;
+    const inReset = () => hasRst && io.level('rst') === 0;
     let wasReset = inReset();
 
     io.i2c(addr, {
@@ -69,7 +68,7 @@ export const tca9548a = {
       },
     });
 
-    if (io.has('rst')) {
+    if (hasRst) {
       io.onPin('rst', (level) => {
         const asserted = level === 0;
         if (asserted) {
@@ -86,15 +85,21 @@ export const tca9548a = {
       channels: channelFlags(mask),
       reset: inReset(),
       address: addr,
-      enabledCount: popcount8(mask),
+      enabledCount: POPCOUNT8[mask],
       writes,
       reads,
       resets,
     });
+    let hasPublished = false; let pubMask = -1; let pubReset = false;
 
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish() {
+        const reset = inReset();
+        if (hasPublished && mask === pubMask && reset === pubReset) return null;
+        hasPublished = true; pubMask = mask; pubReset = reset;
+        return { kind: 'mux', data: { mask, channels: channelFlags(mask), reset } };
+      },
       power() {
         mask = 0;
         wasReset = inReset();

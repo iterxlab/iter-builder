@@ -46,10 +46,13 @@ const SAME_GAP_US = 200; // handleInterrupt: diff(duration, timings[0]) < 200
 const DEFAULT_REPEATS = 10; // RCSwitch 构造函数 setRepeatTransmit(10)
 
 const RC_ARGS = { code: int(0, 2 ** 32 - 1), bits: int(1, 32, 24), protocol: int(1, RC_PROTOCOLS.length, 1), repeats: int(1, 100, DEFAULT_REPEATS), pulse: int(1, 100_000, 0) };
+const RC_ARG_ENTRIES = Object.entries(RC_ARGS);
+const ZERO_STEP = [0, 0];
 
 /** RCSwitch::send 的电平序列 [[电平, µs], …]（结尾拉低、时长 0）；参数不合规时返回问题描述 */
 export function rcWaveform(args) {
-  for (const [key, spec] of Object.entries(RC_ARGS)) {
+  for (let i = 0; i < RC_ARG_ENTRIES.length; i++) {
+    const [key, spec] = RC_ARG_ENTRIES[i];
     const value = args[key] ?? spec.default;
     if (value === undefined) return `${key} is required`;
     if (!spec.check(value) && !(key === 'pulse' && value === 0)) return `${key} must be ${spec.hint}`;
@@ -58,25 +61,25 @@ export function rcWaveform(args) {
   if (bits < 32 && code >= 2 ** bits) return `code ${code} does not fit in ${bits} bits`;
   const p = RC_PROTOCOLS[protocol - 1]; const T = args.pulse || p.pulse;
   const first = p.inverted ? 0 : 1; const second = p.inverted ? 1 : 0;
-  const z0 = T * p.zero[0]; const z1 = T * p.zero[1];
-  const o0 = T * p.one[0]; const o1 = T * p.one[1];
-  const s0 = T * p.sync[0]; const s1 = T * p.sync[1];
+  const z0 = [first, T * p.zero[0]]; const z1 = [second, T * p.zero[1]];
+  const o0 = [first, T * p.one[0]]; const o1 = [second, T * p.one[1]];
+  const s0 = [first, T * p.sync[0]]; const s1 = [second, T * p.sync[1]];
   const steps = new Array(repeats * (bits + 1) * 2 + 1);
   let k = 0;
   for (let r = 0; r < repeats; r++) {
     for (let i = bits - 1; i >= 0; i--) {
       if ((code >>> i) & 1) {
-        steps[k++] = [first, o0];
-        steps[k++] = [second, o1];
+        steps[k++] = o0;
+        steps[k++] = o1;
       } else {
-        steps[k++] = [first, z0];
-        steps[k++] = [second, z1];
+        steps[k++] = z0;
+        steps[k++] = z1;
       }
     }
-    steps[k++] = [first, s0];
-    steps[k++] = [second, s1];
+    steps[k++] = s0;
+    steps[k++] = s1;
   }
-  steps[k] = [0, 0];
+  steps[k] = ZERO_STEP;
   return steps;
 }
 
@@ -176,10 +179,11 @@ export const rfTransmitter = {
       /* 下一帧该在同样长的间隔之后开始（库认“同一个发送”的判据：间隔相差不到 200 µs）；空闲更久就是这次发送结束，最后一帧在这时解 */
       armIdle(io.nowUs() + (decoder.gap() ?? SEPARATION_US) + SAME_GAP_US + 1);
     });
+    const pubState = () => ({ sends: transmissions.length, last: transmissions.length ? { ...transmissions[transmissions.length - 1] } : null });
     const state = () => ({ sends: transmissions.length, last: transmissions.at(-1) ? { ...transmissions.at(-1) } : null, frames, undecoded, transmissions: transmissions.map((t) => ({ ...t })) });
     return {
       state,
-      publish: publisher(TX_OUTPUTS, state),
+      publish: publisher(TX_OUTPUTS, pubState),
       power: (on) => {
         if (!on) {
           idleTimer?.(); idleTimer = null; idleDue = 0; idleArmedDue = 0;
@@ -285,10 +289,11 @@ export const irTransmitter = {
       /* 载波缺两个周期：这一段结束（第一个周期还没测出来时按 NEC 的 1T 的一半等）；懒重排避免 38 kHz 每边沿反复入堆取消 */
       armGap(io.nowUs() + (period ? 2 * period : NEC.tUs / 2));
     });
+    const pubState = () => ({ presses: codes.length, last: codes.length ? { ...codes[codes.length - 1] } : null });
     const state = () => ({ presses: codes.length, last: codes.at(-1) ? { ...codes.at(-1) } : null, repeats, bursts, codes: codes.map((c) => ({ ...c })), raw: raw.map((r) => ({ ...r })) });
     return {
       state,
-      publish: publisher(IR_OUTPUTS, state),
+      publish: publisher(IR_OUTPUTS, pubState),
       power: (on) => {
         if (!on) {
           gapTimer?.(); gapTimer = null; gapDue = 0; gapArmedDue = 0;
