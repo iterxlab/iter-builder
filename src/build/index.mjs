@@ -473,7 +473,7 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
     const onDemand = (req.onDemandSources ?? []).map((source) => ({ source, includes: found.includes, object: objectPath(buildDir, 'extras', path.dirname(source), source) }));
     const sketchUnits = [...extras, ...staged.sources.map((source) => ({ source, includes: found.includes, object: sketchObject(source) })), ...onDemand];
     const sketchTracker = progress.units('sketch', sketchUnits.length);
-    const sk = await compileUnits(sketchUnits, board.props, { ...opts, cache: objectCache(), units: sketchTracker, adopt: early.adopt });
+    const sk = await compileUnits(sketchUnits, board.props, { ...opts, cache: objectCache(), units: sketchTracker, adopt: early.adopt, isUpToDate: early.isUpToDate });
     sketchTracker.finish();
     const direct = sk.objects.slice(0, sk.objects.length - onDemand.length);
     const onDemandFile = await onDemandArchive(board.props, buildDir, sk.objects.slice(direct.length), opts);

@@ -58,11 +58,11 @@ function encodeReplyLine(bytes) {
   return out;
 }
 
-function decodeHexPayload(str, start, end) {
+function decodeHexPayload(str, start, end, scratch = null) {
   const len = end - start;
   if (len < 2) return EMPTY_BUF;
   const n = len >> 1;
-  const out = Buffer.allocUnsafe(n);
+  const out = scratch && n <= scratch.length ? scratch : Buffer.allocUnsafe(n);
   let j = 0;
   for (let i = start; i + 1 < end; i += 2) {
     const c1 = str.charCodeAt(i);
@@ -73,11 +73,27 @@ function decodeHexPayload(str, start, end) {
     if (h1 < 0 || h2 < 0) return out.subarray(0, j);
     out[j++] = (h1 << 4) | h2;
   }
-  return out;
+  return out === scratch ? out.subarray(0, j) : out;
 }
 
-/* Arduino-ESP32 pinMode 取值：bit1 输出、bit2 上拉、bit3 下拉（公开常量 INPUT/OUTPUT/PULLUP/PULLDOWN） */
-const pinModeFacts = (mode) => ({ output: Boolean(mode & 2), pull: mode & 4 ? 1 : mode & 8 ? 0 : null });
+/* 仅同步消费载荷（不保留 subarray 引用）的高频操作码可安全复用实例内暂存缓冲，免每帧 Buffer.allocUnsafe */
+const SAFE_OP = new Uint8Array(128);
+for (const ch of ['L', 'G', 'P', 'A', 'T', 'W', 'S', 's', 'F', 't', 'w', 'x', 'I', 'p', 'o', 'k', 'u', 'a', 'q', 'm', 'h', '+']) {
+  SAFE_OP[ch.charCodeAt(0)] = 1;
+}
+
+function hexByteAt(str, pos) {
+  const c1 = str.charCodeAt(pos);
+  const c2 = str.charCodeAt(pos + 1);
+  if (c1 >= 128 || c2 >= 128) return -1;
+  const h1 = HEX_VAL[c1];
+  const h2 = HEX_VAL[c2];
+  return (h1 | h2) < 0 ? -1 : (h1 << 4) | h2;
+}
+
+/* Arduino-ESP32 pinMode 取值：bit1 输出、bit2 上拉、bit3 下拉（公开常量 INPUT/OUTPUT/PULLUP/PULLDOWN）；预建 16 槽常量表免分配 */
+const PIN_MODE_TABLE = Array.from({ length: 16 }, (_, mode) => Object.freeze({ output: Boolean(mode & 2), pull: mode & 4 ? 1 : mode & 8 ? 0 : null }));
+const pinModeFacts = (mode) => PIN_MODE_TABLE[mode & 15];
 
 /* 常用固定短回复与单块合并快路径：encodeReplyLine 同步消费完字节，不保留引用 */
 const REPLY_0 = [0];
@@ -138,9 +154,16 @@ export function hostInput(write, window = Infinity) {
 }
 
 export function createHostlink({ port, write, onConsole, window }) {
-  const i2cPins = new Map(); let spiPins = null; let partial = ''; const rmtPending = []; const hciIn = []; const apIn = [];
+  const i2cPins = new Map(); let spiPins = null; let spiBusCached = null; let spiWriteOpts = null; let spiDuplexOpts = null;
+  let partial = ''; const rmtPending = []; const hciIn = []; const apIn = [];
+  const rxScratch = Buffer.allocUnsafe(4096);
+  const i2cOutScratch = new Uint8Array(256);
+  const spiOutScratch = Buffer.allocUnsafe(256);
+  const onewireBuf = new Uint8Array(2);
   const tsBuf = Buffer.allocUnsafe(8); const adcBuf = Buffer.allocUnsafe(4); const pulseBuf = Buffer.allocUnsafe(5);
-  const levels = new Map(); const modes = new Map(); const uarts = new Map();
+  const levelsArr = new Uint8Array(64);
+  const modesArr = new Array(64);
+  const levelsExtra = new Map(); const modesExtra = new Map(); const uarts = new Map();
   /* 被 gpio_hold_en 锁住的脚（GPIO 号）：保持期间 pinMode / digitalWrite 只记下来、不改变驱动，gpio_hold_dis 时按当时的配置落定；
    * 固件自己复位时保持照旧（IDF：看门狗、软件复位不解除保持），关电解除，深睡唤醒只留下唤醒后仍保持的脚（keepHolds） */
   const held = new Set();
@@ -152,24 +175,25 @@ export function createHostlink({ port, write, onConsole, window }) {
   const input = hostInput(write, window);
   const reply = (bytes) => input.line(encodeReplyLine(bytes));
   const applyPin = (pin) => {
-    if (held.has(pin)) return;
-    const mode = modes.get(pin) ?? DEFAULT_MODE;
-    port.driver(gpioName(pin), mode.output ? (levels.get(pin) ?? 0) : null, mode.pull);
+    if (held.size && held.has(pin)) return;
+    const mode = (pin < 64 ? modesArr[pin] : modesExtra.get(pin)) ?? DEFAULT_MODE;
+    const lvl = pin < 64 ? levelsArr[pin] : (levelsExtra.get(pin) ?? 0);
+    port.driver(gpioName(pin), mode.output ? lvl : null, mode.pull);
   };
-  const i2cBusOf = (num) => { const pair = i2cPins.get(num); return pair ? port.i2cBus(pair.sda, pair.scl) : null; };
+  const i2cBusOf = (num) => i2cPins.get(num)?.bus ?? null;
   /* 一次主机事务：write 段 + 可选重复起始 + read 段；任何一步无应答都回 NACK：地址头无应答回 [1]；
      数据字节无应答时与真驱动一样就此中止、发停止位（IDF i2c_master.h：disable_ack_check 为 0 时“the transaction will be stopped and API returns error when nack is detected”，Arduino 3.x 的 esp32-hal-i2c-ng 设为 0），
      回 [2, n 低, n 高]，n = 已上线的数据字节数（含被 NACK 的那个），替身据此算线上时长并让 endTransmission 报错 */
   const i2cExchange = (p) => {
-    const num = p[0]; const address = p.readUInt16LE(1); const readLength = p.readUInt16LE(3); const data = p.subarray(5);
+    const num = p[0]; const address = p.readUInt16LE(1); const readLength = p.readUInt16LE(3); const dataLen = p.length - 5;
     const bus = i2cBusOf(num);
     if (!bus) return reply(REPLY_1);
     bus.start();
-    if (!bus.connect(address, data.length > 0 || readLength === 0)) { bus.stop(); return reply(REPLY_1); }
-    for (let i = 0; i < data.length; i++) if (!bus.write(data[i])) { bus.stop(); return reply([2, (i + 1) & 0xff, (i + 1) >> 8]); }
+    if (!bus.connect(address, dataLen > 0 || readLength === 0)) { bus.stop(); return reply(REPLY_1); }
+    for (let i = 0; i < dataLen; i++) if (!bus.write(p[5 + i])) { bus.stop(); return reply([2, (i + 1) & 0xff, (i + 1) >> 8]); }
     if (!readLength) { bus.stop(); return reply(REPLY_0); }
-    if (data.length) { bus.start(); if (!bus.connect(address, false)) { bus.stop(); return reply(REPLY_1); } }
-    const out = new Uint8Array(readLength + 1);
+    if (dataLen) { bus.start(); if (!bus.connect(address, false)) { bus.stop(); return reply(REPLY_1); } }
+    const out = readLength < i2cOutScratch.length ? i2cOutScratch.subarray(0, readLength + 1) : new Uint8Array(readLength + 1);
     out[0] = 0;
     for (let i = 0; i < readLength; i++) out[i + 1] = bus.read(i < readLength - 1);
     bus.stop();
@@ -191,16 +215,16 @@ export function createHostlink({ port, write, onConsole, window }) {
     pulseBuf[0] = 1; pulseBuf.writeUInt32LE(us, 1);
     return reply(pulseBuf);
   };
-  /* SPI 按 SCK 归属；MOSI 可以没有（固件 SPI.begin 给 -1），每次传输带上 MCU 此刻驱动 MOSI 的引脚，器件据此判断自己听到什么 */
-  const spiBus = () => (spiPins && spiPins.sck >= 0 ? port.spiBus(gpioName(spiPins.sck)) : null);
-  const spiMosi = () => (spiPins.mosi >= 0 ? gpioName(spiPins.mosi) : null);
-  const spiWrite = () => ({ mode: spiPins.mode, duplex: false, mosi: spiMosi() });
   const OPS = {
-    P: (p) => { modes.set(p[0], pinModeFacts(p[1])); applyPin(p[0]); },
+    P: (p) => {
+      const pin = p[0]; const m = pinModeFacts(p[1]);
+      if (pin < 64) modesArr[pin] = m; else modesExtra.set(pin, m);
+      applyPin(pin);
+    },
     p: askPulse,
     D: (p) => reply(port.askRead('dht', gpioName(p[0])) ?? EMPTY_BUF),
     /* 1-Wire 逻辑时隙：[gpio, 操作, 值] → [有模型, 结果]；操作 0 复位、1 时隙、2 写字节、3 读字节（设备 answer('onewire')） */
-    o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); if (r === undefined || r === null) input.line(REPLY_00_LINE); else reply([1, r & 0xff]); },
+    o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); if (r === undefined || r === null) input.line(REPLY_00_LINE); else { onewireBuf[0] = 1; onewireBuf[1] = r & 0xff; reply(onewireBuf); } },
     U: configureUart,
     /* 固件写出的字节：替身只交来“写了什么”，线上的字节时间由 UartLink 按波特率排期 */
     u: (p) => uarts.get(p[0])?.link.send(p.subarray(1)),
@@ -208,7 +232,12 @@ export function createHostlink({ port, write, onConsole, window }) {
     /* flush(false)：固件丢掉已收到、还没读走的字节（uart_flush_input）；线上还在路上的照常到达 */
     q: (p) => { uarts.get(p[0])?.link.rx.splice(0); },
     /* 直接写电平就是把这只脚从 PWM 外设收回来 */
-    L: (p) => { levels.set(p[0], p[1]); trains.stop(gpioName(p[0])); applyPin(p[0]); },
+    L: (p) => {
+      const pin = p[0];
+      if (pin < 64) levelsArr[pin] = p[1]; else levelsExtra.set(pin, p[1]);
+      trains.stop(gpioName(pin));
+      applyPin(pin);
+    },
     G: (p) => reply(port.level(gpioName(p[0])) === 1 ? REPLY_1 : REPLY_0),
     A: (p) => {
       const pin = gpioName(p[0]);
@@ -230,27 +259,35 @@ export function createHostlink({ port, write, onConsole, window }) {
       }
     },
     B: (p) => rmtPending.push(bytesToSymbols(p.readUInt32LE(1), p.readUInt32LE(5), p[9], p.subarray(10))),
-    I: (p) => i2cPins.set(p[0], { sda: gpioName(signed(p[1])), scl: gpioName(signed(p[2])) }),
+    I: (p) => {
+      const sda = gpioName(signed(p[1])); const scl = gpioName(signed(p[2]));
+      i2cPins.set(p[0], { sda, scl, bus: port.i2cBus(sda, scl) });
+    },
     w: i2cExchange,
     x: i2cExchange,
     /* SPI 引脚与模式：替身在引脚或模式（SPI_MODE0..3）变化时整组上报；字节已是线上顺序（LSB 先行在替身里倒序） */
     S: (p) => {
       if (p.length !== 4 || p[3] > 3) throw new Error('invalid SPI pin frame');
-      spiPins = { mosi: signed(p[0]), miso: signed(p[1]), sck: signed(p[2]), mode: p[3] };
+      const mosiPin = signed(p[0]); const sckPin = signed(p[2]); const mode = p[3];
+      spiPins = { mosi: mosiPin, miso: signed(p[1]), sck: sckPin, mode };
+      spiBusCached = sckPin >= 0 ? port.spiBus(gpioName(sckPin)) : null;
+      const mosiName = mosiPin >= 0 ? gpioName(mosiPin) : null;
+      spiWriteOpts = { mode, duplex: false, mosi: mosiName };
+      spiDuplexOpts = { mode, duplex: true, mosi: mosiName };
     },
     /* 只写流（s、F）的 MISO 不交回固件；t 是同步收发，结果原样回给固件 */
     s: (p) => {
-      const bus = spiBus();
+      const bus = spiBusCached;
       if (!bus) return;
-      const opts = spiWrite();
+      const opts = spiWriteOpts;
       for (let i = 0; i < p.length; i++) bus.transfer(p[i], opts);
     },
     F: (p) => {
       const width = p[0];
       if (p.length < 4 || !width || width > 4 || p.length !== width + 3) throw new Error('invalid SPI repeat frame');
-      const count = p.readUInt16LE(1); const bus = spiBus();
+      const count = p.readUInt16LE(1); const bus = spiBusCached;
       if (!bus || !count) return;
-      const opts = spiWrite();
+      const opts = spiWriteOpts;
       if (width === 1) {
         const b0 = p[3];
         for (let n = 0; n < count; n++) bus.transfer(b0, opts);
@@ -264,11 +301,11 @@ export function createHostlink({ port, write, onConsole, window }) {
       }
     },
     t: (p) => {
-      const bus = spiBus();
+      const bus = spiBusCached;
       const len = p.length;
-      const out = Buffer.allocUnsafe(len);
+      const out = len <= spiOutScratch.length ? spiOutScratch.subarray(0, len) : Buffer.allocUnsafe(len);
       if (bus) {
-        const opts = { mode: spiPins.mode, duplex: true, mosi: spiMosi() };
+        const opts = spiDuplexOpts;
         for (let i = 0; i < len; i++) out[i] = bus.transfer(p[i], opts);
       } else {
         out.fill(0xff);
@@ -321,6 +358,13 @@ export function createHostlink({ port, write, onConsole, window }) {
     /* 固件读完了一段限流的回复（hostInput）：写下一段 */
     '+': () => input.credit(),
   };
+  const OPS_BY_CODE = new Array(128);
+  for (const k in OPS) {
+    if (Object.hasOwn(OPS, k) && k.length === 1) {
+      const code = k.charCodeAt(0);
+      if (code < 128) OPS_BY_CODE[code] = OPS[k];
+    }
+  }
   return {
     /* 输入是串口流：帧从流里摘走，其余原样是用户串口；行可能跨批次到达 */
     feed(text) {
@@ -333,8 +377,71 @@ export function createHostlink({ port, write, onConsole, window }) {
         const end = rest.indexOf('\n', at + 1);
         if (end < 0) { partial = rest.slice(at); return; }
         if (end > at + 1) {
-          const op = OPS[rest[at + 1]];
-          if (op) op(decodeHexPayload(rest, at + 2, end));
+          const code = rest.charCodeAt(at + 1);
+          const pStart = at + 2;
+          const pLen = end - pStart;
+          if (code === 76 && pLen >= 4) { /* 'L': GPIO write 零 Buffer 分配快路径 */
+            const pin = hexByteAt(rest, pStart);
+            const val = hexByteAt(rest, pStart + 2);
+            if (pin >= 0 && val >= 0) {
+              if (pin < 64) levelsArr[pin] = val; else levelsExtra.set(pin, val);
+              trains.stop(gpioName(pin));
+              applyPin(pin);
+              pos = end + 1;
+              continue;
+            }
+          } else if (code === 71 && pLen >= 2) { /* 'G': GPIO read 零 Buffer 分配快路径 */
+            const pin = hexByteAt(rest, pStart);
+            if (pin >= 0) {
+              input.line(port.level(gpioName(pin)) === 1 ? REPLY_1_LINE : REPLY_0_LINE);
+              pos = end + 1;
+              continue;
+            }
+          } else if (code === 84) { /* 'T': timestamp 零解码分配快路径 */
+            const us = Math.round(port.nowUs());
+            tsBuf.writeUInt32LE(us >>> 0, 0);
+            tsBuf.writeUInt32LE(Math.floor(us / 4294967296) >>> 0, 4);
+            reply(tsBuf);
+            pos = end + 1;
+            continue;
+          } else if (code === 115) { /* 's': SPI 只写流，直接按十六进制字节送总线零 Buffer 分配 */
+            const bus = spiBusCached;
+            if (bus) {
+              const opts = spiWriteOpts;
+              for (let i = pStart; i + 1 < end; i += 2) {
+                const b = hexByteAt(rest, i);
+                if (b < 0) break;
+                bus.transfer(b, opts);
+              }
+            }
+            pos = end + 1;
+            continue;
+          } else if (code === 116) { /* 't': SPI 同步收发，单遍直接编码回复行（省去解码与中间 out 两次 Buffer 分配） */
+            const n = pLen >> 1;
+            if (n === 0) {
+              input.line(REPLY_EMPTY_LINE);
+            } else {
+              const bus = spiBusCached;
+              const opts = spiDuplexOpts;
+              const out = Buffer.allocUnsafe(n * 2 + 2);
+              out[0] = MARK_BYTE;
+              let j = 0;
+              for (let i = pStart; i + 1 < end; i += 2) {
+                const tx = hexByteAt(rest, i);
+                if (tx < 0) break;
+                const rx = bus ? (bus.transfer(tx, opts) & 0xff) : 0xff;
+                out[1 + (j << 1)] = HEX_HI[rx];
+                out[2 + (j << 1)] = HEX_LO[rx];
+                j++;
+              }
+              out[j * 2 + 1] = LF_BYTE;
+              input.line(j === n ? out : out.subarray(0, j * 2 + 2));
+            }
+            pos = end + 1;
+            continue;
+          }
+          const op = code < 128 ? OPS_BY_CODE[code] : undefined;
+          if (op) op(decodeHexPayload(rest, pStart, end, SAFE_OP[code] ? rxScratch : null));
         }
         pos = end + 1;
       }
@@ -352,7 +459,10 @@ export function createHostlink({ port, write, onConsole, window }) {
     releaseHolds() { held.clear(); },
     reset({ releaseRmtPins = true } = {}) {
       input.reset();
-      partial = ''; rmtPending.length = 0; apIn.length = 0; port.softAp?.reset(); dropRmtAcks(); levels.clear(); modes.clear(); i2cPins.clear(); spiPins = null; trains.stopAll(); rmt.stopAll((name) => releaseRmtPins && !held.has(Number(name.slice(4))));
+      partial = ''; rmtPending.length = 0; apIn.length = 0; port.softAp?.reset(); dropRmtAcks();
+      levelsArr.fill(0); modesArr.fill(undefined); levelsExtra.clear(); modesExtra.clear();
+      i2cPins.clear(); spiPins = null; spiBusCached = null; spiWriteOpts = null; spiDuplexOpts = null;
+      trains.stopAll(); rmt.stopAll((name) => releaseRmtPins && !held.has(Number(name.slice(4))));
       port.activity.clear(); port.text.reset();
       /* 固件重启（含深睡唤醒）外设复位：I2S 通道没了，时钟随之停 */
       for (const [pin, { source }] of [...port.clocks]) if (source.startsWith('i2s-')) port.clock(pin, null);

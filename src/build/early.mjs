@@ -1,8 +1,8 @@
 /**
- * [INPUT]: 依赖 ./compile 的 unitCommand/unitUpToDate/parseDepfile/CPP_SOURCE，./recipe 的 runCommand/pool/responseFileDigests/COMMAND_TIMEOUT_MS，./search 的 runSearched，core/proc 的 run，
+ * [INPUT]: 依赖 ./compile 的 unitCommand/cmdUpToDate/unitUpToDate/parseDepfile/CPP_SOURCE，./recipe 的 runCommand/pool/responseFileDigests/COMMAND_TIMEOUT_MS，./search 的 runSearched，core/proc 的 run，
  *          arduino/properties 的 recipeKeys，arduino/libraries 的 libraryIncludeCandidates，core/abort 的 anySignal；
  *          keyer 为 ./objcache 的 commandKeyer（appendInvariant），objectCache() 为新建的全局目标文件缓存。
- * [OUTPUT]: 对外提供 createEarlySketch({props, units, libs, keyer, objectCache, opts, onFailure, owner}) → {start({includes, previous}), cancel(), settled(), failure, adopt(u, cmd)}；
+ * [OUTPUT]: 对外提供 createEarlySketch({props, units, libs, keyer, objectCache, opts, onFailure, owner}) → {start({includes, previous}), cancel(), settled(), failure, adopt(u, cmd), isUpToDate(u, fingerprint)}；
  *           createEarlyLibraries({props, keyer, objectCache, objectOf, log, enabled}) → {unit(lib, source), run(unit, includes, pre, {signal, limit, previous}), adopt(u, cmd)}；
  *           samePreprocessing(compileCmd, preprocCmd, source)、earlyBlocked(props)（两者共用的“提前编译不成立”条件，供单测）。
  * [POS]: build 的提前编译：编译单元的 include 集一定下就编译，不等整个发现结束；阶段里经 compileUnits 的 adopt 采纳。结果与串行流水线相同：
@@ -36,7 +36,7 @@ import { anySignal } from '../core/abort.mjs';
 import { run } from '../core/proc.mjs';
 import { recipeKeys } from '../arduino/properties.mjs';
 import { libraryIncludeCandidates } from '../arduino/libraries.mjs';
-import { CPP_SOURCE, parseDepfile, unitCommand, unitUpToDate } from './compile.mjs';
+import { cmdUpToDate, CPP_SOURCE, parseDepfile, unitCommand, unitUpToDate } from './compile.mjs';
 import { COMMAND_TIMEOUT_MS, pool, responseFileDigests, runCommand } from './recipe.mjs';
 import { runSearched } from './search.mjs';
 
@@ -95,6 +95,7 @@ export function createEarlySketch({ props, units, libs, keyer, objectCache, opts
   const ctl = new AbortController();
   const signal = anySignal([opts.signal, ctl.signal]);
   const compiled = new Map(); // 目标文件 → {cmd（P 下的命令）, deps, digests}
+  const verifiedUpToDate = new Map(); // 目标文件 → 命令指纹（本次发现已验证最新，sketch 阶段同指纹免复读 .cmd/.d）
   let work = Promise.resolve();
   let failure = null;
   const { log } = opts;
@@ -102,7 +103,15 @@ export function createEarlySketch({ props, units, libs, keyer, objectCache, opts
   async function one(u, includes, previous, cache, appendable) {
     if (signal.aborted) return;
     const name = path.basename(u.source);
-    if (previous && await unitUpToDate(props, { ...u, includes: previous })) { log.verbose(`early sketch: ${name} up to date, left to the sketch step`); return; }
+    if (previous) {
+      const prevCmd = unitCommand(props, { ...u, includes: previous });
+      const prevFp = await cmdUpToDate(u.object, prevCmd);
+      if (prevFp) {
+        verifiedUpToDate.set(u.object, prevFp);
+        log.verbose(`early sketch: ${name} up to date, left to the sketch step`);
+        return;
+      }
+    }
     const unit = { ...u, includes };
     const cmd = unitCommand(props, unit);
     if (await cache.has(cmd, unit)) { log.verbose(`early sketch: ${name} cached, left to the sketch step`); return; }
@@ -167,6 +176,8 @@ export function createEarlySketch({ props, units, libs, keyer, objectCache, opts
       const deps = await adoptable(props, keyer, rec, u, cmd);
       return deps && rec.outcome ? { deps, outcome: rec.outcome } : deps;
     },
+    /** 发现期间已验证按同命令指纹（含响应文件摘要与 cwd）最新且无 sketch.prebuild 钩子时，免 sketch 阶段重复读 .cmd/.d */
+    isUpToDate: (u, fingerprint) => verifiedUpToDate.get(u.object) === fingerprint,
   };
 }
 

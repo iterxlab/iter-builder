@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 core/fsx 的 sha256/sha256File/walkFiles/rmrf/renameRetry，core/jobs 的 createInflight/dedupe，arduino/properties 的 splitQuoted，./lookups 的 include 解析事实。
+ * [INPUT]: 依赖 core/fsx 的 sha256/sha256File/touch/rmrf/renameRetry，core/jobs 的 createInflight/dedupe，arduino/properties 的 splitQuoted，./lookups 的 include 解析事实与查找名记忆预热（hasNamesMemo/primeNamesMemo）。
  * [OUTPUT]: 对外提供 createObjectCache({root, identity, buildDir, sketchDir, sketchForms, immutableRoots, env, shared?}) → {key(cmd, source), lookup(cmd, unit), has(cmd, unit), store(cmd, unit, deps), share(cmd, unit, {compile, signal, owner?, onWait?}) → 'restored'|'shared'|'compiled'}，
  *          以及共享给依赖发现的 commandKeyer（含 listsAllOpened 与跨阶段 _shared 不可变记忆）、供单测的 scanContext（ASCII 路径走 C++ SIMD Buffer.indexOf 锚点快路径）、DEP_SETTLE_MS、inflightUnits()（进程内进行中的领头编译数）。
  * [POS]: build 的全局目标文件缓存（逐编译单元，ccache 直接模式语义）：同一单元、同样编译条件只编一次，跨构建目录、跨项目、设备版与仿真版共用。
@@ -21,10 +21,10 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { renameRetry, rmrf, sha256, sha256File, touch, walkFiles } from '../core/fsx.mjs';
+import { renameRetry, rmrf, sha256, sha256File, touch } from '../core/fsx.mjs';
 import { createInflight, dedupe } from '../core/jobs.mjs';
 import { splitQuoted } from '../arduino/properties.mjs';
-import { createLookups, forcedIncludes } from './lookups.mjs';
+import { createLookups, forcedIncludes, hasNamesMemo, primeNamesMemo } from './lookups.mjs';
 
 /* v2：键不含可变 include 目录列表（{includes}），条目另记 include 解析事实（lookups）；GCC 依赖文件取 -MD（含系统头文件） */
 const KEY_VERSION = 'iterb-obj-v2';
@@ -86,21 +86,91 @@ function makeInside(root) {
  *  文件内容摘要：进程级记忆（mtime + ctime + size 都没变才复用）；设备版与仿真版在同一进程里构建时 SDK 头文件只读一遍
  * ------------------------------------------------------------------ */
 const digestMemo = new Map();
+const SMALL_PRIME_BYTES = 512 * 1024;
 
 async function fileState(p) {
   const st = await fs.stat(p).catch(() => null);
   return st?.isFile() ? st : null;
 }
 
-async function contentDigest(p, knownState = undefined) {
+async function contentDigest(p, knownState = undefined, primeNames = false) {
   const st = knownState === undefined ? await fileState(p) : knownState;
   if (!st) return null;
   const stamp = `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
   const memo = digestMemo.get(p);
-  if (memo?.stamp === stamp) return memo.digest;
-  const pending = sha256File(p).catch(() => null);
+  if (memo?.stamp === stamp) {
+    if (!primeNames) return memo.digest;
+    const sum = await memo.digest;
+    if (sum && !hasNamesMemo(sum) && st.size <= SMALL_PRIME_BYTES) {
+      const bytes = await fs.readFile(p).catch(() => null);
+      if (bytes && sha256(bytes) === sum) primeNamesMemo(sum, bytes);
+    }
+    return sum;
+  }
+  const pending = (primeNames && st.size <= SMALL_PRIME_BYTES
+    ? fs.readFile(p).then((bytes) => {
+      const sum = sha256(bytes);
+      primeNamesMemo(sum, bytes);
+      return sum;
+    }, () => null)
+    : sha256File(p, st).catch(() => null));
   digestMemo.set(p, { stamp, digest: pending });
   return pending;
+}
+
+/* 单遍递归扫描目录：同时产出 lookups 所需的折叠文件集（含点文件）与 commandKeyer 直接键所需的排序排除摘要，免双次 readdir 树遍历 */
+async function walkDirBoth(root) {
+  const lookupSet = new Set();
+  async function visit(dir, relSep, relSlash, dotOnly) {
+    let entries;
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return dotOnly ? null : []; }
+    if (!dotOnly) entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const slots = dotOnly ? null : [];
+    let pending = null;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const name = e.name;
+      const isDot = dotOnly || name.charCodeAt(0) === 46;
+      const full = path.join(dir, name);
+      const nextSlash = relSlash ? `${relSlash}/${name}` : name;
+      const nextSep = relSep ? `${relSep}${path.sep}${name}` : name;
+      if (e.isDirectory()) {
+        if (!isDot) {
+          const idx = slots.length;
+          slots.push(null);
+          (pending ??= []).push(visit(full, nextSep, nextSlash, false).then((sub) => { slots[idx] = sub; }));
+        } else {
+          (pending ??= []).push(visit(full, nextSep, nextSlash, true));
+        }
+      } else if (e.isSymbolicLink()) {
+        const idx = isDot ? -1 : slots.length;
+        if (!isDot) slots.push(null);
+        (pending ??= []).push(fs.stat(full).catch(() => null).then((st) => {
+          if (st?.isDirectory()) {
+            return visit(full, nextSep, nextSlash, isDot).then((sub) => { if (idx >= 0) slots[idx] = sub; });
+          }
+          if (st?.isFile()) lookupSet.add(fold(nextSlash));
+          if (idx >= 0 && !NOT_INCLUDABLE.test(nextSep)) slots[idx] = nextSep;
+        }));
+      } else {
+        if (e.isFile()) lookupSet.add(fold(nextSlash));
+        if (!isDot && !NOT_INCLUDABLE.test(nextSep)) slots.push(nextSep);
+      }
+    }
+    if (pending) await Promise.all(pending);
+    if (dotOnly) return null;
+    if (!pending) return slots;
+    const out = [];
+    for (let i = 0; i < slots.length; i++) {
+      const item = slots[i];
+      if (item === null) continue;
+      if (typeof item === 'string') out.push(item);
+      else for (let j = 0; j < item.length; j++) out.push(item[j]);
+    }
+    return out;
+  }
+  const keyFiles = await visit(root, '', '', false);
+  return { lookupSet, keyDigest: sha256(keyFiles.join('\n')) };
 }
 
 /* ------------------------------------------------------------------ *
@@ -147,28 +217,67 @@ for (let i = 0; i < RARE_LETTERS.length; i++) {
 }
 
 const ASCII_PLAN_CACHE = new Map();
+const isTwoVariant = (b) => (b >= 97 && b <= 122) || b === 47;
+const altByte = (b) => (b === 47 ? 92 : b - 32);
+
 function buildAsciiPlan(str) {
   const m = str.length;
   const pat = new Uint8Array(m);
+  for (let i = 0; i < m; i++) pat[i] = NORM_BYTE[str.charCodeAt(i)];
+  if (m === 0) return { pat, len: 0, kind: 0 };
+
+  /* Tier 1: 2..6 字节连续精确字节段（非字母、非斜杠）。Node.js Buffer.indexOf 对长度 <= 6 走 C++ LinearSearch（AVX2 memchr + C++ 内联校验），
+   * >= 7 反而切换标量 Boyer-Moore 慢 4×，因此精确锁定 2..6 字节（首选 4 字节）以同时达到二进制 .o 与文本最高吞吐 */
+  let bestRunStart = -1;
+  let bestRunLen = 0;
+  let bestRunScore = -1;
+  let runStart = -1;
+  for (let i = 0; i <= m; i++) {
+    const exact = i < m && !isTwoVariant(pat[i]);
+    if (exact) {
+      if (runStart < 0) runStart = i;
+    } else if (runStart >= 0) {
+      const rlen = i - runStart;
+      if (rlen >= 2) {
+        const take = rlen > 4 ? 4 : rlen;
+        let score = take * 1000;
+        let allSpace = true;
+        for (let j = runStart; j < runStart + take; j++) {
+          const b = pat[j];
+          score += BYTE_RANK[b];
+          if (b !== 32) allSpace = false;
+        }
+        if (allSpace) score -= 5000;
+        if (score > bestRunScore) { bestRunScore = score; bestRunStart = runStart; bestRunLen = take; }
+      }
+      runStart = -1;
+    }
+  }
+  if (bestRunStart >= 0) {
+    return { pat, len: m, kind: 1, anchorIdx: bestRunStart, n0: Buffer.from(pat.subarray(bestRunStart, bestRunStart + bestRunLen)) };
+  }
+
+  /* Tier 2 / Tier 3: 单字节 AVX2 memchr 锚点 + 紧邻 1 字节内联预判（跳过 99.6% 误触发免进 verifyAt） */
   let anchorIdx = 0;
   let bestRank = -1;
   for (let i = 0; i < m; i++) {
-    const raw = str.charCodeAt(i);
-    const b = NORM_BYTE[raw];
-    pat[i] = b;
-    const rank = BYTE_RANK[raw];
+    const rank = BYTE_RANK[pat[i]];
     if (rank > bestRank) { bestRank = rank; anchorIdx = i; }
   }
-  const anchorByte = pat[anchorIdx];
-  const isLetter = anchorByte >= 97 && anchorByte <= 122;
-  const isSlash = anchorByte === 47;
-  return {
-    pat,
-    len: m,
-    anchorIdx,
-    b0: anchorByte,
-    b1: isLetter ? anchorByte - 32 : (isSlash ? 92 : -1),
-  };
+  const b0 = pat[anchorIdx];
+  const b1 = isTwoVariant(b0) ? altByte(b0) : -1;
+  let checkOff = 0;
+  let checkByte = -1;
+  if (m > 1) {
+    if (anchorIdx + 1 < m && (anchorIdx === 0 || BYTE_RANK[pat[anchorIdx + 1]] >= BYTE_RANK[pat[anchorIdx - 1]])) {
+      checkOff = 1;
+      checkByte = pat[anchorIdx + 1];
+    } else {
+      checkOff = -1;
+      checkByte = pat[anchorIdx - 1];
+    }
+  }
+  return { pat, len: m, kind: b1 < 0 ? 2 : 3, anchorIdx, b0, b1, checkOff, checkByte };
 }
 
 function verifyAt(bytes, start, pat, len) {
@@ -179,25 +288,34 @@ function verifyAt(bytes, start, pat, len) {
 }
 
 function asciiMatch(bytes, plan) {
-  const { pat, len, anchorIdx, b0, b1 } = plan;
+  const { pat, len, kind, anchorIdx } = plan;
   const blen = bytes.length;
   if (len === 0) return true;
   if (len > blen) return false;
-  const tail = len - anchorIdx;
-  if (b1 < 0) {
-    /* 精确单字节锚点：全程走 Node C++ SIMD Buffer.indexOf */
+  const limit = blen - (len - anchorIdx);
+  if (kind === 1) {
+    const needle = plan.n0;
     let pos = anchorIdx;
-    const limit = blen - tail;
     while (pos <= limit) {
-      const idx = bytes.indexOf(b0, pos);
+      const idx = bytes.indexOf(needle, pos);
       if (idx < 0 || idx > limit) return false;
       if (verifyAt(bytes, idx - anchorIdx, pat, len)) return true;
       pos = idx + 1;
     }
     return false;
   }
-  /* 双字节锚点（大小写或 / 与 \）：仅推进被消费的那一路 SIMD indexOf */
-  const limit = blen - tail;
+  if (kind === 2) {
+    const { b0, checkOff, checkByte } = plan;
+    let pos = anchorIdx;
+    while (pos <= limit) {
+      const idx = bytes.indexOf(b0, pos);
+      if (idx < 0 || idx > limit) return false;
+      if ((checkByte < 0 || NORM_BYTE[bytes[idx + checkOff]] === checkByte) && verifyAt(bytes, idx - anchorIdx, pat, len)) return true;
+      pos = idx + 1;
+    }
+    return false;
+  }
+  const { b0, b1, checkOff, checkByte } = plan;
   let n0 = bytes.indexOf(b0, anchorIdx);
   let n1 = bytes.indexOf(b1, anchorIdx);
   for (;;) {
@@ -216,7 +334,7 @@ function asciiMatch(bytes, plan) {
     } else {
       return false;
     }
-    if (verifyAt(bytes, idx - anchorIdx, pat, len)) return true;
+    if ((checkByte < 0 || NORM_BYTE[bytes[idx + checkOff]] === checkByte) && verifyAt(bytes, idx - anchorIdx, pat, len)) return true;
   }
 }
 
@@ -394,24 +512,34 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   };
   const digestResolved = new Map();
   const digestPending = new Map();
-  const digest = (abs) => {
-    if (digestResolved.has(abs)) return Promise.resolve(digestResolved.get(abs));
+  const digest = (abs, primeNames = false) => {
+    if (digestResolved.has(abs)) {
+      const sum = digestResolved.get(abs);
+      if (!primeNames || !sum || hasNamesMemo(sum)) return Promise.resolve(sum);
+      return stateOf(abs).then((st) => contentDigest(abs, st, true));
+    }
     const isMut = mutable(abs);
     if (!isMut && immDigestResolved.has(abs)) {
       const sum = immDigestResolved.get(abs);
       digestResolved.set(abs, sum);
-      return Promise.resolve(sum);
+      if (!primeNames || !sum || hasNamesMemo(sum)) return Promise.resolve(sum);
+      return stateOf(abs).then((st) => contentDigest(abs, st, true));
     }
     const pendMap = isMut ? digestPending : immDigestPending;
     let p = pendMap.get(abs);
     if (!p) {
-      p = stateOf(abs).then((st) => contentDigest(abs, st)).then((sum) => {
+      p = stateOf(abs).then((st) => contentDigest(abs, st, primeNames)).then((sum) => {
         digestResolved.set(abs, sum);
         if (!isMut) immDigestResolved.set(abs, sum);
         pendMap.delete(abs);
         return sum;
       });
       pendMap.set(abs, p);
+    } else if (primeNames) {
+      return p.then((sum) => {
+        if (!sum || hasNamesMemo(sum)) return sum;
+        return stateOf(abs).then((st) => contentDigest(abs, st, true));
+      });
     }
     return p;
   };
@@ -471,9 +599,9 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
     if (!isMut) immResponseDirs.set(k, p);
     return p;
   };
-  /* 可变目录的文件清单：只记相对名（新增同名文件可能遮蔽原先命中的头文件），内容由 .d 依赖核对 */
-  const listing = (dir) => once(`list:${dir}`, () => walkFiles(dir)
-    .then((files) => sha256(files.filter((f) => !NOT_INCLUDABLE.test(f)).map((f) => path.relative(dir, f)).join('\n'))));
+  /* 可变目录单遍遍历：同一 commandKeyer 实例内 commandKeyer.listing 与 lookups.listDir 共享同一份遍历结果 */
+  const dirWalk = (dir) => once(`walk:${dir}`, () => walkDirBoth(dir));
+  const listing = (dir) => dirWalk(dir).then((w) => w.keyDigest);
   const exeIdentity = (exe) => {
     if (!exeMemo.has(exe)) {
       exeMemo.set(exe, (async () => {
@@ -542,7 +670,14 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
       `cwd=${fold(cwd) === fold(build) ? '<BUILD>' : '<CWD>'}`, `includes=${variable ? 'variable' : 'fixed'}`, ...responses, ...lists.sort(), envText].join('\n'));
   }
 
-  const lookups = createLookups({ mutable, normDir: normDep, digest, digestResolved, sharedVerdicts: sharedState.lookupsVerdicts });
+  const lookups = createLookups({
+    mutable,
+    normDir: normDep,
+    digest,
+    digestResolved,
+    sharedVerdicts: sharedState.lookupsVerdicts,
+    listDirFn: (dir) => dirWalk(dir).then((w) => w.lookupSet),
+  });
   const includeDirs = (cmd) => cmd.includeDirs.map((d) => path.resolve(cmd.cwd ?? process.cwd(), d));
 
   /** 命令（含 @参数文件）是否含 -MMD/-MM 或存在读不到的 @参数文件（供 early.mjs 复用已解析的 responseMeta，免逐单元重读磁盘）。 */
@@ -636,7 +771,8 @@ export function createObjectCache({ root, ...scope }) {
     cwd: [path.resolve(cmd.cwd ?? process.cwd())],
   });
 
-  const entriesDir = (k) => path.join(root, k.slice(0, 2), k);
+  const rootAbs = path.resolve(root);
+  const entriesDir = (k) => path.join(rootAbs, k.slice(0, 2), k);
   /* 能入缓存的依赖：是文件，且在本实例创建前 DEP_SETTLE_MS 之前就写完（store 与 share 用同一条规则） */
   const storable = (st) => Boolean(st) && Math.max(st.mtimeMs, st.ctimeMs) < since - DEP_SETTLE_MS;
 
@@ -696,7 +832,7 @@ export function createObjectCache({ root, ...scope }) {
 
   const escDep = (p) => (p.includes(' ') ? p.replace(/ /g, '\\ ') : p);
 
-  /** 命中 → 单遍读取校验目标文件后写入 unit.object（新文件 mtime 即现在）、写出本构建目录的 .d，返回 true；未命中返回 false。 */
+  /** 命中 → 单遍读取校验目标文件后并发写入 tmp 与 .d 再 rename 至 unit.object（新文件 mtime 即现在），返回 true；未命中返回 false。 */
   async function lookup(cmd, unit, precomputedKey = undefined) {
     return each(cmd, unit, async (entry, manifest, deps) => {
       const object = unit.object;
@@ -705,11 +841,11 @@ export function createObjectCache({ root, ...scope }) {
       const tmp = `${object}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       const dirP = ensureDir(path.dirname(object));
       if (dirP) await dirP;
-      await fs.writeFile(tmp, bytes);
       await Promise.all([
-        renameRetry(tmp, object),
+        fs.writeFile(tmp, bytes),
         fs.writeFile(object.replace(/\.o$/, '.d'), `${escDep(object)}: ${deps.map(escDep).join(' \\\n ')}\n`),
       ]);
+      await renameRetry(tmp, object);
       return true;
     }, precomputedKey);
   }
@@ -724,8 +860,7 @@ export function createObjectCache({ root, ...scope }) {
    * 依赖在本实例创建前 DEP_SETTLE_MS 之后被改过、或读不到 → 不入（返回 false）：编译器读到的内容无法确定。
    */
   async function store(cmd, unit, deps) {
-    const k = await key(cmd, unit.source);
-    if (!k) return false;
+    const keyP = key(cmd, unit.source);
     const cwd = cmd.cwd ?? process.cwd();
     const len = deps.length;
     const absDeps = new Array(len);
@@ -740,20 +875,29 @@ export function createObjectCache({ root, ...scope }) {
         (pendingStates ??= []).push(stateOf(abs));
       }
     }
-    if (pendingStates) {
-      const states = await Promise.all(pendingStates);
+    const [k, states] = await Promise.all([keyP, pendingStates ? Promise.all(pendingStates) : null]);
+    if (!k) return false;
+    if (states) {
       for (let i = 0; i < states.length; i++) if (!storable(states[i])) return false;
     }
+    const dir = entriesDir(k);
+    const tmp = path.join(dir, `.tmp-${process.pid}-${randomBytes(4).toString('hex')}`);
+    /* 建暂存目录就更新了键目录的修改时间（= 正在用）；与依赖哈希、读目标文件并发执行，隐藏 mkdir 延迟。
+     * Node fs.mkdir(..., { recursive: true }) 返回首个新建的祖先路径：若 !== tmp 说明键目录刚刚新建，
+     * 必然无旧条目，可省去 exists(target) 与事后 evict(dir) 扫描 */
+    const mkdirP = fs.mkdir(tmp, { recursive: true });
+    const needFacts = Boolean(cmd.includeDirs);
     const resolveDigests = async () => {
       const out = new Array(len);
       let waiting = null;
       for (let i = 0; i < len; i++) {
-        const sum = digestResolved.get(absDeps[i]);
-        if (sum !== undefined) {
+        const abs = absDeps[i];
+        const sum = digestResolved.get(abs);
+        if (sum !== undefined && (!needFacts || !sum || hasNamesMemo(sum))) {
           if (!sum) return null;
           out[i] = sum;
         } else {
-          (waiting ??= []).push([i, digest(absDeps[i])]);
+          (waiting ??= []).push([i, digest(abs, needFacts)]);
         }
       }
       if (waiting) {
@@ -765,32 +909,53 @@ export function createObjectCache({ root, ...scope }) {
       }
       return out;
     };
-    const [depDigests, bytes, resolve] = await Promise.all([
-      resolveDigests(),
-      fs.readFile(unit.object),
-      resolution(cmd, absDeps, { depfile: true }),
-    ]);
-    if (!depDigests) return false;
-    const entries = absDeps.map((abs, i) => [normDep(abs), depDigests[i]]);
-    const manifest = { deps: entries, context: scanContext(bytes, context(cmd)), resolve, object: sha256(bytes) };
-    const dir = entriesDir(k);
-    const target = path.join(dir, sha256(JSON.stringify([manifest.deps, manifest.context, manifest.resolve])).slice(0, 32));
-    if (await exists(target)) return touch(dir);
-    const tmp = path.join(dir, `.tmp-${process.pid}-${randomBytes(4).toString('hex')}`);
-    /* 建暂存目录就更新了键目录的修改时间（= 正在用）。容量淘汰恰好在这之前一刻核对过、随后把键目录改名移走时，
+    let depDigests; let bytes; let firstCreated;
+    try {
+      [depDigests, bytes, firstCreated] = await Promise.all([
+        resolveDigests(),
+        fs.readFile(unit.object),
+        mkdirP.catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e))),
+      ]);
+    } catch (e) {
+      const created = await mkdirP.catch(() => null);
+      await rmrf(tmp).catch(() => {});
+      if (created && fold(created) !== fold(tmp)) await fs.rmdir(dir).catch(() => {});
+      throw e;
+    }
+    const dirExisted = firstCreated === undefined || (firstCreated !== null && fold(firstCreated) === fold(tmp));
+    if (!depDigests || firstCreated === null) {
+      await rmrf(tmp).catch(() => {});
+      if (!dirExisted) await fs.rmdir(dir).catch(() => {});
+      return false;
+    }
+    const resolve = await resolution(cmd, absDeps, { depfile: true });
+    const entries = new Array(len);
+    for (let i = 0; i < len; i++) entries[i] = [normDep(absDeps[i]), depDigests[i]];
+    const embeddedCtx = scanContext(bytes, context(cmd));
+    const objHash = sha256(bytes);
+    const depsJson = JSON.stringify(entries);
+    const ctxJson = JSON.stringify(embeddedCtx);
+    const resJson = JSON.stringify(resolve);
+    const entryId = sha256(`[${depsJson},${ctxJson},${resJson}]`).slice(0, 32);
+    const target = path.join(dir, entryId);
+    if (dirExisted && await exists(target)) {
+      await rmrf(tmp).catch(() => {});
+      return touch(dir);
+    }
+    const manifestJson = `{"deps":${depsJson},"context":${ctxJson},"resolve":${resJson},"object":${JSON.stringify(objHash)}}`;
+    /* 容量淘汰恰好在 mkdir 之前一刻核对过、随后把键目录改名移走时，
      * 暂存写到一半找不到目录（ENOENT）：这个条目没入缓存，只损失共用，不影响本次编译 */
     try {
-      await fs.mkdir(tmp, { recursive: true });
       await Promise.all([
         fs.writeFile(path.join(tmp, 'object.o'), bytes),
-        fs.writeFile(path.join(tmp, 'manifest.json'), JSON.stringify(manifest)),
+        fs.writeFile(path.join(tmp, 'manifest.json'), manifestJson),
       ]);
       await publish(tmp, target);
     } catch (e) {
       if (e.code !== 'ENOENT') throw e;
       return false;
     }
-    await evict(dir);
+    if (dirExisted) await evict(dir);
     return true;
   }
 

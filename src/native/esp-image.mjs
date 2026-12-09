@@ -1,12 +1,15 @@
 /**
- * [INPUT]: 依赖 ./esp-chips 的 CHIPS/FLASH_MODES/FLASH_SIZES，node:crypto 的 createHash。
+ * [INPUT]: 依赖 ./esp-chips 的 CHIPS/FLASH_MODES/FLASH_SIZES，node:crypto 的 hash/createHash。
  * [OUTPUT]: 对外提供 elf2image(elf, chip, opts) → Buffer、mergeBin(parts, padToSize) → Buffer，并转出 CHIPS、FLASH_MODES。
  * [POS]: native 的 ESP 镜像生成器（净室实现）：ELF32 节 → 段 → 按 64 KB 页布局 → 头部 + 校验和 + SHA256；
  *        被 esptool-shim 调用，格式依据 ESP-IDF 的 esp_app_format.h，行为细节来自真 esptool 的黑盒实验（PROVENANCE.md）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { createHash } from 'node:crypto';
+import { createHash, hash as cryptoHash } from 'node:crypto';
 import { CHIPS, FLASH_MODES, FLASH_SIZES } from './esp-chips.mjs';
+
+const HAS_ONE_SHOT_HASH = typeof cryptoHash === 'function';
+const sha256Bytes = (data) => (HAS_ONE_SHOT_HASH ? cryptoHash('sha256', data, 'buffer') : createHash('sha256').update(data).digest());
 
 export { CHIPS, FLASH_MODES };
 
@@ -117,7 +120,7 @@ function insertElfSha(placed, offset, elf) {
   const at = offset - seg.at;
   if (seg.data.subarray(at, at + 32).some((b) => b !== 0)) throw unsupported('sha256 target bytes are not zero');
   seg.data = Buffer.from(seg.data);
-  createHash('sha256').update(elf).digest().copy(seg.data, at);
+  sha256Bytes(elf).copy(seg.data, at);
 }
 
 /* ------------------------------------------------------------------ *
@@ -168,7 +171,7 @@ function serialize(head, placed) {
   }
   out.fill(0, pos, imageLen - 1);
   out[imageLen - 1] = sum;
-  createHash('sha256').update(out.subarray(0, imageLen)).digest().copy(out, imageLen);
+  sha256Bytes(out.subarray(0, imageLen)).copy(out, imageLen);
   return out;
 }
 

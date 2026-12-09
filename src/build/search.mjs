@@ -633,7 +633,24 @@ function getFixedChainIndex(fixedChain) {
 }
 
 const readNames = (file) => fs.readFile(file).then((b) => ({ ok: true, names: includeLookups(b.toString('utf8')) }), () => ({ ok: false, names: null }));
-const namesIn = (file) => readNames(file).then((r) => r.names);
+const mutableNamesMemo = new Map();
+const MUTABLE_NAMES_MAX = 4096;
+const NAMES_SETTLE_MS = 1000;
+async function namesIn(file, knownSt = null, key = file) {
+  const st = knownSt ?? await statOf(file);
+  const stamp = st?.isFile() ? stampOf(st) : null;
+  const settled = Boolean(stamp) && Math.max(st.mtimeMs, st.ctimeMs) < Date.now() - NAMES_SETTLE_MS;
+  if (settled) {
+    const hit = mutableNamesMemo.get(key);
+    if (hit && hit.stamp === stamp) return hit.names;
+  }
+  const res = await readNames(file);
+  if (res.ok && settled) {
+    if (mutableNamesMemo.size >= MUTABLE_NAMES_MAX) mutableNamesMemo.clear();
+    mutableNamesMemo.set(key, { stamp, names: res.names });
+  }
+  return res.names;
+}
 const entriesOf = (dir) => fs.readdir(dir).then((names) => new Set(names.map(fold)), () => null);
 
 const shapeMemo = new Map();
@@ -933,6 +950,7 @@ export async function searchPlan(cmd, opts = {}) {
       return shape;
     };
     const dottedPairs = [];
+    const absPrefetch = new Map();
     const enqueueFound = (found, loc) => {
       for (let i = 0; i < found.length; i++) {
         const n = found[i];
@@ -960,19 +978,27 @@ export async function searchPlan(cmd, opts = {}) {
     };
     const visit = async (p) => {
       let known = fixedFiles.get(p);
+      let mutStat = null;
       if (!known || !fixed(known.file) || !fixed(known.dir)) {
-        const lst = await fs.lstat(p).catch(() => null);
-        if (!lst) return null;
-        const isSym = lst.isSymbolicLink();
-        const st = isSym ? await statOf(p) : lst;
-        if (!st?.isFile()) return null;
-        const dirRaw = path.dirname(p);
-        const dir = await real(dirRaw);
-        const file = isSym ? await real(p) : (dir ? path.join(dir, path.basename(p)) : null);
-        if (!file || !dir) { ok = false; return null; }
-        known = { file, dir, dirRaw, id: `${fold(file)}\n${fold(dir)}`, size: st.size, mtimeMs: st.mtimeMs };
-        if (fixed(file) && fixed(dir)) fixedFiles.set(p, known);
-        else if (!fixed(file)) watch(file, st);
+        const pre = absPrefetch.get(p);
+        if (pre) {
+          known = pre.known;
+          mutStat = pre.st;
+        } else {
+          const lst = await fs.lstat(p).catch(() => null);
+          if (!lst) return null;
+          const isSym = lst.isSymbolicLink();
+          const st = isSym ? await statOf(p) : lst;
+          if (!st?.isFile()) return null;
+          const dirRaw = path.dirname(p);
+          const dir = await real(dirRaw);
+          const file = isSym ? await real(p) : (dir ? path.join(dir, path.basename(p)) : null);
+          if (!file || !dir) { ok = false; return null; }
+          known = { file, dir, dirRaw, id: `${fold(file)}\n${fold(dir)}`, size: st.size, mtimeMs: st.mtimeMs };
+          mutStat = st;
+          if (fixed(file) && fixed(dir)) fixedFiles.set(p, known);
+          else if (!fixed(file)) watch(file, st);
+        }
       }
       if (visited.has(known.id)) return null;
       visited.add(known.id);
@@ -998,7 +1024,7 @@ export async function searchPlan(cmd, opts = {}) {
           }
           scanned.set(known.file, fixedNames.get(known.file));
         } else {
-          scanned.set(known.file, namesIn(p));
+          scanned.set(known.file, namesIn(p, mutStat, known.file));
         }
       }
       const found = await scanned.get(known.file);
@@ -1019,13 +1045,26 @@ export async function searchPlan(cmd, opts = {}) {
       if (absolutes.length) {
         const absBatch = absolutes.splice(0);
         const checked = await Promise.all(absBatch.map(async (p) => {
-          const st = await statOf(p);
-          const r = st ? await real(p) : null;
-          return { p, st, r };
+          const lst = await fs.lstat(p).catch(() => null);
+          if (!lst) return { p, st: null, r: null, dir: null, dirRaw: null };
+          const isSym = lst.isSymbolicLink();
+          const st = isSym ? await statOf(p) : lst;
+          if (!st) return { p, st: null, r: null, dir: null, dirRaw: null };
+          const dirRaw = path.dirname(p);
+          const dir = await real(dirRaw);
+          const r = isSym ? await real(p) : (dir ? path.join(dir, path.basename(p)) : null);
+          return { p, st, r, dir, dirRaw };
         }));
-        for (const { p, st, r } of checked) {
+        for (const { p, st, r, dir, dirRaw } of checked) {
           if (!fixed(r)) watch(r ?? path.resolve(cwd, p), st);
-          if (st?.isFile()) work.push(p);
+          if (st?.isFile()) {
+            if (r && dir) {
+              const known = { file: r, dir, dirRaw, id: `${fold(r)}\n${fold(dir)}`, size: st.size, mtimeMs: st.mtimeMs };
+              if (fixed(r) && fixed(dir)) fixedFiles.set(p, known);
+              absPrefetch.set(p, { known, st });
+            }
+            work.push(p);
+          }
         }
       }
       if (work.length) {

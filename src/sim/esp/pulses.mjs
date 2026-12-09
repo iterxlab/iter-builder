@@ -34,7 +34,11 @@ export class PwmTrains {
     train.onRise();
   }
 
-  stop(pin) { this.trains.get(pin)?.cancel?.(); this.trains.delete(pin); }
+  stop(pin) {
+    if (this.trains.size === 0) return;
+    const t = this.trains.get(pin);
+    if (t) { t.cancel?.(); this.trains.delete(pin); }
+  }
 
   stopAll() { for (const pin of [...this.trains.keys()]) this.stop(pin); }
 }

@@ -1,16 +1,15 @@
 /**
- * [INPUT]: 依赖 node:fs、node:crypto、core/fsx 的 walkFiles/writeFileAtomic/sha256File。
+ * [INPUT]: 依赖 node:fs、core/fsx 的 walkFiles/writeFileAtomic/sha256/sha256FileCached。
  * [OUTPUT]: 对外提供 createSketch(dir)、loadSketch(pathOrDir)、mergeSketch(sketch)、generatePrototypes(code)、pruneSketchDir、stageSketch(sketch, sketchBuildDir)、
  *           sketchSourcesDigest(dir)（sketch 目录树全部源文件 相对路径:内容摘要 的摘要；仿真产物的 sources 与构建身份共用）。
  * [POS]: arduino 的 sketch 预处理层；.ino 合并（主文件在前）、顶层函数原型生成、#line 映射，
  *        以及把 sketch 附属源码（根目录 + src/ 递归）同步到构建目录——内容不变不改 mtime，增量编译才可靠。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { sha256FileCached, walkFiles, writeFileAtomic } from '../core/fsx.mjs';
+import { sha256, sha256FileCached, walkFiles, writeFileAtomic } from '../core/fsx.mjs';
 
 const INO = /\.(ino|pde)$/i;
 const SOURCE = /\.(c|cpp|cc|cxx|S|s|h|hpp|hh|hxx|tpp|ipp)$/;
@@ -43,7 +42,7 @@ export async function sketchSourcesDigest(sketchDir, skipDirs = []) {
   };
   const files = (await walk(sketchDir)).sort();
   const parts = await Promise.all(files.map(async (f) => `${path.relative(sketchDir, f)}:${await sha256FileCached(f)}`));
-  return createHash('sha256').update(parts.join('\n')).digest('hex');
+  return sha256(parts.join('\n'));
 }
 
 /** 接受 sketch 目录或其中的 .ino；主文件必须与目录同名（Arduino 规则）。 */
@@ -264,9 +263,20 @@ function laterPrototypes(parts, current) {
 }
 
 async function writeIfChanged(file, data) {
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
   const old = await fs.readFile(file).catch(() => null);
-  if (old && old.equals(Buffer.from(data))) return false;
-  await writeFileAtomic(file, data);
+  if (old && old.equals(buf)) return false;
+  await writeFileAtomic(file, buf);
+  return true;
+}
+
+async function copyIfChanged(src, dest) {
+  const [srcBuf, destBuf] = await Promise.all([
+    fs.readFile(src),
+    fs.readFile(dest).catch(() => null),
+  ]);
+  if (destBuf && destBuf.equals(srcBuf)) return false;
+  await writeFileAtomic(dest, srcBuf);
   return true;
 }
 
@@ -295,22 +305,18 @@ export async function pruneSketchDir(sketch, outDir) {
  * @returns {Promise<{mergedFile: string, sources: string[]}>}
  */
 export async function stageSketch(sketch, outDir) {
-  await fs.mkdir(outDir, { recursive: true });
   const mergedFile = path.join(outDir, `${sketch.mainFile}.cpp`);
-  const [merged, files] = await Promise.all([mergeSketch(sketch), sketchFiles(sketch)]);
-  const dirs = new Set();
-  const copies = files.map((f) => {
-    const dest = path.join(outDir, path.relative(sketch.dir, f));
-    dirs.add(path.dirname(dest));
-    return { src: f, dest };
-  });
-  await Promise.all([
-    writeIfChanged(mergedFile, merged),
-    ...[...dirs].map((d) => fs.mkdir(d, { recursive: true })),
+  const [merged, files] = await Promise.all([
+    mergeSketch(sketch),
+    sketchFiles(sketch),
+    fs.mkdir(outDir, { recursive: true }),
   ]);
-  if (copies.length) {
-    await Promise.all(copies.map(async ({ src, dest }) => writeIfChanged(dest, await fs.readFile(src))));
+  const tasks = [writeIfChanged(mergedFile, merged)];
+  for (let i = 0; i < files.length; i++) {
+    const src = files[i];
+    tasks.push(copyIfChanged(src, path.join(outDir, path.relative(sketch.dir, src))));
   }
+  await Promise.all(tasks);
   const all = (await walkFiles(outDir)).filter((f) => COMPILE.test(f) && f !== mergedFile);
   return { mergedFile, sources: [mergedFile, ...all] };
 }

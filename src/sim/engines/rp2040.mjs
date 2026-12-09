@@ -190,31 +190,34 @@ function bindI2c(lib, i2c, bus) {
  *  PIO 时间线：rp2040js 的 PIO 自带墙钟 setTimeout 循环、每步一条指令、不等分频与延时，只累加 cycles 计数。
  *  这里接管调度：每个状态机按“本条指令消耗的 cycles × CLKDIV”排到仿真时钟上，波形因此是时间真实的
  * ------------------------------------------------------------------ */
-const divisorOf = (machine) => (machine.clockDivInt || 65536) + machine.clockDivFrac / 256;
-
-function runMachine(slot, now) {
-  if (!slot.m.enabled) { slot.due = now; return; }
-  let stepped = false;
-  while (slot.due <= now) {
-    const before = slot.m.cycles;
-    slot.m.step();
-    slot.due += Math.max(1, slot.m.cycles - before) * divisorOf(slot.m);
-    stepped = true;
-  }
-  if (stepped) slot.pio.checkChangedPins();
-}
-
 function pioTimeline(mcu) {
   const slots = mcu.pio.flatMap((pio) => {
     pio.run = () => {};
     return pio.machines.map((m) => ({ pio, m, due: 0 }));
   });
+  const sLen = slots.length;
   return {
     active: () => !mcu.pio[0].stopped || !mcu.pio[1].stopped,
-    run(now) { for (let i = 0; i < slots.length; i++) runMachine(slots[i], now); },
+    run(now) {
+      for (let i = 0; i < sLen; i++) {
+        const slot = slots[i];
+        const m = slot.m;
+        if (!m.enabled) { slot.due = now; continue; }
+        if (slot.due > now) continue;
+        let stepped = false;
+        while (slot.due <= now) {
+          const before = m.cycles;
+          m.step();
+          const delta = m.cycles - before;
+          slot.due += (delta > 1 ? delta : 1) * ((m.clockDivInt || 65536) + m.clockDivFrac * 0.00390625);
+          stepped = true;
+        }
+        if (stepped) slot.pio.checkChangedPins();
+      }
+    },
     nextDue() {
       let min = Infinity;
-      for (let i = 0; i < slots.length; i++) {
+      for (let i = 0; i < sLen; i++) {
         const s = slots[i];
         if (s.m.enabled && s.due < min) min = s.due;
       }
@@ -257,6 +260,7 @@ function bootSimulator(lib, rom, firmware, ctx, fCpu) {
 function createRp2040Port({ lib, rom, firmware, ctx, onCdc, gdb, fCpu, aliases }) {
   /* 仿真主频跟随固件的 build.f_cpu：arduino-pico 默认 200 MHz，rp2040js 默认 125 MHz，不对齐则 PIO 分频、PWM 全部偏 1.6 倍 */
   const CYCLE_NS = 1e9 / fCpu;
+  const INV_CYCLE_NS = fCpu / 1e9;
   let sim = null; let cdc = null; let pio = null; let baseUs = 0; let idleUs = 0; let endNanos = 0;
   /* CPU 等待中断：直接跳到下一个闹钟、PIO 状态机或这一步的终点，三者取最近 */
   const idleNanos = (clock) => {
@@ -292,11 +296,10 @@ function createRp2040Port({ lib, rom, firmware, ctx, onCdc, gdb, fCpu, aliases }
       const { core } = rp2040;
       const pio0 = rp2040.pio[0];
       const pio1 = rp2040.pio[1];
-      const invCycleNs = 1 / CYCLE_NS;
       endNanos = (targetUs - baseUs) * 1000;
       while (clock.nanos < endNanos) {
         clock.tick(core.waiting ? idleNanos(clock) : core.executeInstruction() * CYCLE_NS);
-        if (!pio0.stopped || !pio1.stopped) pio.run(clock.nanos * invCycleNs);
+        if (!pio0.stopped || !pio1.stopped) pio.run(clock.nanos * INV_CYCLE_NS);
       }
     },
     retarget: (us) => { endNanos = Math.min(endNanos, (us - baseUs) * 1000); },

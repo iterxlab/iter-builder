@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 ./recipe 的 recipeCommand/runCommand/pool/quoteList/responseFileDigests/buildRecipeContext，./search 的 searchScope，core/fsx 的 sha256/writeFileAtomic，./progress 的 NO_UNITS；
  *          opts.cache 为 ./objcache 的全局目标文件缓存，opts.units 为 ./progress 的单元进度。
- * [OUTPUT]: 对外提供 objectPath、unitCommand、unitCommands(units, props)、unitUpToDate(props, unit)、compileUnits(units, props, opts) → {objects, commands, compiled, restored, shared}、parseDepfile、CPP_SOURCE。
+ * [OUTPUT]: 对外提供 objectPath、unitCommand、unitCommands(units, props)、unitUpToDate(props, unit)、cmdUpToDate(object, cmd)、compileUnits(units, props, opts) → {objects, commands, compiled, restored, shared}、parseDepfile、CPP_SOURCE。
  * [POS]: build 的编译单元层；按语言选配方，增量判定 = 命令指纹（含 @file 内容）+ gcc .d 依赖时间戳，并行执行；构建目录内不是最新的单元先查全局目标文件缓存（restored），
  *        未命中才编译（compiled）并入缓存；同一进程里并行的构建同时缺同一单元时只有一个编译，其余等它入缓存后复制（objcache 的 share，结局 shared，等待期间报 units.wait）；
  *        编译器子进程经 opts.slots（build 传进程唯一的 processJobLimit）限流，等领头者、查缓存、复制时不占槽；Windows 非 ASCII 项目输入输出相对 cwd，响应文件与依赖同基准解析，
@@ -271,10 +271,15 @@ async function upToDate(object, fingerprint, cwd = process.cwd(), statCache = nu
 const fingerprintTail = (digests, cwd) => [...digests.map((d) => d.join('=')), `cwd=${path.resolve(cwd ?? process.cwd())}`].join('\n');
 const fingerprintOf = (cmd, digests) => sha256(`${cmd.line}\n${fingerprintTail(digests, cmd.cwd)}`);
 
+/** 单元在构建目录里是否已是给定渲染命令 cmd 的最新产物（命令指纹 + .d 依赖时间戳）；命中时返回命令指纹，否则 null。 */
+export async function cmdUpToDate(object, cmd) {
+  const fp = fingerprintOf(cmd, await responseFileDigests([cmd.line], cmd.cwd));
+  return (await upToDate(object, fp, cmd.cwd)) ? fp : null;
+}
+
 /** 单元在构建目录里是否已是这条命令（u.includes 渲染）的最新产物：与 compileUnits 的增量判定相同（命令指纹 + .d 依赖时间戳）。 */
 export async function unitUpToDate(props, u) {
-  const cmd = unitCommand(props, u);
-  return upToDate(u.object, fingerprintOf(cmd, await responseFileDigests([cmd.line], cmd.cwd)), cmd.cwd);
+  return Boolean(await cmdUpToDate(u.object, unitCommand(props, u)));
 }
 
 /**
@@ -316,7 +321,7 @@ export async function compileUnits(units, props, opts) {
   const checkConcurrency = Math.max(opts.jobs, 32);
   await pool(units.map((u, i) => async () => {
     const cmdCwd = commands[i].cwd ?? process.cwd();
-    const ok = await upToDate(u.object, fingerprints[i], cmdCwd, statCache);
+    const ok = opts.isUpToDate?.(u, fingerprints[i]) || await upToDate(u.object, fingerprints[i], cmdCwd, statCache);
     upToDateFlags[i] = ok;
     if (ok) progress.end(u.name ?? path.basename(u.source), 'upToDate');
   }), checkConcurrency);

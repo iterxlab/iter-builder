@@ -29,19 +29,20 @@ export class I2cBus {
   /* 冲突监听：listener({address, write, devices})，devices 是应答者的 id（端点没给 id 为 null），地址头每冲突一次报一次 */
   onCollision(listener) { this.collisions.add(listener); }
 
-  start() { this.flush(); this.targets = []; }
+  start() { this.flush(); this.targets.length = 0; }
   /* An isolated downstream segment does not receive a STOP, even if the controller sends one. */
   disconnect(device) { this.targets = this.targets.filter((target) => target !== device); }
 
   connect(address, write) {
-    const targets = [];
-    for (let i = 0; i < this.endpoints.length; i++) {
-      const e = this.endpoints[i];
+    const targets = this.targets;
+    targets.length = 0;
+    const endpoints = this.endpoints;
+    for (let i = 0; i < endpoints.length; i++) {
+      const e = endpoints[i];
       if (e.address === address && (e.device.alive?.() ?? true) && (e.device.accept?.(write) ?? true)) {
         targets.push(e.device);
       }
     }
-    this.targets = targets;
     const ack = targets.length > 0;
     this.txn = this.taps.size > 0
       ? { address, write, ack, bytes: [], ...(targets.length > 1 ? { responders: targets.length } : {}) }
@@ -70,7 +71,12 @@ export class I2cBus {
     return byte;
   }
 
-  stop() { this.flush(); for (const device of this.targets) device.end?.(); this.targets = []; }
+  stop() {
+    this.flush();
+    const targets = this.targets;
+    for (let i = 0; i < targets.length; i++) targets[i].end?.();
+    targets.length = 0;
+  }
 
   flush() {
     if (!this.txn) return;

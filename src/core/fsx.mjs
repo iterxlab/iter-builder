@@ -4,7 +4,7 @@
  * [POS]: core 的文件原语；原子写、跨进程锁（记持有者 pid/主机，持有进程消失即回收并清它的解包暂存）与确定性目录遍历，被 store/build 全部复用。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, hash as cryptoHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,8 +60,10 @@ export async function touch(p) {
   return fs.utimes(p, now, now).then(() => true, (e) => { if (TOUCH_IGNORE_CODES.has(e.code)) return false; throw e; });
 }
 
+const HAS_ONE_SHOT_HASH = typeof cryptoHash === 'function';
+
 export function sha256(data) {
-  return createHash('sha256').update(data).digest('hex');
+  return HAS_ONE_SHOT_HASH ? cryptoHash('sha256', data, 'hex') : createHash('sha256').update(data).digest('hex');
 }
 
 const SMALL_HASH_BYTES = 512 * 1024;

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./directives 的 includeLookups，core/fsx 的 sha256。
- * [OUTPUT]: 对外提供 createLookups({mutable, normDir, digest}) → {facts({files, dirs, names}), digest(names, dirs, files), exact(dirs), appendInvariant({files, prefix, appended})}，以及 forcedIncludes(argv)。
+ * [OUTPUT]: 对外提供 createLookups({mutable, normDir, digest, digestResolved?, sharedVerdicts?, listDirFn?}) → {facts({files, dirs, names}), digest(names, dirs, files), exact(dirs), appendInvariant({files, prefix, appended})}，以及 forcedIncludes(argv)、hasNamesMemo(sum)、primeNamesMemo(sum, bytes)。
  *          appendInvariant：完整结束的一次编译在 include 集末尾再追加目录时每次查找结果是否都不变（sketch 提前编译的依据，见 build/early）。
  * [POS]: build 的 include 解析事实：一个编译单元 / 一次发现预处理的结果对“可变 include 目录列表”（Arduino 的 {includes}：本项目发现的全部库目录）
  *        的依赖只经由头文件查找。查找名 = 打开过的每个文件里字面写出的 #include / #include_next / #import / __has_include 操作数（死分支里的也算）
@@ -23,6 +23,14 @@ const fold = (p) => (isWin ? p.toLowerCase() : p);
  * 记忆前核对读到的字节就是这个摘要（读的瞬间文件被改了就不记、返回 null，调用方退回精确匹配） */
 const namesMemo = new Map();
 const namesPending = new Map();
+
+/** 检查内容摘要是否已缓存查找名（供 objcache 单遍读盘预热使用）。 */
+export const hasNamesMemo = (sum) => namesMemo.has(sum);
+
+/** 由调用方已读取且算出摘要的字节直接写入查找名记忆（避免 store 阶段二次 readFile + sha256）。 */
+export function primeNamesMemo(sum, bytes) {
+  if (!namesMemo.has(sum)) namesMemo.set(sum, includeLookups(bytes.toString('utf8')));
+}
 
 async function scanned(file, digest, memo, pending, scan) {
   const sum = await digest(file);
@@ -124,7 +132,8 @@ export function forcedIncludes(argv) {
  *   mutable：不在平台/工具/库存储版本目录里的路径（内容可能变）；normDir：目录的规范化写法（构建目录、sketch 目录换占位符），进事实；
  *   digest：文件内容摘要（sha256 hex，读不到为 null），查找名按它记忆。
  */
-export function createLookups({ mutable: isMutable, normDir, digest: contentDigest, digestResolved = null, sharedVerdicts = null }) {
+export function createLookups({ mutable: isMutable, normDir, digest: contentDigest, digestResolved = null, sharedVerdicts = null, listDirFn = null }) {
+  const walkDir = listDirFn ?? listDir;
   /* 可变与否按路径记忆（判断要和每个不可变根做路径比较；核对条目时对数百个包含者所在目录反复问） */
   const verdicts = sharedVerdicts ?? new Map();
   const mutable = (p) => {
@@ -144,7 +153,7 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
     const isMut = mutable(path.resolve(dir));
     const target = isMut ? local : fixedListings;
     const resolvedTarget = isMut ? localResolved : fixedListingsResolved;
-    const p = listDir(dir).then((set) => { resolvedTarget.set(dir, set); return set; });
+    const p = walkDir(dir).then((set) => { resolvedTarget.set(dir, set); return set; });
     target.set(dir, p);
     return p;
   };

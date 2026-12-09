@@ -168,10 +168,10 @@ export class McuPort {
   /* 同上，但边沿时刻由引擎给出：波形是确定的、只是到达主机的批次有延迟时用理想时刻 */
   driverAt(pin, out, pull, us) {
     const r = this.record(pin);
-    const changed = r.out !== out || r.pull !== pull;
+    if (r.out === out && r.pull === pull) return;
     r.out = out; r.pull = pull;
     this.settle(pin, r, us);
-    if (changed && r.watchers.length) {
+    if (r.watchers.length) {
       for (let i = 0; i < r.watchers.length; i++) r.watchers[i](us);
     }
   }
@@ -339,16 +339,23 @@ export class McuPort {
   }
 
   fireDue() {
+    const timers = this.timers;
+    if (timers.length === 0) return;
+    let nowLimit = this.nowUs() + TIME_EPSILON_US;
+    const head = timers[0];
+    if (!head.done && head.due > nowLimit) return;
     for (;;) {
-      const top = heapPeek(this.timers);
-      if (!top || top.due > this.nowUs() + TIME_EPSILON_US) break;
+      const top = heapPeek(timers);
+      if (!top || top.due > nowLimit) break;
       // 失败后同刻观测仍完成；本时刻下一步输入以及更晚的刺激都不执行。
       if (this.stopped && (top.phase !== PHASE.observe || top.due > this.stopped.stoppedAtUs + TIME_EPSILON_US)) break;
-      heapPop(this.timers);
+      heapPop(timers);
       top.done = true;
       const fn = top.fn;
       top.fn = null;
       fn();
+      if (timers.length === 0) break;
+      nowLimit = this.nowUs() + TIME_EPSILON_US;
     }
   }
 
@@ -421,25 +428,37 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export async function runPort({ port, durationUs, signal, realtime = false, before, step }) {
   const wallStart = performance.now();
   let yieldedAt = wallStart;
-  while (durationUs - port.nowUs() > TIME_EPSILON_US && !signal?.aborted && !port.stopped) {
-    before?.();
-    if (signal?.aborted || port.stopped) break;
+  const hasBefore = typeof before === 'function';
+  const observeAcross = Boolean(port.hw.observeAcross);
+  let clockPoll = 0;
+  while (!signal?.aborted && !port.stopped) {
+    let now = port.nowUs();
+    if (durationUs - now <= TIME_EPSILON_US) break;
+    if (hasBefore) {
+      before();
+      if (signal?.aborted || port.stopped) break;
+      now = port.nowUs();
+    }
     /* 只有 CPU 在执行、或按墙钟配速（运行中注入在下一片边界生效，片长就是注入的时间分辨率）时才切片 */
     const sliced = realtime || port.executing();
     /* 上电且引擎自己补读观测（hw.observeAcross：step 在醒着与深睡时都按各自时刻补读越过的观测）时观测不截断这一步：只有输入阶段的定时器、时间片边界与终点决定一步跑到哪 */
-    const due = port.powered && port.hw.observeAcross ? port.nextInputDueUs() : port.nextDueUs();
-    const reach = Math.min(durationUs, due, sliced ? port.nowUs() + SLICE_US : Infinity);
-    const target = Number.isFinite(reach) ? reach : port.nowUs() + SLICE_US;
-    if (target - port.nowUs() > TIME_EPSILON_US) {
+    const due = port.powered && observeAcross ? port.nextInputDueUs() : port.nextDueUs();
+    const reach = Math.min(durationUs, due, sliced ? now + SLICE_US : Infinity);
+    const target = Number.isFinite(reach) ? reach : now + SLICE_US;
+    const span = target - now;
+    if (span > TIME_EPSILON_US) {
       if (port.powered) step(target); else port.idleTo(target);
     }
     port.fireDue();
-    const nowWall = performance.now();
     if (realtime) {
+      const nowWall = performance.now();
       const lead = port.nowUs() / 1000 - (nowWall - wallStart);
       if (lead > YIELD_MS) { await sleep(lead); yieldedAt = performance.now(); continue; }
+      if (nowWall - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
+    } else if (span >= SLICE_US - 1 || (++clockPoll & 15) === 0) {
+      const nowWall = performance.now();
+      if (nowWall - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
     }
-    if (nowWall - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
   }
   port.fireDue();
   return port.stopped;

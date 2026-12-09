@@ -819,7 +819,13 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
     await probe.settle();
     signal?.removeEventListener('abort', stop);
   }
-  const cacheText = JSON.stringify({ version: CACHE_VERSION, keys: next, sources: memo.next, includes });
+  const sortedObject = (obj) => {
+    const out = {};
+    const ks = Object.keys(obj).sort();
+    for (let i = 0; i < ks.length; i++) out[ks[i]] = obj[ks[i]];
+    return out;
+  };
+  const cacheText = JSON.stringify({ version: CACHE_VERSION, keys: sortedObject(next), sources: sortedObject(memo.next), includes });
   if (cacheText !== rawSaved) {
     await writeFileAtomic(cacheFile, cacheText).catch((e) => { throw fail('BUILD_DIR_UNWRITABLE', String(e.message)); });
   }

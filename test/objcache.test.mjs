@@ -220,6 +220,13 @@ test('an object that embeds the build directory is only reused in the same build
 test('scanContext: ASCII paths are found regardless of separators and case', () => {
   const bytes = Buffer.from('xx\0C:/Users/Me/Build/sketch/a.cpp\0D:\\Work\0', 'latin1');
   assert.deepEqual(scanContext(bytes, { build: ['c:\\users\\me\\build'], sketch: ['/elsewhere'], cwd: ['D:/work'] }), { build: 'c:\\users\\me\\build', cwd: 'D:/work' });
+  /* 覆盖全部 SIMD 锚点分级（多字节精确段 / 单精确字节+邻字节 / 全字母斜杠 / 单字节 / 起止边界与近似误匹配） */
+  assert.deepEqual(scanContext(Buffer.from('123456/build', 'latin1'), { build: ['123456\\BUILD'] }), { build: '123456\\BUILD' }, 'Tier 1 exact multi-byte at start');
+  assert.deepEqual(scanContext(Buffer.from('xx/abc/def/ghi', 'latin1'), { build: ['\\ABC\\DEF\\GHI'] }), { build: '\\ABC\\DEF\\GHI' }, 'Tier 3 letter/slash at end');
+  assert.deepEqual(scanContext(Buffer.from('xx/abc/def/ghj', 'latin1'), { build: ['\\ABC\\DEF\\GHI'] }), {}, 'Tier 3 near-miss does not match');
+  assert.deepEqual(scanContext(Buffer.from('Z', 'latin1'), { build: ['z'] }), { build: 'z' }, '1-byte case-insensitive match');
+  assert.deepEqual(scanContext(Buffer.from(':', 'latin1'), { build: [':'] }), { build: ':' }, '1-byte exact match');
+  assert.deepEqual(scanContext(Buffer.from('C:/a', 'latin1'), { build: ['c:\\a'] }), { build: 'c:\\a' }, 'Tier 2 exact-byte + slash at boundary');
 });
 
 test('scanContext: a non-ASCII path is found in UTF-8, in the ANSI code page (GBK) and as ?, and only then counts as embedded', () => {

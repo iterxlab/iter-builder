@@ -23,6 +23,8 @@ export function libraryRoots(board, userRoots = []) {
   return roots;
 }
 
+const flatSourcesMap = new WeakMap();
+
 async function parseLibrary(dir, root, folder = path.basename(dir)) {
   const propsFile = path.join(dir, 'library.properties');
   const propsText = await fs.readFile(propsFile, 'utf8').catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
@@ -31,25 +33,42 @@ async function parseLibrary(dir, root, folder = path.basename(dir)) {
   let recursive = false;
   let srcDir = dir;
   let srcEntries = null;
+  let flatSources = null;
   if (props.size > 0) {
     const candidate = path.join(dir, 'src');
-    const entries = await fs.readdir(candidate).catch(() => null);
+    const entries = await fs.readdir(candidate, { withFileTypes: true }).catch(() => null);
     if (entries !== null) {
       recursive = true;
       srcDir = candidate;
-      srcEntries = entries;
+      srcEntries = [];
+      let flat = true;
+      const srcs = [];
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        const name = e.name;
+        srcEntries.push(name);
+        if (name.charCodeAt(0) === 46) continue;
+        if (e.isDirectory() || e.isSymbolicLink()) flat = false;
+        else if (SRC.test(name)) srcs.push(name);
+      }
+      if (flat) {
+        srcs.sort();
+        flatSources = srcs.map((name) => path.join(candidate, name));
+      }
     }
   }
   const rawEntries = srcEntries ?? (await fs.readdir(srcDir).catch(() => []));
   const headers = rawEntries.filter((f) => HDR.test(f));
   if (!headers.length && !hasPropsFile) return null;
   const archs = (props.get('architectures') ?? '*').split(',').map((s) => s.trim()).filter(Boolean);
-  return {
+  const lib = {
     name: props.get('name') ?? folder, version: props.get('version') ?? '', dir, dirName: folder, srcDir, recursive,
     headers, archs, priority: root.priority, location: root.location,
     precompiled: props.get('precompiled') ?? '', ldflags: props.get('ldflags') ?? '',
     dotALinkage: props.get('dot_a_linkage') === 'true',
   };
+  if (flatSources !== null) flatSourcesMap.set(lib, flatSources);
+  return lib;
 }
 
 async function rootEntries(root) {
@@ -127,7 +146,10 @@ export function createResolver(libs, arch) {
 
 /** 库的编译单元与 include 目录。 */
 export async function librarySources(lib) {
-  if (lib.recursive) return { sources: (await walkFiles(lib.srcDir)).filter((f) => SRC.test(f)), includes: [lib.srcDir] };
+  if (lib.recursive) {
+    const cached = flatSourcesMap.get(lib);
+    return { sources: cached ? cached.slice() : (await walkFiles(lib.srcDir)).filter((f) => SRC.test(f)), includes: [lib.srcDir] };
+  }
   const [rootFiles, utilFiles] = await Promise.all([
     walkFiles(lib.dir, { recursive: false }),
     walkFiles(path.join(lib.dir, 'utility')),
