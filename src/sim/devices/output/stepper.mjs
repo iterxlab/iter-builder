@@ -108,23 +108,28 @@ export const stepperDriver = {
     const standby = () => cachedTable === 0;
     const microsteps = () => (cachedTable === undefined || cachedTable === 0 ? null : cachedTable);
     const controlsReady = () => on && !active('en', hasEn, enableOff) && !active('sleep', hasSleep, chip.sleepOn) && !resetHeld();
-    const enabled = () => controlsReady() && !standby();
-    const direction = () => (io.level('dir') === chip.forwardDir ? 'forward' : 'reverse');
+    let ready = controlsReady();
+    let dirStep = io.level('dir') === chip.forwardDir ? 1 : -1;
+    const refreshReady = () => { ready = controlsReady(); };
+    const enabled = () => ready && !standby();
+    const direction = () => (dirStep === 1 ? 'forward' : 'reverse');
 
     let high = io.level('step') === 1;
     io.onPin('step', (level, us) => {
       const was = high; high = level === 1;
       meter.edge(high ? 1 : 0, us);
-      if (!high || was || !controlsReady()) return;
+      if (!high || was || !ready) return;
       const resolution = cachedTable;
       if (resolution === undefined || resolution === 0) return;
-      position += io.level('dir') === chip.forwardDir ? 1 : -1;
+      position += dirStep;
       steps++;
       lastStepUs = us;
       io.mark();
     });
-    if (io.has('reset') && chip.resetOn !== null) io.onPin('reset', () => { if (resetHeld()) { position = 0; io.mark(); } });
-    for (const key of ['dir', 'en', 'sleep']) if (io.has(key)) io.onPin(key, () => io.mark());
+    if (hasReset && chip.resetOn !== null) io.onPin('reset', () => { refreshReady(); if (resetHeld()) { position = 0; io.mark(); } });
+    io.onPin('dir', (level) => { dirStep = level === chip.forwardDir ? 1 : -1; io.mark(); });
+    if (hasEn) io.onPin('en', () => { refreshReady(); io.mark(); });
+    if (hasSleep) io.onPin('sleep', () => { refreshReady(); io.mark(); });
     for (const key of MODE_PINS) if (io.has(key)) io.onPin(key, () => { refreshMode(); io.mark(); });
 
     const state = () => {
@@ -152,6 +157,8 @@ export const stepperDriver = {
         /* 断电：译码器回到上电初始态，计数从这次上电重新起算（位置是“本次上电以来的微步”，不是机械角度） */
         if (!power) { position = 0; meter.reset(); }
         high = io.level('step') === 1;
+        dirStep = io.level('dir') === chip.forwardDir ? 1 : -1;
+        refreshReady();
         io.mark();
       },
     };

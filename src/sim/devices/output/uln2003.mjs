@@ -75,7 +75,7 @@ export const uln2003Stepper = {
     /* 转子可能的位置 [lo, hi]（拍，绝对）；ref 是位置 0 对应的磁场拍号，null = 还没有确定跟上的磁场 */
     let lo = 0; let hi = 0; let ref = null;
     /* 自上一个确定位置以来磁场走过的路径（绝对拍位置）与各组合保持时长；ambiguous = 路径里出现过 180° */
-    let path = []; let ambiguous = false;
+    const path = []; let ambiguous = false;
     /* 当前组合：磁场绝对位置（没有磁场为 null）、开始时刻、是否已确定跟上 */
     let current = null; let confirmTimer = null;
     let lastDir = 0; let direction = null; let steps = 0; let lastStepUs = null; let unmodeled = 0; let pending = null; let published = null;
@@ -102,13 +102,18 @@ export const uln2003Stepper = {
     };
     /* 组合确定跟上：转子从可能范围的任一处按最短路径收敛 */
     const confirm = (at) => {
-      const [low, high] = span();
-      const wasCertain = certain(); const from = lo;
+      let low = lo; let high = hi;
+      for (let i = 0; i < path.length; i++) {
+        const pat = path[i].at;
+        if (pat < low) low = pat;
+        if (pat > high) high = pat;
+      }
+      const wasCertain = lo === hi; const from = lo;
       if (!ambiguous && at - low < REVERSE && high - at < REVERSE) {
         lo = at; hi = at;
         if (wasCertain && at !== from) {
           const d = at - from;
-          steps += Math.abs(d); lastDir = Math.sign(d); direction = d > 0 ? 'forward' : 'reverse';
+          steps += d < 0 ? -d : d; lastDir = d > 0 ? 1 : -1; direction = d > 0 ? 'forward' : 'reverse';
           lastStepUs = current.since; meter.edge(1, current.since);
         } else lastDir = 0;
       } else {
@@ -118,7 +123,7 @@ export const uln2003Stepper = {
         lastDir = 0;
         if (wasCertain) becomeUncertain(ambiguous ? 'field reversed by 180 degrees: the rotor direction depends on inertia and load' : 'the field ran 180 degrees or more ahead of where the rotor could be');
       }
-      path = []; ambiguous = false; io.mark();
+      path.length = 0; ambiguous = false; io.mark();
     };
     /* 当前组合满 needUs 即确定跟上（同一磁场延续时按剩余时长重排） */
     const arm = (pattern) => {
@@ -134,7 +139,11 @@ export const uln2003Stepper = {
     const evaluate = () => {
       pending = null;
       const us = io.nowUs();
-      const field = coilAngle(coils());
+      const mask = on
+        ? ((io.level('in1') === 1 ? 8 : 0) | (io.level('in2') === 1 ? 4 : 0) | (io.level('in3') === 1 ? 2 : 0) | (io.level('in4') === 1 ? 1 : 0))
+        : 0;
+      const a = COIL_ANGLE[mask];
+      const field = a < 0 ? null : a;
       const previous = current;
       /* 线圈组合变了但磁场方向没变（如单相 ↔ 三相）：同一个磁场，保持时长接着算 */
       if (previous && field !== null && previous.field === field) return;
@@ -143,10 +152,10 @@ export const uln2003Stepper = {
         current = { at: null, field: null, since: us, confirmed: true };
         /* 无转矩：转子停在已知位置与路径之间某处 */
         if (path.length) {
-          const wasCertain = certain();
+          const wasCertain = lo === hi;
           [lo, hi] = span();
           if (wasCertain && lo !== hi) becomeUncertain('the coils were switched off before the datasheet guarantees the rotor followed the last patterns');
-          path = []; ambiguous = false;
+          path.length = 0; ambiguous = false;
         }
         lastDir = 0; io.mark();
         return;
@@ -159,13 +168,21 @@ export const uln2003Stepper = {
       /* 磁场的绝对位置沿路径累计（从上一个磁场走最短路径）；从无磁场开始时取离可能范围中点最近的那个 */
       const base = previous && previous.at !== null ? previous.at : Math.round((lo + hi) / 2);
       const d = delta(mod(base + ref), field);
-      if (Math.abs(d) === REVERSE) ambiguous = true;
+      if (d === REVERSE || d === -REVERSE) ambiguous = true;
       const at = base + d;
       /* 牵出频率只用于运行中的下一拍：位置确定、上一拍确定跟上且有方向，这一拍与它同方向、不超过一个整步（2 拍），路径上的中间态都落在两者之间；
          其余（从静止、换向、跳拍、位置不确定）用牵入频率 */
       const stepTo = at - lo;
-      const between = path.every((p) => Math.min(lo, at) <= p.at && p.at <= Math.max(lo, at));
-      const running = certain() && lastDir !== 0 && Math.sign(stepTo) === lastDir && Math.abs(stepTo) <= 2 && between && !ambiguous;
+      let between = true;
+      if (path.length) {
+        const bLo = lo < at ? lo : at;
+        const bHi = lo > at ? lo : at;
+        for (let i = 0; i < path.length; i++) {
+          const pat = path[i].at;
+          if (pat < bLo || pat > bHi) { between = false; break; }
+        }
+      }
+      const running = lo === hi && lastDir !== 0 && (stepTo > 0 ? 1 : stepTo < 0 ? -1 : 0) === lastDir && (stepTo < 0 ? -stepTo : stepTo) <= 2 && between && !ambiguous;
       const needUs = running ? pullOutUs : pullInUs;
       current = { at, field, since: us, confirmed: false, needUs };
       arm(current);

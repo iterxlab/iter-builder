@@ -200,7 +200,20 @@ function compileTable(name, chip) {
     if (!OUTPUTS[row.out]) throw new Error(`h-bridge ${name}: unknown output "${row.out}"`);
     return { index: terms.map(([key]) => roles.indexOf(key)), value: terms.map(([, v]) => v), out: row.out };
   });
-  return { roles, rows };
+  const lut = new Array(1 << roles.length);
+  for (let mask = 0; mask < lut.length; mask++) {
+    let winner = 'coast';
+    for (let r = 0; r < rows.length; r++) {
+      const row = rows[r];
+      const idx = row.index;
+      const val = row.value;
+      let match = true;
+      for (let k = 0; k < idx.length; k++) if (((mask >> idx[k]) & 1) !== val[k]) { match = false; break; }
+      if (match) { winner = row.out; break; }
+    }
+    lut[mask] = winner;
+  }
+  return { roles, rows, lut };
 }
 const COMPILED = Object.fromEntries(Object.entries(H_BRIDGE_CHIPS).map(([name, chip]) => [name, compileTable(name, chip)]));
 const DRIVING = new Set(['forward', 'reverse']);
@@ -255,11 +268,19 @@ export const hBridge = {
     const used = wiredChannels(io, chip);
     let powered = true; let published = null;
     const { tied } = io.params;
-    const { roles: chipRoles, rows } = COMPILED[io.params.chip];
-    /* 每一路：预计算各角色是否接 MCU 引脚与固定电平，以及输出引脚序号；边沿路径零查找、零分配 */
+    const { roles: chipRoles, rows, lut } = COMPILED[io.params.chip];
+    /* 每一路：预计算各角色是否接 MCU 引脚与固定电平，以及输出引脚序号；全部电平为 0/1 时 O(1) 查 lut，悬空才退回逐行匹配 */
     const evaluate = (ch) => {
       const { pins, wired, fixed, levels } = ch;
-      for (let i = 0; i < pins.length; i++) levels[i] = wired[i] ? io.level(pins[i]) : fixed[i];
+      let mask = 0;
+      let allBinary = true;
+      for (let i = 0; i < pins.length; i++) {
+        const lv = wired[i] ? io.level(pins[i]) : fixed[i];
+        levels[i] = lv;
+        if (lv === 0 || lv === 1) mask |= lv << i;
+        else allBinary = false;
+      }
+      if (allBinary) return lut[mask];
       for (let r = 0; r < rows.length; r++) {
         const row = rows[r];
         const idx = row.index;
