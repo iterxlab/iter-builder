@@ -28,8 +28,16 @@ export function i2cFor(port, sda, scl) {
  *   外设带 next()（下一个要移出的字节，undefined = 不驱动；{value, hiz} 的 hiz 位高阻）且接了 miso 时，MISO 按位驱动到它的脚上，片选释放时放开。
  * 没有声明时钟相位的外设照旧：上升沿采样 MOSI（模式 0 与模式 3 共用），不驱动 MISO（字节层的应答到不了位翻转的固件）。
  * 满 8 位交给外设的 byte(mosi, null)；seen 的 MISO 是外设自己 miso 脚在采样边沿的电平（没接或悬空为 null）。 */
+const BIT_STATE = Symbol('spiBitstream');
+
+function resetBitState(s) {
+  s.bits = 0; s.mosi = 0; s.miso = 0; s.misoKnown = true;
+  s.outValid = false; s.outValue = 0; s.outHiz = 0; s.outBit = 0;
+  s.driving = false; s.cpol = null; s.cpha = null; s.lead = false;
+  return s;
+}
+
 function attachBitstream(port, bus, sck) {
-  const state = new Map();
   const fresh = () => ({ bits: 0, mosi: 0, miso: 0, misoKnown: true, outValid: false, outValue: 0, outHiz: 0, outBit: 0, driving: false, cpol: null, cpha: null, lead: false });
   const resolveCpha = (clock, cpol) => (clock.cpha === 'cpol' ? cpol : clock.cpha === 'inv-cpol' ? 1 - cpol : clock.cpha);
   const drive = (peer, s, level) => { s.driving = level !== null; peer.bits.drive(level); };
@@ -59,11 +67,11 @@ function attachBitstream(port, bus, sck) {
   };
   bus.bitstream = {
     select(peer, on) {
-      const was = state.get(peer);
-      const s = fresh();
-      state.set(peer, s);
+      const existing = peer[BIT_STATE];
+      const wasDriving = existing ? existing.driving : false;
+      const s = existing ? resetBitState(existing) : (peer[BIT_STATE] = fresh());
       /* 片选释放：输出高阻 */
-      if (!on) { if (was?.driving) drive(peer, s, null); return; }
+      if (!on) { if (wasDriving) drive(peer, s, null); return; }
       const clock = peer.bits.clock;
       if (!clock) return;
       s.cpol = clock.cpol === 'auto' ? (port.level(sck) === 1 ? 1 : 0) : clock.cpol;
@@ -78,8 +86,7 @@ function attachBitstream(port, bus, sck) {
     for (let i = 0; i < peers.length; i++) {
       const peer = peers[i];
       if (!peer.selected()) continue;
-      let s = state.get(peer);
-      if (!s) { s = fresh(); state.set(peer, s); }
+      const s = peer[BIT_STATE] ?? (peer[BIT_STATE] = fresh());
       const clock = peer.bits.clock;
       if (!clock) { if (level === 1) sample(peer, s); continue; }
       /* 没有片选的外设：第一个边沿之前的电平就是空闲电平 */

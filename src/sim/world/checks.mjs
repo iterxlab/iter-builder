@@ -132,28 +132,69 @@ const readPath = (root, path) => {
  * 点值断言、时间窗断言与探针都经同一个读取器，所以“主题还没出现”在任何断言形态下都是同一个事实。没有 absent 声明的设备与原来逐级读取相同。
  */
 export function statePathReader(observations = []) {
-  const maps = new Map(observations.filter((o) => Object.hasOwn(o, 'absent')).map((o) => [o.path, o.absent]));
+  const maps = new Map();
+  for (let i = 0; i < observations.length; i++) {
+    const o = observations[i];
+    if (Object.hasOwn(o, 'absent')) maps.set(o.path, o.absent);
+  }
   if (!maps.size) return readPath;
-  return (root, path) => {
+  const compiled = new Map();
+  const compile = (path) => {
+    let fn = compiled.get(path);
+    if (fn) return fn;
     const keys = path.split('.');
-    let value = root; let defaulted = false;
-    for (let i = 0; i < keys.length; i++) {
-      if (defaulted && value === null) return null;
-      const container = keys.slice(0, i).join('.');
-      if (maps.has(container) && value && typeof value === 'object' && !Object.hasOwn(value, keys[i])) {
-        value = structuredClone(maps.get(container)); defaulted = true; continue;
-      }
-      value = value?.[keys[i]];
+    const len = keys.length;
+    const absents = new Array(len);
+    let hasAny = false;
+    let prefix = '';
+    for (let i = 0; i < len; i++) {
+      if (maps.has(prefix)) { absents[i] = maps.get(prefix); hasAny = true; }
+      else absents[i] = undefined;
+      prefix = i === 0 ? keys[0] : `${prefix}.${keys[i]}`;
     }
-    return value;
+    if (!hasAny) {
+      fn = compilePath(path);
+    } else {
+      fn = (root) => {
+        let value = root; let defaulted = false;
+        for (let i = 0; i < len; i++) {
+          if (defaulted && value === null) return null;
+          const absent = absents[i];
+          const key = keys[i];
+          if (absent !== undefined && value && typeof value === 'object' && !Object.hasOwn(value, key)) {
+            value = cloneValue(absent); defaulted = true; continue;
+          }
+          value = value?.[key];
+        }
+        return value;
+      };
+    }
+    compiled.set(path, fn);
+    return fn;
   };
+  const reader = (root, path) => compile(path)(root);
+  reader.compile = compile;
+  return reader;
 }
 
-const entriesOf = (expect) => Object.entries(OPERATORS).filter(([name]) => expect[name] !== undefined);
+const entriesOf = (expect) => {
+  const out = [];
+  for (let i = 0; i < OPERATOR_NAMES.length; i++) {
+    const name = OPERATOR_NAMES[i];
+    if (expect[name] !== undefined) out.push([name, OPERATORS[name]]);
+  }
+  return out;
+};
 
 function judge(expect, actual) {
-  const entries = entriesOf(expect);
-  return entries.length > 0 && entries.every(([name, test]) => test(actual, expect[name]));
+  let count = 0;
+  for (let i = 0; i < OPERATOR_NAMES.length; i++) {
+    const name = OPERATOR_NAMES[i];
+    if (expect[name] === undefined) continue;
+    count++;
+    if (!OPERATORS[name](actual, expect[name])) return false;
+  }
+  return count > 0;
 }
 
 /* 目标回显：设备断言 {device}，引脚断言 {pin}（按调用方写的名字） */
@@ -214,14 +255,15 @@ function compileJudge(expect) {
 export function windowCheck(expect, read = readPath) {
   if (expect.mode === 'changes') return changesCheck(expect, read);
   const mode = MODES[expect.mode];
-  const get = read === readPath ? compilePath(expect.path) : (state) => read(state, expect.path);
+  const get = read === readPath ? compilePath(expect.path) : (read.compile ? read.compile(expect.path) : (state) => read(state, expect.path));
   const test = compileJudge(expect);
   let samples = 0; let last = null; let first = null;
   return {
     sample(state, us) {
       samples++;
+      if (first) return;
       last = get(state);
-      if (!first && mode.decisive(test(last))) first = { us, actual: last };
+      if (mode.decisive(test(last))) first = { us, actual: last };
     },
     result(reached) {
       if (first) return { ...echo(expect), ok: mode.decided, actual: first.actual, firstAt: first.us, samples };
@@ -235,7 +277,7 @@ export function windowCheck(expect, read = readPath) {
  * 结果的 actual 是 {changes, intervals}（毫秒，合并后），另带 values（每次变化后的值，最多 CHANGE_VALUES_MAX 个，供回执对照） */
 const CHANGE_VALUES_MAX = 64;
 function changesCheck(expect, read) {
-  const get = read === readPath ? compilePath(expect.path) : (state) => read(state, expect.path);
+  const get = read === readPath ? compilePath(expect.path) : (read.compile ? read.compile(expect.path) : (state) => read(state, expect.path));
   let samples = 0; let started = false; let last; const times = []; const values = [];
   return {
     sample(state, us) {
@@ -275,7 +317,7 @@ function probeEcho(probe) {
  * complete = 仿真走到了探针的最后一个时刻。值是采样那一刻的深拷贝，之后状态再变也不影响已记下的值。
  */
 export function probeRecorder(probe, read = readPath) {
-  const get = read === readPath ? compilePath(probe.path) : (state) => read(state, probe.path);
+  const get = read === readPath ? compilePath(probe.path) : (read.compile ? read.compile(probe.path) : (state) => read(state, probe.path));
   const values = [];
   return {
     sample(state, us) { values.push({ us, value: cloneValue(get(state) ?? null) }); },

@@ -60,37 +60,40 @@ export function preprocessorSkeleton(text, { macroSafe = true } = {}) {
     return j;
   };
   const kept = [];
-  let line = []; let directive = false; let first = true;
+  const line = []; let directive = false; let first = true;
   const endLine = () => {
     if (directive) {
       const d = line.join('').replace(/\s+/g, ' ').trim();
       if (!LINE_MARKER.test(d)) kept.push(d);
+      line.length = 0; directive = false;
     }
-    line = []; directive = false; first = true;
+    first = true;
   };
   const emit = (s) => { if (directive) line.push(s); };
-  /* 普通字符串 / 字符字面量：到未转义的同种引号为止；行尾仍未闭合（#error don't、#if 0 块里的撇号）就止于行尾 */
-  /* 不在指令里时内容不进骨架，只找结尾（SDK 头文件里的大量字符串逐字拼接是扫描的主要开销） */
+  /* 不在指令里时跳过字符串 / 字符字面量，直接返回结束下标（零元组/字符串分配） */
+  const skipQuoted = (qCode, start) => {
+    let j = start;
+    if (j < n && text.charCodeAt(j) === 92) j = skip(j);
+    while (j < n) {
+      const cc = text.charCodeAt(j);
+      if (cc === 10 || (cc === 13 && text.charCodeAt(j + 1) === 10)) break;
+      if (cc === 92) {
+        const k = skip(j + 1);
+        if (k >= n || eol(k)) { j = k; continue; }
+        j = k + 1;
+        if (j < n && text.charCodeAt(j) === 92) j = skip(j);
+        continue;
+      }
+      j++;
+      if (j < n && text.charCodeAt(j) === 92) j = skip(j);
+      if (cc === qCode) break;
+    }
+    return j;
+  };
+  /* 指令内的普通字符串 / 字符字面量：到未转义的同种引号为止；行尾仍未闭合（#error don't、#if 0 块里的撇号）就止于行尾 */
   const quoted = (qCode, start) => {
     let j = start;
     if (j < n && text.charCodeAt(j) === 92) j = skip(j);
-    if (!directive) {
-      while (j < n) {
-        const cc = text.charCodeAt(j);
-        if (cc === 10 || (cc === 13 && text.charCodeAt(j + 1) === 10)) break;
-        if (cc === 92) {
-          const k = skip(j + 1);
-          if (k >= n || eol(k)) { j = k; continue; }
-          j = k + 1;
-          if (j < n && text.charCodeAt(j) === 92) j = skip(j);
-          continue;
-        }
-        j++;
-        if (j < n && text.charCodeAt(j) === 92) j = skip(j);
-        if (cc === qCode) break;
-      }
-      return ['', j];
-    }
     let out = String.fromCharCode(qCode);
     let segStart = j;
     while (j < n) {
@@ -117,6 +120,11 @@ export function preprocessorSkeleton(text, { macroSafe = true } = {}) {
       }
     }
     return [out, j];
+  };
+  const isDotNumber = (pos) => {
+    const n1 = text.charCodeAt(pos + 1) === 92 ? skip(pos + 1) : pos + 1;
+    const c2 = text.charCodeAt(n1);
+    return c2 >= 48 && c2 <= 57;
   };
   let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
   while (i < n) {
@@ -214,16 +222,26 @@ export function preprocessorSkeleton(text, { macroSafe = true } = {}) {
           first = false; i = end; continue;
         }
         if (STR_PREFIX.has(word)) {
-          const [lit, k] = quoted(34, j + 1);
-          if (directive) line.push(word + lit);
-          first = false; i = k; continue;
+          if (directive) {
+            const [lit, k] = quoted(34, j + 1);
+            line.push(word + lit);
+            i = k;
+          } else {
+            i = skipQuoted(34, j + 1);
+          }
+          first = false; continue;
         }
       } else if (nextCh === 39 && len <= 2) {
         const word = id ?? text.slice(i, j);
         if (STR_PREFIX.has(word)) {
-          const [lit, k] = quoted(39, j + 1);
-          if (directive) line.push(word + lit);
-          first = false; i = k; continue;
+          if (directive) {
+            const [lit, k] = quoted(39, j + 1);
+            line.push(word + lit);
+            i = k;
+          } else {
+            i = skipQuoted(39, j + 1);
+          }
+          first = false; continue;
         }
       }
       if (macroSafe && cc === 95 && (len === 7 || len === 8 || len === 11)) {
@@ -235,15 +253,31 @@ export function preprocessorSkeleton(text, { macroSafe = true } = {}) {
       }
       first = false; i = j; continue;
     }
-    if ((cc >= 48 && cc <= 57) || (cc === 46 && (() => { const n1 = text.charCodeAt(i + 1) === 92 ? skip(i + 1) : i + 1; const c2 = text.charCodeAt(n1); return c2 >= 48 && c2 <= 57; })())) { // pp-number：1'000、1e+5、0x1p-3
+    if ((cc >= 48 && cc <= 57) || (cc === 46 && isDotNumber(i))) { // pp-number：1'000、1e+5、0x1p-3
       let j = i;
-      let num = directive ? '' : null;
+      if (!directive) {
+        while (j < n) {
+          let d = text.charCodeAt(j);
+          if (d === 92) {
+            const s = skip(j);
+            if (s !== j) { j = s; if (j >= n) break; d = text.charCodeAt(j); }
+          }
+          const k = text.charCodeAt(j + 1) === 92 ? skip(j + 1) : j + 1;
+          const dk = text.charCodeAt(k);
+          if ((d === 101 || d === 69 || d === 112 || d === 80) && (dk === 43 || dk === 45)) { j = k + 1; continue; }
+          if (d === 39 && k < n && isIdentPart(dk)) { j = k; continue; }
+          if (!(isIdentPart(d) || d === 46)) break;
+          j = k;
+        }
+        first = false; i = j; continue;
+      }
+      let num = '';
       let segStart = i;
       while (j < n) {
         if (text.charCodeAt(j) === 92) {
           const s = skip(j);
           if (s !== j) {
-            if (directive && j > segStart) num += text.slice(segStart, j);
+            if (j > segStart) num += text.slice(segStart, j);
             j = s; segStart = j;
           }
         }
@@ -252,36 +286,39 @@ export function preprocessorSkeleton(text, { macroSafe = true } = {}) {
         const k = text.charCodeAt(j + 1) === 92 ? skip(j + 1) : j + 1;
         const dk = text.charCodeAt(k);
         if ((d === 101 || d === 69 || d === 112 || d === 80) && (dk === 43 || dk === 45)) {
-          if (directive && k !== j + 1) {
+          if (k !== j + 1) {
             num += text.slice(segStart, j + 1) + text[k];
             segStart = k + 1;
           }
           j = k + 1; continue;
         }
         if (d === 39 && k < n && isIdentPart(dk)) {
-          if (directive && k !== j + 1) {
+          if (k !== j + 1) {
             num += text.slice(segStart, j + 1);
             segStart = k;
           }
           j = k; continue;
         }
         if (!(isIdentPart(d) || d === 46)) break;
-        if (directive && k !== j + 1) {
+        if (k !== j + 1) {
           num += text.slice(segStart, j + 1);
           segStart = k;
         }
         j = k;
       }
-      if (directive) {
-        if (j > segStart) num += text.slice(segStart, j);
-        line.push(num);
-      }
+      if (j > segStart) num += text.slice(segStart, j);
+      line.push(num);
       first = false; i = j; continue;
     }
     if (cc === 34 || cc === 39) {
-      const [lit, k] = quoted(cc, i + 1);
-      if (directive) line.push(lit);
-      first = false; i = k; continue;
+      if (directive) {
+        const [lit, k] = quoted(cc, i + 1);
+        line.push(lit);
+        i = k;
+      } else {
+        i = skipQuoted(cc, i + 1);
+      }
+      first = false; continue;
     }
     if (first) {
       if (cc === 35) { // '#'
@@ -334,19 +371,26 @@ function scanQueries(text) {
     return m[1].slice(1, -1);
   };
   for (const line of skeleton.split('\n')) {
-    const inc = INCLUDE_DIRECTIVE.exec(line);
-    if (inc && literal(inc[2].trim()) === null) out.computedInclude = true;
-    const dep = PRAGMA_DEPENDENCY.exec(line);
-    if (dep && literal(dep[1].trim()) === null) out.computedInclude = true;
-    if (EMBED.test(line)) out.computedInclude = true;
-    /* #define 的宏名与形参表不是查找（newlib 的 sys/cdefs.h 在编译器没有内建时写 #define __has_include(x) 0）；宏体里的才是 */
-    const body = line.replace(DEFINE_HEAD, '');
-    for (const m of body.matchAll(HAS_INCLUDE)) {
-      const after = body.slice(m.index + m[0].length).trimStart();
-      if (!after.startsWith('(')) continue; // defined(__has_include)、#ifdef __has_include：只是问这个特性在不在，不是查找
-      const name = literal(after.slice(1).trimStart());
-      if (name === null) out.computedHas = true;
-      else out.has.push({ name, next: m[0].includes('_next') });
+    if (!line) continue;
+    if (line.includes('include') || line.includes('import')) {
+      const inc = INCLUDE_DIRECTIVE.exec(line);
+      if (inc && literal(inc[2].trim()) === null) out.computedInclude = true;
+    }
+    if (line.includes('dependency')) {
+      const dep = PRAGMA_DEPENDENCY.exec(line);
+      if (dep && literal(dep[1].trim()) === null) out.computedInclude = true;
+    }
+    if (line.includes('embed') && EMBED.test(line)) out.computedInclude = true;
+    if (line.includes('__has_include')) {
+      /* #define 的宏名与形参表不是查找（newlib 的 sys/cdefs.h 在编译器没有内建时写 #define __has_include(x) 0）；宏体里的才是 */
+      const body = line.replace(DEFINE_HEAD, '');
+      for (const m of body.matchAll(HAS_INCLUDE)) {
+        const after = body.slice(m.index + m[0].length).trimStart();
+        if (!after.startsWith('(')) continue; // defined(__has_include)、#ifdef __has_include：只是问这个特性在不在，不是查找
+        const name = literal(after.slice(1).trimStart());
+        if (name === null) out.computedHas = true;
+        else out.has.push({ name, next: m[0].includes('_next') });
+      }
     }
   }
   return out;
