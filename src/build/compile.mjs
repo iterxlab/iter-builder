@@ -305,33 +305,50 @@ export async function compileUnits(units, props, opts) {
   const digests = await responseFileDigests(commands.map((c) => c.line), commands[0]?.cwd);
   const fpTail = fingerprintTail(digests, defaultCwd);
   const statCache = createStatCache(defaultCwd);
-  await pool(units.map((u, i) => async () => {
+  const fingerprints = new Array(units.length);
+  for (let i = 0; i < units.length; i++) {
     const cmd = commands[i];
     const cmdCwd = cmd.cwd ?? process.cwd();
-    const fingerprint = cmdCwd === defaultCwd ? sha256(`${cmd.line}\n${fpTail}`) : fingerprintOf(cmd, digests);
-    const name = u.name ?? path.basename(u.source);
-    if (await upToDate(u.object, fingerprint, cmdCwd, statCache)) { progress.end(name, 'upToDate'); return; }
-    await fs.mkdir(path.dirname(u.object), { recursive: true });
-    const compile = async () => {
-      /* 旧 .d 先删：之后读到的 .d 必然出自这次编译（不产 .d 的配方不入缓存，也不会被旧 .d 判成最新） */
-      const depfile = u.object.replace(/\.o$/, '.d');
-      await fs.rm(depfile, { force: true });
-      progress.begin(name);
-      await runCommand(commands[i], { ...opts, label: `compile ${path.basename(u.source)}` });
-      const dep = cache ? await fs.readFile(depfile, 'utf8').catch(() => null) : null;
-      if (dep !== null) await cache.store(commands[i], u, parseDepfile(dep));
-      return 'compiled';
-    };
-    const taken = opts.adopt ? await opts.adopt(u, commands[i]) : null;
-    const adopted = Array.isArray(taken) ? taken : taken?.deps ?? null;
-    if (adopted && cache) await cache.store(commands[i], u, adopted);
-    /* 有缓存：命中复制（restored）；同一进程里别的构建正在编同一单元时等它入缓存再复制（shared，等待期间报 wait）；否则自己编 */
-    const outcome = adopted ? (taken.outcome ?? 'compiled') : cache
-      ? await cache.share(commands[i], u, { compile, signal: opts.signal, owner: progress.owner, onWait: (leader) => progress.wait(name, leader) })
-      : await compile();
-    if (outcome === 'restored') restored++; else if (outcome === 'shared') shared++; else compiled++;
-    await writeFileAtomic(`${u.object}.cmd`, fingerprint);
-    progress.end(name, outcome);
-  }), opts.jobs);
+    fingerprints[i] = cmdCwd === defaultCwd ? sha256(`${cmd.line}\n${fpTail}`) : fingerprintOf(cmd, digests);
+  }
+  /* 纯磁盘增量判定（stat + 小文件 .cmd/.d）不受编译器子进程数 opts.jobs 串行瓶颈限制，按高 I/O 并发预检后仅将待编译/待恢复单元送入 pool */
+  const upToDateFlags = new Array(units.length);
+  const checkConcurrency = Math.max(opts.jobs, 32);
+  await pool(units.map((u, i) => async () => {
+    const cmdCwd = commands[i].cwd ?? process.cwd();
+    const ok = await upToDate(u.object, fingerprints[i], cmdCwd, statCache);
+    upToDateFlags[i] = ok;
+    if (ok) progress.end(u.name ?? path.basename(u.source), 'upToDate');
+  }), checkConcurrency);
+  const dirty = [];
+  for (let i = 0; i < units.length; i++) if (!upToDateFlags[i]) dirty.push(i);
+  if (dirty.length) {
+    await pool(dirty.map((i) => async () => {
+      const u = units[i];
+      const fingerprint = fingerprints[i];
+      const name = u.name ?? path.basename(u.source);
+      await fs.mkdir(path.dirname(u.object), { recursive: true });
+      const compile = async () => {
+        /* 旧 .d 先删：之后读到的 .d 必然出自这次编译（不产 .d 的配方不入缓存，也不会被旧 .d 判成最新） */
+        const depfile = u.object.replace(/\.o$/, '.d');
+        await fs.rm(depfile, { force: true });
+        progress.begin(name);
+        await runCommand(commands[i], { ...opts, label: `compile ${path.basename(u.source)}` });
+        const dep = cache ? await fs.readFile(depfile, 'utf8').catch(() => null) : null;
+        if (dep !== null) await cache.store(commands[i], u, parseDepfile(dep));
+        return 'compiled';
+      };
+      const taken = opts.adopt ? await opts.adopt(u, commands[i]) : null;
+      const adopted = Array.isArray(taken) ? taken : taken?.deps ?? null;
+      if (adopted && cache) await cache.store(commands[i], u, adopted);
+      /* 有缓存：命中复制（restored）；同一进程里别的构建正在编同一单元时等它入缓存再复制（shared，等待期间报 wait）；否则自己编 */
+      const outcome = adopted ? (taken.outcome ?? 'compiled') : cache
+        ? await cache.share(commands[i], u, { compile, signal: opts.signal, owner: progress.owner, onWait: (leader) => progress.wait(name, leader) })
+        : await compile();
+      if (outcome === 'restored') restored++; else if (outcome === 'shared') shared++; else compiled++;
+      await writeFileAtomic(`${u.object}.cmd`, fingerprint);
+      progress.end(name, outcome);
+    }), opts.jobs);
+  }
   return { objects: units.map((u) => u.object), commands: commands.map((c, i) => ({ ...c, file: units[i].source })), compiled, restored, shared };
 }

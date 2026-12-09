@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 core/fsx 的 sha256/sha256File/walkFiles/rmrf/renameRetry，core/jobs 的 createInflight/dedupe，arduino/properties 的 splitQuoted，./lookups 的 include 解析事实。
- * [OUTPUT]: 对外提供 createObjectCache({root, identity, buildDir, sketchDir, sketchForms, immutableRoots, env}) → {key(cmd, source), lookup(cmd, unit), has(cmd, unit), store(cmd, unit, deps), share(cmd, unit, {compile, signal, owner?, onWait?}) → 'restored'|'shared'|'compiled'}，
- *          以及共享给依赖发现的 commandKeyer、供单测的 scanContext、DEP_SETTLE_MS、inflightUnits()（进程内进行中的领头编译数）。
+ * [OUTPUT]: 对外提供 createObjectCache({root, identity, buildDir, sketchDir, sketchForms, immutableRoots, env, shared?}) → {key(cmd, source), lookup(cmd, unit), has(cmd, unit), store(cmd, unit, deps), share(cmd, unit, {compile, signal, owner?, onWait?}) → 'restored'|'shared'|'compiled'}，
+ *          以及共享给依赖发现的 commandKeyer（含 listsAllOpened 与跨阶段 _shared 不可变记忆）、供单测的 scanContext（ASCII 路径走 C++ SIMD Buffer.indexOf 锚点快路径）、DEP_SETTLE_MS、inflightUnits()（进程内进行中的领头编译数）。
  * [POS]: build 的全局目标文件缓存（逐编译单元，ccache 直接模式语义）：同一单元、同样编译条件只编一次，跨构建目录、跨项目、设备版与仿真版共用。
  *        直接键 = 键版本 + 平台/工具身份 + 编译器可执行文件身份 + 规范化命令与实际 argv（构建目录、sketch 目录换占位符；命令带 includeDirs 时取不含 {includes} 的 shared 渲染）+ cwd 关系 + @参数文件内容
  *               + 可变 include 目录（不在平台/工具安装目录里的 -I 目录与源文件所在目录）的文件清单 + 影响 GCC 的环境变量；
@@ -117,6 +117,109 @@ async function contentDigest(p, knownState = undefined) {
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const relativeForm = (p) => !/^([a-zA-Z]:)?[\\/]/.test(p);
 
+/* 字节级 ASCII 大小写与斜杠（/ 与 \）归一化表，配合原生 C++ SIMD Buffer.indexOf 锚点扫描 */
+const NORM_BYTE = new Uint8Array(256);
+for (let i = 0; i < 256; i++) NORM_BYTE[i] = i;
+for (let i = 65; i <= 90; i++) NORM_BYTE[i] = i + 32; // A-Z -> a-z
+NORM_BYTE[92] = 47; // '\\' -> '/'
+
+/* 锚点优先级：非字母非斜杠字节（精确单字节 memchr，最高优先级）> 低频字母（双大小写 memchr） */
+const BYTE_RANK = new Uint8Array(256);
+BYTE_RANK.fill(200);
+for (let i = 48; i <= 57; i++) BYTE_RANK[i] = 180; // 0-9
+BYTE_RANK[58] = 250; // ':'
+BYTE_RANK[64] = 248; // '@'
+BYTE_RANK[126] = 245; // '~'
+BYTE_RANK[46] = 170; // '.'
+BYTE_RANK[95] = 165; // '_'
+BYTE_RANK[45] = 160; // '-'
+BYTE_RANK[32] = 120; // ' '
+BYTE_RANK[47] = 0;   // '/'
+BYTE_RANK[92] = 0;   // '\\'
+const RARE_LETTERS = 'qzxjkvwybfghmpcdlunroitsa e';
+for (let i = 0; i < RARE_LETTERS.length; i++) {
+  const c = RARE_LETTERS.charCodeAt(i);
+  if (c >= 97 && c <= 122) {
+    const r = 100 - i * 3;
+    BYTE_RANK[c] = r;
+    BYTE_RANK[c - 32] = r;
+  }
+}
+
+const ASCII_PLAN_CACHE = new Map();
+function buildAsciiPlan(str) {
+  const m = str.length;
+  const pat = new Uint8Array(m);
+  let anchorIdx = 0;
+  let bestRank = -1;
+  for (let i = 0; i < m; i++) {
+    const raw = str.charCodeAt(i);
+    const b = NORM_BYTE[raw];
+    pat[i] = b;
+    const rank = BYTE_RANK[raw];
+    if (rank > bestRank) { bestRank = rank; anchorIdx = i; }
+  }
+  const anchorByte = pat[anchorIdx];
+  const isLetter = anchorByte >= 97 && anchorByte <= 122;
+  const isSlash = anchorByte === 47;
+  return {
+    pat,
+    len: m,
+    anchorIdx,
+    b0: anchorByte,
+    b1: isLetter ? anchorByte - 32 : (isSlash ? 92 : -1),
+  };
+}
+
+function verifyAt(bytes, start, pat, len) {
+  for (let i = 0; i < len; i++) {
+    if (NORM_BYTE[bytes[start + i]] !== pat[i]) return false;
+  }
+  return true;
+}
+
+function asciiMatch(bytes, plan) {
+  const { pat, len, anchorIdx, b0, b1 } = plan;
+  const blen = bytes.length;
+  if (len === 0) return true;
+  if (len > blen) return false;
+  const tail = len - anchorIdx;
+  if (b1 < 0) {
+    /* 精确单字节锚点：全程走 Node C++ SIMD Buffer.indexOf */
+    let pos = anchorIdx;
+    const limit = blen - tail;
+    while (pos <= limit) {
+      const idx = bytes.indexOf(b0, pos);
+      if (idx < 0 || idx > limit) return false;
+      if (verifyAt(bytes, idx - anchorIdx, pat, len)) return true;
+      pos = idx + 1;
+    }
+    return false;
+  }
+  /* 双字节锚点（大小写或 / 与 \）：仅推进被消费的那一路 SIMD indexOf */
+  const limit = blen - tail;
+  let n0 = bytes.indexOf(b0, anchorIdx);
+  let n1 = bytes.indexOf(b1, anchorIdx);
+  for (;;) {
+    let idx;
+    if (n0 >= 0 && n0 <= limit) {
+      if (n1 >= 0 && n1 <= limit && n1 < n0) {
+        idx = n1;
+        n1 = bytes.indexOf(b1, idx + 1);
+      } else {
+        idx = n0;
+        n0 = bytes.indexOf(b0, idx + 1);
+      }
+    } else if (n1 >= 0 && n1 <= limit) {
+      idx = n1;
+      n1 = bytes.indexOf(b1, idx + 1);
+    } else {
+      return false;
+    }
+    if (verifyAt(bytes, idx - anchorIdx, pat, len)) return true;
+  }
+}
+
 const SKELETON_CACHE = new Map();
 function skeleton(value) {
   let re = SKELETON_CACHE.get(value);
@@ -128,6 +231,39 @@ function skeleton(value) {
   if (SKELETON_CACHE.size >= 256) SKELETON_CACHE.clear();
   SKELETON_CACHE.set(value, re);
   return re;
+}
+
+function contextMatcher(value) {
+  let entry = ASCII_PLAN_CACHE.get(value);
+  if (entry) return entry;
+  let pureAscii = true;
+  let bestStart = 0;
+  let bestLen = 0;
+  let runStart = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 127) {
+      pureAscii = false;
+      if (i - runStart > bestLen) { bestLen = i - runStart; bestStart = runStart; }
+      runStart = i + 1;
+    }
+  }
+  if (!pureAscii && value.length - runStart > bestLen) {
+    bestLen = value.length - runStart;
+    bestStart = runStart;
+  }
+  if (pureAscii) {
+    entry = { pureAscii: true, plan: buildAsciiPlan(value), anchor: null, re: null };
+  } else {
+    entry = {
+      pureAscii: false,
+      plan: null,
+      anchor: bestLen >= 2 ? buildAsciiPlan(value.slice(bestStart, bestStart + bestLen)) : null,
+      re: skeleton(value),
+    };
+  }
+  if (ASCII_PLAN_CACHE.size >= 256) ASCII_PLAN_CACHE.clear();
+  ASCII_PLAN_CACHE.set(value, entry);
+  return entry;
 }
 
 /* ELF 里有被压缩的节（SHF_COMPRESSED）或 GNU 旧式 .zdebug 节：路径可能藏在压缩数据里 */
@@ -152,7 +288,7 @@ function opaque(bytes) {
 
 export function scanContext(objectBytes, context) {
   const unreadable = opaque(objectBytes);
-  const hay = unreadable ? null : objectBytes.toString('latin1');
+  let hay = null;
   const embedded = {};
   /* 每种写法都要查：找到绝对写法后，同一目标文件里还可能有相对写法（例如 #line 是绝对 sketch 路径、调试信息的头文件目录表是相对 -I） */
   for (const kind in context) {
@@ -161,7 +297,16 @@ export function scanContext(objectBytes, context) {
     for (let i = 0; i < values.length; i++) {
       const v = values[i];
       if (!v) continue;
-      if (!unreadable && !skeleton(v).test(hay)) continue;
+      if (!unreadable) {
+        const m = contextMatcher(v);
+        if (m.pureAscii) {
+          if (!asciiMatch(objectBytes, m.plan)) continue;
+        } else {
+          if (m.anchor && !asciiMatch(objectBytes, m.anchor)) continue;
+          if (hay === null) hay = objectBytes.toString('latin1');
+          if (!m.re.test(hay)) continue;
+        }
+      }
       embedded[kind] = values[0];
       if (relativeForm(v) && context.cwd?.[0]) embedded.cwd = context.cwd[0];
     }
@@ -192,49 +337,29 @@ function dirArgs(args) {
  * @returns {{key(cmd, source): Promise<string|null>, normDep(abs): string, denormDep(n): string|null, digest(abs): Promise<string|null>,
  *            mutable(abs): boolean, inBuild(abs): boolean, since: number}}
  */
-export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms = [], immutableRoots = [], env = process.env }) {
+export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms = [], immutableRoots = [], env = process.env, shared = null }) {
   const since = Date.now(); // 之后被改过的依赖不入缓存（本实例的摘要记忆都在此之后算出）
   const build = path.resolve(buildDir);
   const forms = [...new Set(sketchForms.filter((f) => f && f !== '.'))].sort((a, b) => b.length - a.length);
   const sketchAbs = sketchDir ? path.resolve(sketchDir) : null;
   const envText = GCC_ENV.filter((k) => env[k] !== undefined).map((k) => `${k}=${env[k]}`).join('\n');
-  const immutableChecks = immutableRoots.filter(Boolean).map((r) => makeInside(path.resolve(r)));
+  const sharedState = shared ?? {
+    immutableChecks: immutableRoots.filter(Boolean).map((r) => makeInside(path.resolve(r))),
+    mutableMemo: new Map(),
+    exeMemo: new Map(),
+    immStateResolved: new Map(),
+    immStatePending: new Map(),
+    immDigestResolved: new Map(),
+    immDigestPending: new Map(),
+    immResponseMeta: new Map(),
+    immResponseDirs: new Map(),
+    lookupsVerdicts: new Map(),
+  };
+  const { immutableChecks, mutableMemo, exeMemo, immStateResolved, immStatePending, immDigestResolved, immDigestPending, immResponseMeta, immResponseDirs } = sharedState;
   const inBuild = makeInside(build);
   const inSketch = sketchAbs ? makeInside(sketchAbs) : null;
   const memo = new Map();
   const once = (k, fn) => { if (!memo.has(k)) memo.set(k, fn()); return memo.get(k); };
-  /* 同一构建实例内共享的 stat 与内容摘要：已落定的条目同步读 Map，免 150 单元 × 350 头文件重复 stat 与 Promise.all */
-  const stateResolved = new Map();
-  const statePending = new Map();
-  const stateOf = (abs) => {
-    if (stateResolved.has(abs)) return Promise.resolve(stateResolved.get(abs));
-    let p = statePending.get(abs);
-    if (!p) {
-      p = fileState(abs).then((st) => {
-        stateResolved.set(abs, st);
-        statePending.delete(abs);
-        return st;
-      });
-      statePending.set(abs, p);
-    }
-    return p;
-  };
-  const digestResolved = new Map();
-  const digestPending = new Map();
-  const digest = (abs) => {
-    if (digestResolved.has(abs)) return Promise.resolve(digestResolved.get(abs));
-    let p = digestPending.get(abs);
-    if (!p) {
-      p = stateOf(abs).then((st) => contentDigest(abs, st)).then((sum) => {
-        digestResolved.set(abs, sum);
-        digestPending.delete(abs);
-        return sum;
-      });
-      digestPending.set(abs, p);
-    }
-    return p;
-  };
-  const mutableMemo = new Map();
   const mutable = (abs) => {
     let hit = mutableMemo.get(abs);
     if (hit === undefined) {
@@ -242,6 +367,53 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
       mutableMemo.set(abs, hit);
     }
     return hit;
+  };
+  /* 同一构建实例内共享的 stat 与内容摘要：不可变路径跨阶段共享（discover/early/sketch/libraries/core），可变路径每阶段独立 */
+  const stateResolved = new Map();
+  const statePending = new Map();
+  const stateOf = (abs) => {
+    if (stateResolved.has(abs)) return Promise.resolve(stateResolved.get(abs));
+    const isMut = mutable(abs);
+    if (!isMut && immStateResolved.has(abs)) {
+      const st = immStateResolved.get(abs);
+      stateResolved.set(abs, st);
+      return Promise.resolve(st);
+    }
+    const pendMap = isMut ? statePending : immStatePending;
+    let p = pendMap.get(abs);
+    if (!p) {
+      p = fileState(abs).then((st) => {
+        stateResolved.set(abs, st);
+        if (!isMut) immStateResolved.set(abs, st);
+        pendMap.delete(abs);
+        return st;
+      });
+      pendMap.set(abs, p);
+    }
+    return p;
+  };
+  const digestResolved = new Map();
+  const digestPending = new Map();
+  const digest = (abs) => {
+    if (digestResolved.has(abs)) return Promise.resolve(digestResolved.get(abs));
+    const isMut = mutable(abs);
+    if (!isMut && immDigestResolved.has(abs)) {
+      const sum = immDigestResolved.get(abs);
+      digestResolved.set(abs, sum);
+      return Promise.resolve(sum);
+    }
+    const pendMap = isMut ? digestPending : immDigestPending;
+    let p = pendMap.get(abs);
+    if (!p) {
+      p = stateOf(abs).then((st) => contentDigest(abs, st)).then((sum) => {
+        digestResolved.set(abs, sum);
+        if (!isMut) immDigestResolved.set(abs, sum);
+        pendMap.delete(abs);
+        return sum;
+      });
+      pendMap.set(abs, p);
+    }
+    return p;
   };
 
   const buildForms = [...new Set([buildDir, build])].sort((a, b) => b.length - a.length);
@@ -260,42 +432,60 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
     return n;
   };
 
-  /* @参数文件：内容入键，其中的参数参与 include 目录分析（ESP32 的 build_opt.h 可以写 -I）；按文件记忆解析结果与摘要，免逐单元重复解析与哈希 */
+  /* @参数文件：内容入键，其中的参数参与 include 目录分析（ESP32 的 build_opt.h 可以写 -I）；不可变 @file 跨阶段共享解析与目录分析 */
   const response = (abs) => once(`rsp:${abs}`, () => fs.readFile(abs).catch(() => Buffer.alloc(0)));
-  const responseMeta = (abs) => once(`rspmeta:${abs}`, async () => {
-    const bytes = await response(abs);
-    const digestHex = sha256(bytes);
-    const text = bytes.toString('utf8').replace(/\s+/g, ' ').trim();
-    const args = text ? splitQuoted(text) : [];
-    const dirs = dirArgs(args);
-    const hasMmd = args.some((a) => a === '-MMD' || a === '-MM');
-    const forced = forcedIncludes(args);
-    return { digestHex, args, dirs, hasMmd, forced };
-  });
+  const responseMeta = (abs) => {
+    const isMut = mutable(abs);
+    if (!isMut && immResponseMeta.has(abs)) return immResponseMeta.get(abs);
+    const p = once(`rspmeta:${abs}`, async () => {
+      const bytes = await response(abs);
+      const digestHex = sha256(bytes);
+      const text = bytes.toString('utf8').replace(/\s+/g, ' ').trim();
+      const args = text ? splitQuoted(text) : [];
+      const dirs = dirArgs(args);
+      const hasMmd = args.some((a) => a === '-MMD' || a === '-MM');
+      const forced = forcedIncludes(args);
+      return { digestHex, args, dirs, hasMmd, forced };
+    });
+    if (!isMut) immResponseMeta.set(abs, p);
+    return p;
+  };
   /* 同一 @参数文件在同一 cwd 下的可变 include 目录分析只算一次（ESP32 @flags/includes 的 325 个不可变 SDK 目录免逐单元重扫） */
-  const responseDirs = (abs, cwd) => once(`rspdirs:${cwd}\n${abs}`, async () => {
-    const meta = await responseMeta(abs);
-    let untrackedMutable = false;
-    const watched = [];
-    for (let i = 0; i < meta.dirs.length; i++) {
-      const d = meta.dirs[i];
-      const resolved = path.resolve(cwd, d.dir);
-      if (!mutable(resolved)) continue;
-      if (UNTRACKED.has(d.flag)) { untrackedMutable = true; break; }
-      watched.push(resolved);
-    }
-    return { digestHex: meta.digestHex, untrackedMutable, watched };
-  });
+  const responseDirs = (abs, cwd) => {
+    const k = `${cwd}\n${abs}`;
+    const isMut = mutable(abs);
+    if (!isMut && immResponseDirs.has(k)) return immResponseDirs.get(k);
+    const p = once(`rspdirs:${k}`, async () => {
+      const meta = await responseMeta(abs);
+      let untrackedMutable = false;
+      const watched = [];
+      for (let i = 0; i < meta.dirs.length; i++) {
+        const d = meta.dirs[i];
+        const resolved = path.resolve(cwd, d.dir);
+        if (!mutable(resolved)) continue;
+        if (UNTRACKED.has(d.flag)) { untrackedMutable = true; break; }
+        watched.push(resolved);
+      }
+      return { digestHex: meta.digestHex, untrackedMutable, watched };
+    });
+    if (!isMut) immResponseDirs.set(k, p);
+    return p;
+  };
   /* 可变目录的文件清单：只记相对名（新增同名文件可能遮蔽原先命中的头文件），内容由 .d 依赖核对 */
   const listing = (dir) => once(`list:${dir}`, () => walkFiles(dir)
     .then((files) => sha256(files.filter((f) => !NOT_INCLUDABLE.test(f)).map((f) => path.relative(dir, f)).join('\n'))));
-  const exeIdentity = (exe) => once(`exe:${exe}`, async () => {
-    for (const p of isWin ? [exe, `${exe}.exe`] : [exe]) {
-      const st = await fileState(p);
-      if (st) return `${st.size}:${st.mtimeMs}`;
+  const exeIdentity = (exe) => {
+    if (!exeMemo.has(exe)) {
+      exeMemo.set(exe, (async () => {
+        for (const p of isWin ? [exe, `${exe}.exe`] : [exe]) {
+          const st = await fileState(p);
+          if (st) return `${st.size}:${st.mtimeMs}`;
+        }
+        return 'unknown';
+      })());
     }
-    return 'unknown';
-  });
+    return exeMemo.get(exe);
+  };
 
   /* 实际参数（@参数文件展开）与参数文件内容摘要 */
   async function expand(cmd) {
@@ -352,8 +542,26 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
       `cwd=${fold(cwd) === fold(build) ? '<BUILD>' : '<CWD>'}`, `includes=${variable ? 'variable' : 'fixed'}`, ...responses, ...lists.sort(), envText].join('\n'));
   }
 
-  const lookups = createLookups({ mutable, normDir: normDep, digest, digestResolved });
+  const lookups = createLookups({ mutable, normDir: normDep, digest, digestResolved, sharedVerdicts: sharedState.lookupsVerdicts });
   const includeDirs = (cmd) => cmd.includeDirs.map((d) => path.resolve(cmd.cwd ?? process.cwd(), d));
+
+  /** 命令（含 @参数文件）是否含 -MMD/-MM 或存在读不到的 @参数文件（供 early.mjs 复用已解析的 responseMeta，免逐单元重读磁盘）。 */
+  async function listsAllOpened(cmd) {
+    if (!cmd.argv.includes('-MD')) return false;
+    const cwd = path.resolve(cmd.cwd ?? process.cwd());
+    const argv = cmd.argv;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === '-MMD' || a === '-MM') return false;
+      if (a.startsWith('@')) {
+        const abs = path.resolve(cwd, a.slice(1));
+        if (!(await stateOf(abs))) return false;
+        const meta = await responseMeta(abs);
+        if (meta.hasMmd) return false;
+      }
+    }
+    return true;
+  }
 
   /**
    * 可变 include 目录列表的解析事实（条目里记下，命中时核对）。files：这次打开过的全部文件（绝对路径）。
@@ -405,7 +613,7 @@ export function commandKeyer({ identity, buildDir, sketchDir = null, sketchForms
   /** 进行中去重的身份：同一键下可变目录列表不同的两次编译互不等待（规范化后比较；设备版与仿真版的列表相同） */
   const variant = (cmd) => (cmd.includeDirs ? JSON.stringify(includeDirs(cmd).map(normDep)) : '');
 
-  return { key, resolution, sameResolution, appendInvariant, variant, normDep, denormDep, digest, digestResolved, stateOf, stateResolved, mutable, inBuild, since, build, sketchAbs, forms };
+  return { key, resolution, sameResolution, appendInvariant, listsAllOpened, variant, normDep, denormDep, digest, digestResolved, stateOf, stateResolved, mutable, inBuild, since, build, sketchAbs, forms, _shared: sharedState };
 }
 
 /**
@@ -466,7 +674,15 @@ export function createObjectCache({ root, ...scope }) {
     /* 最近使用（容量上限按它淘汰，store/gc 的 trimCaches）：读之前记下，正在读的键目录不会被淘汰；键目录不存在 = 未命中 */
     if (!(await touch(dir))) return false;
     const names = (await fs.readdir(dir).catch(() => [])).filter((n) => !n.startsWith('.')).sort();
+    if (names.length === 0) return false;
     const ctx = context(cmd);
+    if (names.length === 1) {
+      const manifest = await fs.readFile(path.join(dir, names[0], 'manifest.json'), 'utf8').then(JSON.parse, () => null);
+      if (!manifest) return false;
+      const deps = await matches(manifest, ctx);
+      if (!deps || !(await sameResolution(manifest.resolve, cmd, deps))) return false;
+      return Boolean(await take(path.join(dir, names[0]), manifest, deps));
+    }
     const manifests = await Promise.all(names.map((name) => fs.readFile(path.join(dir, name, 'manifest.json'), 'utf8').then(JSON.parse, () => null)));
     for (let i = 0; i < names.length; i++) {
       const manifest = manifests[i];
@@ -480,17 +696,16 @@ export function createObjectCache({ root, ...scope }) {
 
   const escDep = (p) => (p.includes(' ') ? p.replace(/ /g, '\\ ') : p);
 
-  /** 命中 → 目标文件复制到 unit.object（mtime 取现在）、写出本构建目录的 .d，返回 true；未命中返回 false。 */
+  /** 命中 → 单遍读取校验目标文件后写入 unit.object（新文件 mtime 即现在）、写出本构建目录的 .d，返回 true；未命中返回 false。 */
   async function lookup(cmd, unit, precomputedKey = undefined) {
     return each(cmd, unit, async (entry, manifest, deps) => {
       const object = unit.object;
+      const bytes = await fs.readFile(path.join(entry, 'object.o')).catch(() => null);
+      if (!bytes || sha256(bytes) !== manifest.object) return false;
       const tmp = `${object}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
       const dirP = ensureDir(path.dirname(object));
       if (dirP) await dirP;
-      const copied = await fs.copyFile(path.join(entry, 'object.o'), tmp).then(() => true, () => false);
-      if (!copied || (await sha256File(tmp)) !== manifest.object) { await rmrf(tmp); return false; }
-      const now = new Date();
-      await fs.utimes(tmp, now, now);
+      await fs.writeFile(tmp, bytes);
       await Promise.all([
         renameRetry(tmp, object),
         fs.writeFile(object.replace(/\.o$/, '.d'), `${escDep(object)}: ${deps.map(escDep).join(' \\\n ')}\n`),

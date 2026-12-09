@@ -15,18 +15,37 @@ const FEATURES = ['build.lockedLibraries', 'home.windowsAscii', 'simulation.arti
 
 const EXCLUDED = new Set(['node_modules', '.git', 'AGENTS.md', 'CLAUDE.md']);
 
+function unsupportedEntry(relative) {
+  return new IterError('RUNTIME_IDENTITY_UNSUPPORTED', `runtime identity requires regular files and directories: ${relative}`, {
+    exit: EXIT.ENV, details: { path: relative }, fix: 'use a package runtime without symbolic links or special files inside bin/src or at package.json',
+  });
+}
+
+async function walkRuntimeDir(relative, absDir, files) {
+  const entries = await fs.readdir(absDir, { withFileTypes: true });
+  let subdirs = null;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (EXCLUDED.has(e.name)) continue;
+    const childRel = `${relative}/${e.name}`;
+    if (e.isSymbolicLink()) throw unsupportedEntry(childRel);
+    if (e.isFile()) { files.push(childRel); continue; }
+    if (e.isDirectory()) {
+      (subdirs ??= []).push(walkRuntimeDir(childRel, path.join(absDir, e.name), files));
+      continue;
+    }
+    throw unsupportedEntry(childRel);
+  }
+  if (subdirs) await Promise.all(subdirs);
+}
+
 /** 不跟随运行树内的链接：省略它会让可执行内容从身份里消失，因此明确拒绝。 */
 async function runtimeFiles(relative, files) {
   const entry = path.join(ROOT, relative);
   const stat = await fs.lstat(entry);
-  if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) {
-    throw new IterError('RUNTIME_IDENTITY_UNSUPPORTED', `runtime identity requires regular files and directories: ${relative}`, {
-      exit: EXIT.ENV, details: { path: relative }, fix: 'use a package runtime without symbolic links or special files inside bin/src or at package.json',
-    });
-  }
+  if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) throw unsupportedEntry(relative);
   if (stat.isFile()) { files.push(relative); return; }
-  const names = await fs.readdir(entry);
-  await Promise.all(names.filter((name) => !EXCLUDED.has(name)).map((name) => runtimeFiles(`${relative}/${name}`, files)));
+  await walkRuntimeDir(relative, entry, files);
 }
 
 /** 包版本是发布标识；apiVersion 是兼容合同；digest 标识本次实际运行树。 */

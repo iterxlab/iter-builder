@@ -7,7 +7,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { sha256 } from '../core/fsx.mjs';
+import { sha256, sha256FileCached } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
 import { recipeKeys, splitQuoted } from '../arduino/properties.mjs';
 import { builtin } from '../native/index.mjs';
@@ -59,6 +59,8 @@ export function buildRecipeContext(props, opts = {}) {
   return { props: local, opts: { ...opts, cwd }, file, relative: true };
 }
 
+const EMPTY_SHA256 = sha256('');
+
 /** 命令里 @file 引用的响应文件及其内容摘要：编译选项可能藏在文件里（STM32 的 build_opt.h），命令文本不变也算变了。 */
 export async function responseFileDigests(lines, cwd = process.cwd()) {
   const seen = new Set();
@@ -83,7 +85,7 @@ export async function responseFileDigests(lines, cwd = process.cwd()) {
   }
   if (seen.size === 0) return [];
   const files = [...seen];
-  return Promise.all(files.map(async (file) => [file, sha256(await fs.readFile(path.resolve(cwd, file)).catch(() => ''))]));
+  return Promise.all(files.map(async (file) => [file, await sha256FileCached(path.resolve(cwd, file)).catch(() => EMPTY_SHA256)]));
 }
 
 /** 多个路径 → `"a" "b"`，与 Arduino 的 {includes}/{object_files} 形状一致。 */

@@ -317,11 +317,15 @@ export class McuPort {
    * 所以补读到的正是那一刻的世界。碰到输入阶段的定时器就停：它本该截住 CPU，越过它是引擎的错，由引擎报告。
    * 停止之后与 fireDue 同一规则：只补完停止那一刻的 observe。 */
   observeBefore(us) {
+    const timers = this.timers;
+    if (timers.length === 0) return;
+    const head = timers[0];
+    if (!head.done && (head.phase === PHASE.input || head.due >= us - TIME_EPSILON_US)) return;
     for (;;) {
-      const top = heapPeek(this.timers);
+      const top = heapPeek(timers);
       if (!top || top.phase === PHASE.input || top.due >= us - TIME_EPSILON_US) break;
       if (this.stopped && (top.phase !== PHASE.observe || top.due > this.stopped.stoppedAtUs + TIME_EPSILON_US)) break;
-      heapPop(this.timers);
+      heapPop(timers);
       top.done = true;
       const fn = top.fn;
       top.fn = null;
@@ -430,9 +434,12 @@ export async function runPort({ port, durationUs, signal, realtime = false, befo
       if (port.powered) step(target); else port.idleTo(target);
     }
     port.fireDue();
-    const lead = port.nowUs() / 1000 - (performance.now() - wallStart);
-    if (realtime && lead > YIELD_MS) await sleep(lead);
-    if (performance.now() - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
+    const nowWall = performance.now();
+    if (realtime) {
+      const lead = port.nowUs() / 1000 - (nowWall - wallStart);
+      if (lead > YIELD_MS) { await sleep(lead); yieldedAt = performance.now(); continue; }
+    }
+    if (nowWall - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
   }
   port.fireDue();
   return port.stopped;

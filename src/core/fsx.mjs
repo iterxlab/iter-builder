@@ -1,11 +1,10 @@
 /**
  * [INPUT]: 依赖 node:fs、node:path、node:os、node:crypto，./abort 的 throwIfAborted，./errors。
- * [OUTPUT]: 对外提供 exists、readJson、writeJsonAtomic、writeFileAtomic、sha256File、sha256、walkFiles、rmrf、withLock（等锁可取消，超时抛 STORE_LOCK_BUSY，fix 可由调用方给出）、touch（修改时间置为现在，不存在或正被占用返回 false）、stagingPath、processAlive。
+ * [OUTPUT]: 对外提供 exists、readJson、writeJsonAtomic、writeJsonCompactAtomic、writeFileAtomic、sha256File、sha256FileCached、sha256、walkFiles、rmrf、withLock（等锁可取消，超时抛 STORE_LOCK_BUSY，fix 可由调用方给出）、touch（修改时间置为现在，不存在或正被占用返回 false）、stagingPath、processAlive。
  * [POS]: core 的文件原语；原子写、跨进程锁（记持有者 pid/主机，持有进程消失即回收并清它的解包暂存）与确定性目录遍历，被 store/build 全部复用。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,6 +36,10 @@ export function writeJsonAtomic(p, value) {
   return writeFileAtomic(p, `${JSON.stringify(value, null, 2)}\n`);
 }
 
+export function writeJsonCompactAtomic(p, value) {
+  return writeFileAtomic(p, JSON.stringify(value));
+}
+
 /* Windows 上杀毒软件/索引器会短暂占用文件，rename 需要有界重试 */
 export async function renameRetry(from, to) {
   for (let i = 0; ; i++) {
@@ -61,11 +64,50 @@ export function sha256(data) {
   return createHash('sha256').update(data).digest('hex');
 }
 
-export function sha256File(p) {
-  return new Promise((resolve, reject) => {
+const SMALL_HASH_BYTES = 512 * 1024;
+const STREAM_HASH_CHUNK = 1024 * 1024;
+const DIGEST_CACHE = new Map();
+const DIGEST_CACHE_MAX = 16_384;
+
+async function sha256LargeFile(p) {
+  const fh = await fs.open(p, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(STREAM_HASH_CHUNK);
     const h = createHash('sha256');
-    createReadStream(p, { highWaterMark: 256 * 1024 }).on('error', reject).on('data', (c) => h.update(c)).on('end', () => resolve(h.digest('hex')));
-  });
+    let pos = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, 0, STREAM_HASH_CHUNK, pos);
+      if (bytesRead === 0) break;
+      h.update(bytesRead === STREAM_HASH_CHUNK ? buf : buf.subarray(0, bytesRead));
+      pos += bytesRead;
+    }
+    return h.digest('hex');
+  } finally {
+    await fh.close();
+  }
+}
+
+export async function sha256File(p, knownStat = null) {
+  const st = knownStat ?? await fs.stat(p);
+  if (st.size <= SMALL_HASH_BYTES) return sha256(await fs.readFile(p));
+  return sha256LargeFile(p);
+}
+
+/** 仅对落定（mtime/ctime 早于 settleMs）的文件按 (size, mtimeMs, ctimeMs) 进程级记忆 SHA-256，免同毫秒改写误命中。 */
+export async function sha256FileCached(p, knownStat = null, settleMs = 1000) {
+  const st = knownStat ?? await fs.stat(p);
+  const stamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  const settled = Math.max(st.mtimeMs, st.ctimeMs) < Date.now() - settleMs;
+  if (settled) {
+    const hit = DIGEST_CACHE.get(p);
+    if (hit && hit.stamp === stamp) return hit.digest;
+  }
+  const digest = st.size <= SMALL_HASH_BYTES ? sha256(await fs.readFile(p)) : await sha256LargeFile(p);
+  if (settled) {
+    if (DIGEST_CACHE.size >= DIGEST_CACHE_MAX) DIGEST_CACHE.clear();
+    DIGEST_CACHE.set(p, { stamp, digest });
+  }
+  return digest;
 }
 
 /**

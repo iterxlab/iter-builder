@@ -162,21 +162,44 @@ function loadModule(files) {
 /** 引擎实际使用的那份 esp_emu 模块（已初始化、日志已接到运行日志）：剖析脚本在它的 WasmEmulator.prototype 上套计时，在创建模拟器之前套上的对引擎的实例同样生效 */
 export async function espEmuModule(ctx) { return loadModule(await ensureEspEmu(ctx)); }
 
-/* 一个模拟器实例：构造与每个方法调用期间日志归这次运行（log 是这次运行的 ctx.log）；方法取自创建时的原型，调用方式与原来相同 */
+/* 高频只读状态查询方法（不触发 console 日志）：直接绑定免 try/finally 与 arguments 分配 */
+const DIRECT_EMU_METHODS = new Set(['cycles', 'cycles_per_us', 'faulted', 'needs_restart', 'has_default_rom']);
+
+/* 一个模拟器实例：构造与每个可能打日志的方法调用期间日志归这次运行（log 是这次运行的 ctx.log）；按形参数特化免 arguments 分配 */
 function wrapEmuMethod(fn, emu, sink) {
-  return function (a, b, c) {
+  const arity = fn.length;
+  if (arity === 0) {
+    return function () {
+      const outer = logSink;
+      logSink = sink;
+      try { return fn.call(emu); } finally { logSink = outer; }
+    };
+  }
+  if (arity === 1) {
+    return function (a) {
+      const outer = logSink;
+      logSink = sink;
+      try { return fn.call(emu, a); } finally { logSink = outer; }
+    };
+  }
+  if (arity === 2) {
+    return function (a, b) {
+      const outer = logSink;
+      logSink = sink;
+      try { return fn.call(emu, a, b); } finally { logSink = outer; }
+    };
+  }
+  if (arity === 3) {
+    return function (a, b, c) {
+      const outer = logSink;
+      logSink = sink;
+      try { return fn.call(emu, a, b, c); } finally { logSink = outer; }
+    };
+  }
+  return function (...args) {
     const outer = logSink;
     logSink = sink;
-    try {
-      const n = arguments.length;
-      if (n === 0) return fn.call(emu);
-      if (n === 1) return fn.call(emu, a);
-      if (n === 2) return fn.call(emu, a, b);
-      if (n === 3) return fn.call(emu, a, b, c);
-      return fn.apply(emu, arguments);
-    } finally {
-      logSink = outer;
-    }
+    try { return fn.apply(emu, args); } finally { logSink = outer; }
   };
 }
 
@@ -188,7 +211,9 @@ function emulatorFor(mod, chip, log) {
   try { emu = new mod.WasmEmulator(chip); } finally { logSink = outer; }
   const proto = mod.WasmEmulator.prototype;
   for (const name of Object.getOwnPropertyNames(proto)) {
-    if (name !== 'constructor' && typeof proto[name] === 'function') emu[name] = wrapEmuMethod(proto[name], emu, sink);
+    if (name !== 'constructor' && typeof proto[name] === 'function') {
+      emu[name] = DIRECT_EMU_METHODS.has(name) ? proto[name].bind(emu) : wrapEmuMethod(proto[name], emu, sink);
+    }
   }
   return emu;
 }
@@ -232,17 +257,17 @@ async function cpuTraceFor(cpu, elfFile, every) {
 /* 一次 run_until 走过的周期（cycles() 的增量）。越过请求是模拟器没守住边界（SIM_UNSUPPORTED，details.gap 'deadline-overshoot'）；
  * 一个周期都没走、又没有停机或复位请求，是模拟器停在了主机不知道的状态（BROWSER.md 列的其余提前停止原因——断点指令、等待虚拟器件应答——这里都没有用到），
  * 再请求也不会前进：两种情况都如实报错，不重试 */
-function advanced(emu, before, asked, chip, where) {
+function advanced(emu, before, asked, chip, atUs, deadlineUs) {
   const elapsed = emu.cycles() - before;
   if (elapsed > asked) {
-    throw fail('SIM_UNSUPPORTED', `esp-emu ${RELEASE.version} ran ${elapsed} cycles on ${chip} for a run_until bound of ${asked} at ${where.atUs} µs, past the host deadline at ${where.deadlineUs} µs`, {
+    throw fail('SIM_UNSUPPORTED', `esp-emu ${RELEASE.version} ran ${elapsed} cycles on ${chip} for a run_until bound of ${asked} at ${atUs} µs, past the host deadline at ${deadlineUs} µs`, {
       exit: EXIT.ENV,
-      details: { engine: 'esp-emu', engineVersion: RELEASE.version, chip, gap: 'deadline-overshoot', atUs: where.atUs, deadlineUs: where.deadlineUs, asked, elapsed },
+      details: { engine: 'esp-emu', engineVersion: RELEASE.version, chip, gap: 'deadline-overshoot', atUs, deadlineUs, asked, elapsed },
     });
   }
   if (elapsed === 0 && asked > 0 && !emu.faulted() && !emu.needs_restart()) {
-    throw fail('SIM_ENGINE_BROKEN', `esp-emu ${RELEASE.version} did not advance on ${chip} at ${where.atUs} µs: run_until(${asked}) ran no cycles without a fault or a restart request`, {
-      exit: EXIT.ENV, details: { engine: 'esp-emu', engineVersion: RELEASE.version, chip, atUs: where.atUs, asked },
+    throw fail('SIM_ENGINE_BROKEN', `esp-emu ${RELEASE.version} did not advance on ${chip} at ${atUs} µs: run_until(${asked}) ran no cycles without a fault or a restart request`, {
+      exit: EXIT.ENV, details: { engine: 'esp-emu', engineVersion: RELEASE.version, chip, atUs, asked },
     });
   }
   return elapsed;
@@ -297,24 +322,27 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
   };
   /* 模拟输入脚的电压写在模拟器的焊盘上（esp/pad-analog：联合仿真的 AnalogDrive），固件自己的 ADC 驱动去读；联合仿真只在电路真给了电压时才挂上 */
   const pads = createPadAnalog({ chip, version: RELEASE.version });
+  const onWifiFrame = (frame) => wifi?.onFrame?.(frame);
   /* 攒下的固件输出交给主机（行协议、串口） */
   const deliver = () => { const out = pending; pending = ''; if (out) hostlink.feed(out); };
   /* 网格点（或复位请求、停机的那一刻）：固件可见的一切主机侧效果在这里发生 */
-  const gridPoint = () => {
+  const gridPoint = (knownFault = false, knownRestart = false) => {
     deliver();
     /* 这一批里固件进了深度睡眠：CPU 从此不执行，这一步剩下的时间由运行循环按事件推进 */
     if (asleep) return;
     /* 模拟器停机：停机前的输出已交给主机，记下报告，运行在这一刻结束 */
-    if (emu?.faulted()) { fault = parseFaultReport(emu.fault_report(), clockUs); port.stop('fault'); return; }
+    if (knownFault || emu?.faulted()) { fault = parseFaultReport(emu.fault_report(), clockUs); port.stop('fault'); return; }
     trace?.sample(emu);
     /* 模拟器自己睡着时请求复位是唤醒（resume 做软件复位）；其余是固件自己重启（看门狗、崩溃、esp_restart），也是一次启动：之后要重新进 setup()；原因见 esp/boot.mjs */
-    if (emu?.needs_restart() && !(nativeSleep && port.sleep.nativeRestart())) {
+    if ((knownRestart || emu?.needs_restart()) && !(nativeSleep && port.sleep.nativeRestart())) {
       nativeSleep = false;
       emu.restart(); hostlink.reset(); port.sleep.forgetWake(); port.boot.restart('firmware');
     }
     pads.drain();
-    const tx = emu?.wifi_tx_drain();
-    if (tx?.length) splitWifiFrames(tx, (frame) => wifi?.onFrame?.(frame));
+    if (wifi) {
+      const tx = emu?.wifi_tx_drain();
+      if (tx?.length) splitWifiFrames(tx, onWifiFrame);
+    }
   };
   const hw = {
     nowUs: () => clockUs,
@@ -353,13 +381,18 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
         if (batch <= 0) { clockUs = stopUs; break; }
         const before = emu.cycles();
         const out = emu.run_until(batch);
-        ran += advanced(emu, before, batch, chip, { atUs: clockUs, deadlineUs: stopUs });
+        ran += advanced(emu, before, batch, chip, clockUs, stopUs);
         clockUs = baseUs + ran / perUs;
-        pending += out;
+        if (out) pending += out;
         /* 这一批越过的观测按各自时刻补读：它们看到的是网格点交付之前的世界（与截在那一刻时相同） */
         port.observeBefore(clockUs);
         if (port.stopped) break;
-        if (ran % BATCH === 0 || emu.faulted() || emu.needs_restart()) gridPoint();
+        if (ran % BATCH === 0) gridPoint(false, false);
+        else {
+          const f = emu.faulted();
+          if (f) gridPoint(true, false);
+          else if (emu.needs_restart()) gridPoint(false, true);
+        }
       }
     },
   };
@@ -419,15 +452,21 @@ export async function runEspEmu({ ctx, chip, flashImage, elfFile, durationMs, on
     const perUs = emu.cycles_per_us(); const perMs = perUs * 1000; const endCycles = Math.floor(durationMs * perMs);
     let serial = ''; const pins = []; const prev = [0, 0]; let ran = 0; let stoppedBy; let fault = null;
     const nowMs = () => ran / perMs;
-    const wallCap = Date.now() + 30_000 + durationMs * 30;
+    const deadlineUs = durationMs * 1000;
+    const wallStart = performance.now();
+    const wallCapMs = 30_000 + durationMs * 30;
     stopClock = simtime(nowMs);
-    let yieldedAt = performance.now();
+    let yieldedAt = wallStart;
+    let clockCheck = 0;
     while (ran < endCycles && !signal?.aborted) {
-      if (performance.now() - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
-      if (Date.now() >= wallCap) { stoppedBy = 'wall-limit'; break; }
+      if ((clockCheck++ & 15) === 0) {
+        const nowWall = performance.now();
+        if (nowWall - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
+        if (nowWall - wallStart >= wallCapMs) { stoppedBy = 'wall-limit'; break; }
+      }
       const before = emu.cycles(); const asked = Math.min(HEADLESS_BATCH, endCycles - ran);
       const out = emu.run_until(asked);
-      ran += advanced(emu, before, asked, chip, { atUs: Math.round(ran / perUs), deadlineUs: durationMs * 1000 });
+      ran += advanced(emu, before, asked, chip, Math.round(ran / perUs), deadlineUs);
       if (out) { serial += out; onSerial?.(out); }
       if (emu.faulted()) { fault = parseFaultReport(emu.fault_report(), ran / perUs); stoppedBy = 'fault'; break; }
       trace?.sample(emu);

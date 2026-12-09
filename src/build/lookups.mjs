@@ -83,9 +83,11 @@ async function listDir(root) {
   return out;
 }
 
-/* 不可变目录（平台、工具、库存储的版本目录）的清单进程级记忆 */
+/* 不可变目录（平台、工具、库存储的版本目录）的清单进程级记忆（附已落定同步快路径） */
 const fixedListings = new Map();
+const fixedListingsResolved = new Map();
 const fixedStats = new Map();
+const fixedStatsResolved = new Map();
 const preparedMemo = new Map();
 
 function prepareOne(name) {
@@ -122,36 +124,59 @@ export function forcedIncludes(argv) {
  *   mutable：不在平台/工具/库存储版本目录里的路径（内容可能变）；normDir：目录的规范化写法（构建目录、sketch 目录换占位符），进事实；
  *   digest：文件内容摘要（sha256 hex，读不到为 null），查找名按它记忆。
  */
-export function createLookups({ mutable: isMutable, normDir, digest: contentDigest, digestResolved = null }) {
+export function createLookups({ mutable: isMutable, normDir, digest: contentDigest, digestResolved = null, sharedVerdicts = null }) {
   /* 可变与否按路径记忆（判断要和每个不可变根做路径比较；核对条目时对数百个包含者所在目录反复问） */
-  const verdicts = new Map();
-  const mutable = (p) => { if (!verdicts.has(p)) verdicts.set(p, isMutable(p)); return verdicts.get(p); };
-  const local = new Map();
-  /* 先查两份记忆，第一次见到才判断可变与否 */
-  const remembered = (p, own, shared, make) => {
-    if (shared.has(p)) return shared.get(p);
-    if (own.has(p)) return own.get(p);
-    const v = make();
-    (mutable(path.resolve(p)) ? own : shared).set(p, v);
-    return v;
+  const verdicts = sharedVerdicts ?? new Map();
+  const mutable = (p) => {
+    let hit = verdicts.get(p);
+    if (hit === undefined) { hit = isMutable(p); verdicts.set(p, hit); }
+    return hit;
   };
-  const listing = (dir) => remembered(dir, local, fixedListings, () => listDir(dir));
+  const local = new Map();
+  const localResolved = new Map();
+  /* 先查两份记忆，第一次见到才判断可变与否；落定后同步写入 resolved Map 免后续 Promise 分配 */
+  const listingResolved = (dir) => fixedListingsResolved.get(dir) ?? localResolved.get(dir);
+  const listing = (dir) => {
+    const fast = fixedListingsResolved.get(dir) ?? localResolved.get(dir);
+    if (fast !== undefined) return fast;
+    if (fixedListings.has(dir)) return fixedListings.get(dir);
+    if (local.has(dir)) return local.get(dir);
+    const isMut = mutable(path.resolve(dir));
+    const target = isMut ? local : fixedListings;
+    const resolvedTarget = isMut ? localResolved : fixedListingsResolved;
+    const p = listDir(dir).then((set) => { resolvedTarget.set(dir, set); return set; });
+    target.set(dir, p);
+    return p;
+  };
   /* 含 .. 的名字照编译器的拼法 目录/名字 直接 stat；结果按路径记忆（目标在不可变目录里的进程级，可变的每实例一份）：
    * SDK 头文件里这类名字不少，每个条目核对时对每个目录都要问一遍 */
   const localStats = new Map();
-  const exists = (p) => remembered(p, localStats, fixedStats, () => isFile(p));
-  /* 名字在 dir 里有没有文件：不含 .. 的直接同步查清单（免 Promise.all 分配），含 .. 的仅对含 .. 项并行 stat（保序） */
+  const localStatsResolved = new Map();
+  const exists = (p) => {
+    const fast = fixedStatsResolved.get(p) ?? localStatsResolved.get(p);
+    if (fast !== undefined) return fast;
+    if (fixedStats.has(p)) return fixedStats.get(p);
+    if (localStats.has(p)) return localStats.get(p);
+    const isMut = mutable(path.resolve(p));
+    const target = isMut ? localStats : fixedStats;
+    const resolvedTarget = isMut ? localStatsResolved : fixedStatsResolved;
+    const pr = isFile(p).then((ok) => { resolvedTarget.set(p, ok); return ok; });
+    target.set(p, pr);
+    return pr;
+  };
+  const scanFiles = (files, names) => {
+    if (!files.size) return [];
+    const out = [];
+    for (let i = 0; i < names.length; i++) {
+      const entry = names[i];
+      if (files.has(entry.key)) out.push(entry.name);
+    }
+    return out;
+  };
+  /* 名字在 dir 里有没有文件：不含 .. 且清单已落定时同步扫描（零 Promise 分配），含 .. 的仅对含 .. 项并行 stat（保序） */
   const present = async (dir, names, hasDotted) => {
     const files = await listing(dir);
-    if (!hasDotted) {
-      if (!files.size) return [];
-      const out = [];
-      for (let i = 0; i < names.length; i++) {
-        const entry = names[i];
-        if (files.has(entry.key)) out.push(entry.name);
-      }
-      return out;
-    }
+    if (!hasDotted) return scanFiles(files, names);
     const dottedPromises = [];
     for (let i = 0; i < names.length; i++) {
       if (names[i].key === null) dottedPromises.push(exists(`${dir}/${names[i].name}`));
@@ -170,8 +195,31 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
     return out;
   };
 
-  /** 事实摘要：dirs 按搜索顺序（重复的只算第一次，同 GCC），files 是打开过的文件（其中可变目录里的包含者所在目录另算）。 */
-  async function digest(names, dirs, files) {
+  const dirsCache = new Map();
+  const resolveDirs = (dirs) => {
+    const key = dirs.length <= 1 ? (dirs[0] ?? '') : dirs.join('\0');
+    let hit = dirsCache.get(key);
+    if (hit) return hit;
+    const uniqueDirs = [];
+    const normDirs = [];
+    const seen = new Set();
+    for (let i = 0; i < dirs.length; i++) {
+      const d = path.resolve(dirs[i]);
+      const fd = fold(d);
+      if (seen.has(fd)) continue;
+      seen.add(fd);
+      uniqueDirs.push(d);
+      normDirs.push(normDir(d));
+    }
+    hit = { uniqueDirs, normDirs };
+    if (dirsCache.size >= 256) dirsCache.clear();
+    dirsCache.set(key, hit);
+    return hit;
+  };
+  const namesPrepCache = new WeakMap();
+  const prepareNames = (names) => {
+    let hit = namesPrepCache.get(names);
+    if (hit) return hit;
     const relative = [];
     const absNames = [];
     let hasDotted = false;
@@ -182,15 +230,15 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
       if (entry.key === null) hasDotted = true;
       relative.push(entry);
     }
-    const uniqueDirs = [];
-    const seen = new Set();
-    for (let i = 0; i < dirs.length; i++) {
-      const d = path.resolve(dirs[i]);
-      const fd = fold(d);
-      if (seen.has(fd)) continue;
-      seen.add(fd);
-      uniqueDirs.push(d);
-    }
+    hit = { relative, absNames, hasDotted };
+    namesPrepCache.set(names, hit);
+    return hit;
+  };
+
+  /** 事实摘要：dirs 按搜索顺序（重复的只算第一次，同 GCC），files 是打开过的文件（其中可变目录里的包含者所在目录另算）。 */
+  async function digest(names, dirs, files) {
+    const { relative, absNames, hasDotted } = prepareNames(names);
+    const { uniqueDirs, normDirs } = resolveDirs(dirs);
     const includerSeen = new Set();
     const includers = [];
     for (let i = 0; i < files.length; i++) {
@@ -199,14 +247,38 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
       includerSeen.add(d);
       if (mutable(d)) includers.push([normDir(d), d]);
     }
-    includers.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    if (includers.length > 1) includers.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    /* 快路径：不含 .. 与绝对路径名，且所有目录清单均已在内存落定时全同步计算（免 Promise.all 分配） */
+    if (!hasDotted && !absNames.length) {
+      let allReady = true;
+      for (let i = 0; i < uniqueDirs.length; i++) {
+        if (listingResolved(uniqueDirs[i]) === undefined) { allReady = false; break; }
+      }
+      if (allReady) {
+        for (let i = 0; i < includers.length; i++) {
+          if (listingResolved(includers[i][1]) === undefined) { allReady = false; break; }
+        }
+      }
+      if (allReady) {
+        const parts = [];
+        for (let i = 0; i < uniqueDirs.length; i++) {
+          const hits = scanFiles(listingResolved(uniqueDirs[i]), relative);
+          if (hits.length) parts.push(['dir', normDirs[i], hits]);
+        }
+        for (let i = 0; i < includers.length; i++) {
+          const hits = scanFiles(listingResolved(includers[i][1]), relative);
+          if (hits.length) parts.push(['includer', includers[i][0], hits]);
+        }
+        return sha256(JSON.stringify(parts));
+      }
+    }
     const [dirHits, includerHits, absHits] = await Promise.all([
       Promise.all(uniqueDirs.map((d) => present(d, relative, hasDotted))),
       includers.length ? Promise.all(includers.map(([, d]) => present(d, relative, hasDotted))) : [],
       absNames.length ? Promise.all(absNames.map((n) => isFile(n))) : [],
     ]);
     const parts = [];
-    for (let i = 0; i < uniqueDirs.length; i++) if (dirHits[i].length) parts.push(['dir', normDir(uniqueDirs[i]), dirHits[i]]);
+    for (let i = 0; i < uniqueDirs.length; i++) if (dirHits[i].length) parts.push(['dir', normDirs[i], dirHits[i]]);
     for (let i = 0; i < includers.length; i++) if (includerHits[i].length) parts.push(['includer', includers[i][0], includerHits[i]]);
     for (let i = 0; i < absNames.length; i++) parts.push(['absolute', absNames[i], absHits[i]]);
     return sha256(JSON.stringify(parts));

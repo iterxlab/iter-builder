@@ -6,7 +6,9 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { EXIT, IterError } from './core/errors.mjs';
-import { COMMANDS, usage } from './commands.mjs';
+
+const RUNTIME_INFO_USAGE = 'iterb runtime-info [--json]      package version, API contract and runtime implementation identity';
+const formatRuntimeInfo = (r) => `${r.package.name}@${r.package.version}  API ${r.apiVersion}\n${r.implementation.scope} ${r.implementation.algorithm}:${r.implementation.digest}`;
 
 const GLOBAL = new Set(['json', 'verbose', 'quiet', 'help']);
 
@@ -51,8 +53,20 @@ function printError(e, json) {
 
 export async function main(argv) {
   const [name, ...rest] = argv;
-  if (!name || name === 'help' || name === '--help' || name === '-h') { process.stdout.write(usage()); return EXIT.OK; }
+  if (!name || name === 'help' || name === '--help' || name === '-h') { process.stdout.write((await import('./commands.mjs')).usage()); return EXIT.OK; }
   if (name === '--version' || name === 'version') { process.stdout.write(`${(await import('./version.mjs')).VERSION}\n`); return EXIT.OK; }
+  if (name === 'runtime-info') {
+    let json = rest.includes('--json');
+    try {
+      const { flags } = parseArgs(rest);
+      json = Boolean(flags.json);
+      if (flags.help) { process.stdout.write(`${RUNTIME_INFO_USAGE}\n`); return EXIT.OK; }
+      const { runtimeInfo } = await import('./runtime-info.mjs');
+      printResult(await runtimeInfo(), json, formatRuntimeInfo);
+      return EXIT.OK;
+    } catch (e) { return printError(e, json); }
+  }
+  const { COMMANDS } = await import('./commands.mjs');
   const cmd = COMMANDS[name];
   let json = rest.includes('--json');
   if (!cmd) return printError(new IterError('USAGE', `unknown command "${name}"`, { exit: EXIT.USAGE, fix: 'iterb help' }), json);
@@ -60,9 +74,10 @@ export async function main(argv) {
     const { flags, positional } = parseArgs(rest, cmd.args);
     json = Boolean(flags.json);
     if (flags.help) { process.stdout.write(`${cmd.usage}\n`); return EXIT.OK; }
-    /* --json：stdout 只有信封，进度以 NDJSON 事件走 stderr（--quiet 时连事件也不要）；context:false 命令免加载 context/log 模块 */
+    /* --json：stdout 只有信封，进度以 NDJSON 事件走 stderr（--quiet 时连事件也不要）；context:false 或按 flags 返回 false 时免加载 context/log 模块 */
     let ctx;
-    if (cmd.context !== false) {
+    const needContext = typeof cmd.context === 'function' ? cmd.context(flags) : cmd.context !== false;
+    if (needContext) {
       const [{ createContext }, logMod] = await Promise.all([
         import('./context.mjs'),
         json && !flags.quiet ? import('./core/log.mjs') : Promise.resolve(null),

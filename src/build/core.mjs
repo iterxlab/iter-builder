@@ -13,7 +13,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { dirs } from '../core/config.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
-import { exists, renameRetry, rmrf, sha256, walkFiles } from '../core/fsx.mjs';
+import { exists, renameRetry, rmrf, sha256, sha256FileCached, walkFiles } from '../core/fsx.mjs';
 import { compileUnits, objectPath, unitCommands } from './compile.mjs';
 import { buildRecipeContext, recipeCommand, responseFileDigests, runCommand, runHooks } from './recipe.mjs';
 
@@ -48,7 +48,7 @@ const SKETCH_HEADER = /\.(h|hh|hpp|hxx|inc)$/;
 async function sketchHeaderDigest(dir) {
   if (!dir) return 'none';
   const headers = (await walkFiles(dir).catch(() => [])).filter((f) => SKETCH_HEADER.test(f)).sort();
-  const parts = await Promise.all(headers.map(async (f) => `${path.relative(dir, f)}:${sha256(await fs.readFile(f))}`));
+  const parts = await Promise.all(headers.map(async (f) => `${path.relative(dir, f)}:${await sha256FileCached(f)}`));
   return sha256(parts.join('\n'));
 }
 

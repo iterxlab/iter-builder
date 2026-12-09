@@ -25,7 +25,7 @@ import path from 'node:path';
 import { abortError, anySignal } from '../core/abort.mjs';
 import { createInflight, dedupe } from '../core/jobs.mjs';
 import { fail } from '../core/errors.mjs';
-import { exists, readJson, sha256, touch, writeFileAtomic, writeJsonAtomic } from '../core/fsx.mjs';
+import { exists, readJson, sha256, touch, writeFileAtomic } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
 import { librarySources } from '../arduino/libraries.mjs';
 import { buildRecipeContext, COMMAND_TIMEOUT_MS, commandError, quoteList, recipeCommand } from './recipe.mjs';
@@ -104,9 +104,16 @@ function createPreprocessor(props) {
   const at = context.opts.cwd ? { cwd: context.opts.cwd } : {};
   /* keyCmd 另带 includeDirs（本次的 include 集，随项目导入的库而变）与 shared（{includes} 为空的同一命令）：
    * 键不含这份列表，它对结论的影响由条目里的 include 解析事实核对（与目标文件缓存同一套，objcache 的 resolution） */
+  const sharedMemo = new Map();
   const keyed = (cmd, render, file, includes) => {
-    const { line, argv } = includes.length === 0 ? cmd : render(file, [], false);
-    return { ...cmd, includeDirs: includes, shared: { line, argv } };
+    if (includes.length === 0) return { ...cmd, includeDirs: includes, shared: { line: cmd.line, argv: cmd.argv } };
+    let shared = sharedMemo.get(file);
+    if (!shared) {
+      const { line, argv } = render(file, [], false);
+      shared = { line, argv };
+      sharedMemo.set(file, shared);
+    }
+    return { ...cmd, includeDirs: includes, shared };
   };
   return (file, includes) => {
     if (canonical) {
@@ -282,30 +289,71 @@ function createResultCache({ root, keyer }) {
   /* cmd：本次的键命令（带 includeDirs）；file：源文件。解析事实用到的打开过的文件 = 源文件 + 可变依赖（不可变目录里的包含者所在目录不会变） */
   const valid = async (entry, src, cmd, file) => {
     if (!entry || !(entry.header === null || typeof entry.header === 'string') || !Array.isArray(entry.deps)
-      || !entry.deps.every((d) => Array.isArray(d) && d.length === 2 && d.every((v) => typeof v === 'string'))
       || (entry.full && entry.full !== src.full)) return false;
-    const absList = entry.deps.map(([n]) => keyer.denormDep(n));
-    if (absList.some((p) => !p)) return false;
-    const digests = await Promise.all(absList.map((abs) => keyer.digest(abs)));
-    for (let i = 0; i < entry.deps.length; i++) if (digests[i] !== entry.deps[i][1]) return false;
+    const deps = entry.deps;
+    const len = deps.length;
+    const absList = new Array(len);
+    const { digestResolved } = keyer;
+    let waiting = null;
+    for (let i = 0; i < len; i++) {
+      const d = deps[i];
+      if (!Array.isArray(d) || d.length !== 2 || typeof d[0] !== 'string' || typeof d[1] !== 'string') return false;
+      const p = keyer.denormDep(d[0]);
+      if (!p) return false;
+      absList[i] = p;
+      const hit = digestResolved?.get(p);
+      if (hit !== undefined) {
+        if (hit !== d[1]) return false;
+      } else {
+        (waiting ??= []).push([i, keyer.digest(p)]);
+      }
+    }
+    if (waiting) {
+      const digests = await Promise.all(waiting.map((w) => w[1]));
+      for (let j = 0; j < waiting.length; j++) if (digests[j] !== deps[waiting[j][0]][1]) return false;
+    }
     return keyer.sameResolution(entry.resolve, cmd, [file, ...absList]);
   };
   return {
     /* 有全局缓存根时结论可在构建之间共用：进行中去重按 缓存根 + 键 登记 */
     scope: root,
     async find(key, src, local, cmd, file) {
-      for (const entry of Array.isArray(local) ? local : []) if (await valid(entry, src, cmd, file)) return entry;
+      if (Array.isArray(local) && local.length) {
+        /* 多步缺失链（同键多条目）按 includeDirs 长度优先试探最可能命中的条目，未中再扫其余条目，语义完全等价 */
+        const incLen = cmd.includeDirs?.length ?? 0;
+        let tried = -1;
+        if (local.length > 1) {
+          for (let i = 0; i < local.length; i++) {
+            const e = local[i];
+            if (e && e._n === incLen) {
+              tried = i;
+              if (await valid(e, src, cmd, file)) return e;
+              break;
+            }
+          }
+        }
+        for (let i = 0; i < local.length; i++) {
+          if (i === tried) continue;
+          if (await valid(local[i], src, cmd, file)) return local[i];
+        }
+      }
       if (!root) return null;
       const dir = dirOf(key);
       /* 最近使用（容量上限按它淘汰，store/gc 的 trimCaches）：读之前记下；键目录不存在 = 未命中 */
       if (!(await touch(dir))) return null;
       const names = (await fs.readdir(dir).catch(() => [])).filter((n) => n.endsWith('.json')).sort();
       if (!names.length) return null;
-      /* 并发读全部候选 JSON（上限 MAX_ENTRIES=64），仍按排序顺序校验，保持确定性 */
-      const entries = await Promise.all(names.map((name) => readJson(path.join(dir, name), null).catch(() => null)));
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i];
-        if (await valid(entry, src, cmd, file)) return entry;
+      /* 分批并发读候选 JSON（每批 8 个），按排序顺序校验，命中即停免读满 64 份 */
+      const BATCH = 8;
+      for (let off = 0; off < names.length; off += BATCH) {
+        const end = Math.min(off + BATCH, names.length);
+        const entries = end - off === 1
+          ? [await readJson(path.join(dir, names[off]), null).catch(() => null)]
+          : await Promise.all(names.slice(off, end).map((name) => readJson(path.join(dir, name), null).catch(() => null)));
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (await valid(entry, src, cmd, file)) return entry;
+        }
       }
       return null;
     },
@@ -385,16 +433,30 @@ export function createPredictor({ resolver, sourcesOf, skip = new Set() }) {
 }
 
 /* ------------------------------------------------------------------ *
- *  并行预处理槽：关键路径（主循环正在等的文件、它的推测链）优先，后台推测其次。
+ *  并行预处理槽：关键路径（主循环正在等的文件、它的推测链）优先，后台推测其次（O(1) 队头索引）。
  * ------------------------------------------------------------------ */
 function createSlots(jobs) {
-  let active = 0; const urgent = []; const background = [];
+  let active = 0;
+  let urgent = []; let urgentHead = 0;
+  let background = []; let bgHead = 0;
   return {
     acquire(first) {
       if (active < jobs) { active++; return Promise.resolve(); }
       return new Promise((r) => (first ? urgent : background).push(r));
     },
-    release() { const next = urgent.shift() ?? background.shift(); if (next) next(); else active--; },
+    release() {
+      let next = null;
+      if (urgentHead < urgent.length) {
+        next = urgent[urgentHead++];
+        if (urgentHead === urgent.length) { urgent.length = 0; urgentHead = 0; }
+        else if (urgentHead >= 64) { urgent = urgent.slice(urgentHead); urgentHead = 0; }
+      } else if (bgHead < background.length) {
+        next = background[bgHead++];
+        if (bgHead === background.length) { background.length = 0; bgHead = 0; }
+        else if (bgHead >= 64) { background = background.slice(bgHead); bgHead = 0; }
+      }
+      if (next) next(); else active--;
+    },
   };
 }
 
@@ -433,15 +495,16 @@ function createProbe({ props, cache, memo, record, results, keyer, jobs, limit, 
   const runs = new Map(); // file → [{includes, result: Promise}]，按发起顺序
   const all = [];
   const publications = [];
-  /* 键（同一文件 + include 集只算一次）与缓存条目：本地一级缓存 → 全局缓存，条目的依赖都要核对 */
+  /* 键（带 includeDirs 时直接键不依赖 includes，按 file 记忆只算一次）与缓存条目：本地一级缓存 → 全局缓存，条目的依赖都要核对 */
   const lookup = async (file, includes) => {
     if (!digests.has(file)) digests.set(file, sourceDigests(file, memo.known[file], since).then((d) => { if (d.stamp) memo.next[file] = d; return d; }));
     const src = await digests.get(file);
     const id = `${file}\n${includes.join('\n')}`;
     let cmd = cmds.get(id);
     if (!cmd) { cmd = command(file, includes); cmds.set(id, cmd); }
-    if (!keys.has(id)) keys.set(id, keyer.key(cmd.keyCmd, file).then((base) => base && sha256(`${CACHE_VERSION}\n${base}\n${src.head}`)));
-    const key = await keys.get(id); // null：include 搜索里有无法核对的可变目录，不缓存
+    const keyId = cmd.keyCmd.includeDirs ? file : id;
+    if (!keys.has(keyId)) keys.set(keyId, keyer.key(cmd.keyCmd, file).then((base) => base && sha256(`${CACHE_VERSION}\n${base}\n${src.head}`)));
+    const key = await keys.get(keyId); // null：include 搜索里有无法核对的可变目录，不缓存
     let hit = null;
     if (key) {
       hit = foundHits.get(id) ?? await results.find(key, src, cache[key], cmd.keyCmd, file);
@@ -462,7 +525,7 @@ function createProbe({ props, cache, memo, record, results, keyer, jobs, limit, 
     } finally { slots.release(); }
     const entry = r.conclusive && key ? await results.entryOf(r, src, cmd.keyCmd, file) : null;
     if (entry) {
-      record(key, entry);
+      record(key, entry, includes.length);
       const published = results.publish(key, entry).catch(() => {}); // 全局缓存写不进只损失共用，不影响本次结论
       publications.push(published);
       await published;
@@ -472,13 +535,14 @@ function createProbe({ props, cache, memo, record, results, keyer, jobs, limit, 
   /* origin：结论从哪来——'cache'（发现缓存里本来就有）| 'shared'（等并行构建的同一预处理发布后查到）| 'run'（本构建自己跑的） */
   const hitOf = (looked, includes, origin = 'cache') => {
     if (!looked.hit) return null;
-    record(looked.key, looked.hit);
+    record(looked.key, looked.hit, includes.length);
     return { key: looked.key, includes, header: looked.hit.header, conclusive: true, origin };
   };
   /* 冷缓存时同一进程里并行的发现（设备版与仿真版）会同时缺同一结论：按 全局缓存根 + 键 只让一个构建预处理，
    * 其余等它发布后重新 lookup（条目照样逐项核对），仍未命中（它失败、被撤销或结论对本构建不成立）就重新认领、自己跑 */
   const probe = async (file, includes, first, stop) => {
     const looked = await lookup(file, includes);
+    if (looked.hit) return hitOf(looked, includes);
     const { key } = looked;
     /* 并行的构建正为同一 include 集跑排序用的那次预处理（trace）：等它，结论相同 */
     const shared = key && results.scope ? traces.get(`${results.scope}\n${key}\n${keyer.variant(looked.cmd.keyCmd)}`) : null;
@@ -586,7 +650,8 @@ function dirPrefix(d) {
 export async function discoverLibraries({ props, sources, baseIncludes, resolver, buildDir, log, jobs = 4, slots = null, signal,
   keyer = commandKeyer({ identity: '', buildDir }), cacheRoot = null, onSketch = null, compiler = null, progress = NO_DISCOVERY }) {
   const cacheFile = path.join(buildDir, 'includes.cache.json');
-  const saved = await readJson(cacheFile, {});
+  const rawSaved = await fs.readFile(cacheFile, 'utf8').catch((e) => { if (e.code === 'ENOENT') return null; throw e; });
+  const saved = rawSaved !== null ? JSON.parse(rawSaved) : {};
   const cache = saved.version === CACHE_VERSION ? saved.keys ?? {} : {};
   const memo = { known: saved.version === CACHE_VERSION ? saved.sources ?? {} : {}, next: {} };
   const next = {};
@@ -603,13 +668,14 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
   const built = new Set();
   const onCompiled = (file) => { if (!built.has(file)) { built.add(file); progress.compiled(); } };
   const recorded = new Map();
-  const record = (k, v) => {
-    const s = JSON.stringify(v);
+  const record = (k, v, incLen = undefined) => {
+    const stored = incLen !== undefined && v._n !== incLen ? { ...v, _n: incLen } : v;
+    const s = JSON.stringify(stored);
     let set = recorded.get(k);
     if (!set) { set = new Set(); recorded.set(k, set); }
     if (set.has(s)) return;
     set.add(s);
-    (next[k] ??= []).push(v);
+    (next[k] ??= []).push(stored);
   };
   const probe = createProbe({ props, cache, memo, record, results, keyer, jobs, limit: slots, signal: spec.signal,
     compiler, unitOf: (file) => units.get(file) ?? null, previous, onCompiled });
@@ -622,12 +688,17 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
   const imported = (lib) => importedSet.has(lib);
   const skip = new Set();
   const predictChain = createPredictor({ resolver, sourcesOf, skip });
-  /* 缺失链的提前起跑：先沿缓存走（缓存答得上的步不起进程），从第一个缓存未命中的步起按静态推测把后续各步一起起跑 */
+  /* 缺失链的提前起跑：先沿缓存走（缓存答得上的步不起进程），从第一个缓存未命中的步起按静态推测把后续各步一起起跑；整链已全命中缓存时后续重试跳过重复漫步 */
+  const fullyCached = new Set();
   const lookahead = async (file) => {
+    if (fullyCached.has(file)) return [];
     let cur = [...includes]; const extra = [];
     for (let hit = await probe.cached(file, cur); hit; hit = await probe.cached(file, cur)) {
       const lib = hit.header && resolver.resolve(hit.header);
-      if (!lib || imported(lib) || extra.includes(lib)) return [];
+      if (!lib || imported(lib) || extra.includes(lib)) {
+        if (!hit.header) fullyCached.add(file);
+        return [];
+      }
       extra.push(lib);
       cur = [...cur, ...(await sourcesOf(lib)).includes];
     }
@@ -748,6 +819,9 @@ export async function discoverLibraries({ props, sources, baseIncludes, resolver
     await probe.settle();
     signal?.removeEventListener('abort', stop);
   }
-  await writeJsonAtomic(cacheFile, { version: CACHE_VERSION, keys: next, sources: memo.next, includes }).catch((e) => { throw fail('BUILD_DIR_UNWRITABLE', String(e.message)); });
+  const cacheText = JSON.stringify({ version: CACHE_VERSION, keys: next, sources: memo.next, includes });
+  if (cacheText !== rawSaved) {
+    await writeFileAtomic(cacheFile, cacheText).catch((e) => { throw fail('BUILD_DIR_UNWRITABLE', String(e.message)); });
+  }
   return { libraries, includes };
 }

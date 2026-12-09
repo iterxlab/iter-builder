@@ -36,7 +36,7 @@ import { installLibrary, libraryIndexVersion, parseLibraryPins, sameLibraryName,
 import { anySignal, withSignal } from '../core/abort.mjs';
 import { buildJobs, processJobLimit } from '../core/jobs.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
-import { exists, readJson, rmrf, sha256, sha256File, touch, withLock, writeJsonAtomic } from '../core/fsx.mjs';
+import { exists, readJson, rmrf, sha256, sha256File, touch, withLock, writeFileAtomic, writeJsonCompactAtomic } from '../core/fsx.mjs';
 import { ensureReferencedTools, resolveBoard } from '../arduino/context.mjs';
 import { createResolver, libraryRoots, scanLibraries } from '../arduino/libraries.mjs';
 import { parseFqbn } from '../arduino/platform.mjs';
@@ -53,7 +53,7 @@ import { listArtifacts, measureSize, mergeBootloader, writeCompileCommands } fro
 import { buildProgress } from './progress.mjs';
 import { buildRecipeContext, quoteList, RECIPE_CWD, recipeCommand, recipeCwd, runCommand, runHooks } from './recipe.mjs';
 import { useNativeTools } from '../native/index.mjs';
-import { buildDirLock, trimCaches } from '../store/gc.mjs';
+import { buildDirLock, shouldTrimAfterBuild, trimCaches } from '../store/gc.mjs';
 
 const BUILD_VARIANTS = new Set(['device', 'sim']);
 
@@ -175,15 +175,22 @@ function applyProperties(props, list) {
   }
 }
 
-/* 构建选项变了（板卡/平台/工具）→ 整个构建目录作废，避免新旧目标混链 */
+/* 构建选项变了（板卡/平台/工具）→ 整个构建目录作废，避免新旧目标混链；无变化时跳过重复原子写盘 */
 async function prepareBuildDir(buildDir, board, clean) {
   const options = { fqbn: board.fqbn, platform: `${board.platform.id}@${board.platform.version}`, dir: board.platform.dir,
     tools: board.tools.map((t) => `${t.packager}:${t.name}@${t.version}`), properties: board.overrides ?? [] };
   const file = path.join(buildDir, 'build.options.json');
-  const old = await readJson(file, null);
-  if (clean || JSON.stringify(old) !== JSON.stringify(options)) await rmrf(buildDir);
+  const nextText = `${JSON.stringify(options, null, 2)}\n`;
+  if (!clean) {
+    const oldText = await fs.readFile(file, 'utf8').catch(() => null);
+    if (oldText === nextText) return;
+    const old = oldText !== null ? (() => { try { return JSON.parse(oldText); } catch { return null; } })() : null;
+    if (JSON.stringify(old) !== JSON.stringify(options)) await rmrf(buildDir);
+  } else {
+    await rmrf(buildDir);
+  }
   await fs.mkdir(buildDir, { recursive: true });
-  await writeJsonAtomic(file, options);
+  await writeFileAtomic(file, nextText);
 }
 
 function findLockedArchive(archives, pin) {
@@ -298,7 +305,7 @@ async function onDemandArchive(props, buildDir, objects, opts) {
   ]);
   if (fileExists && JSON.stringify(oldStamp) === JSON.stringify(members)) return file;
   await archive(props, file, objects, opts, 'archive on-demand units');
-  await writeJsonAtomic(stamp, members);
+  await writeJsonCompactAtomic(stamp, members);
   return file;
 }
 
@@ -315,17 +322,50 @@ async function objcopy(props, opts) {
  *  链接戳：链接之后的一切（link → objcopy → size → postbuild）只取决于全部配方命令、目标文件与
  *  构建目录顶层文件（prebuild 生成的 partitions.csv/bootloader 与上次产物）。三者与上次构建结束时一致
  *  → 产物必然不变，整段跳过；任何一个变了（含删掉产物）就照常执行。
+ *  预检时先核对 objectsKey（配方 + 目标文件 stat）与顶层文件名清单，不匹配则直接短路跳过旧产物哈希；
+ *  对 stat 未变且已落定（>1s）的顶层文件复用上次 stamp 中的 sha256，并将本次产物摘要直传 listArtifacts 免二次哈希。
  * ------------------------------------------------------------------ */
 const STAMP = 'link.stamp.json';
 const OWN = new Set([STAMP, 'build.options.json', 'includes.cache.json', 'compile_commands.json']);
+const FILE_SETTLE_MS = 1000;
 
-async function linkKey(buildDir, recipeText, objects) {
+async function snapshotTopFiles(buildDir, top, prevFiles, now) {
+  const stats = await Promise.all(top.map((n) => fs.stat(path.join(buildDir, n))));
+  const files = Object.create(null);
+  for (let i = 0; i < top.length; i++) files[top[i]] = null;
+  const hashes = await Promise.all(top.map(async (n, i) => {
+    const st = stats[i];
+    const fstamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    const prev = prevFiles?.[n];
+    const settled = Math.max(st.mtimeMs, st.ctimeMs) < now - FILE_SETTLE_MS;
+    const digest = prev && settled && prev.stamp === fstamp ? prev.sha256 : await sha256File(path.join(buildDir, n), st);
+    files[n] = { stamp: fstamp, sha256: digest, size: st.size };
+    return `${n}:${digest}`;
+  }));
+  return { files, hashes };
+}
+
+async function computeLinkState(buildDir, recipeText, objects, prevStamp = null, { checkOnly = false } = {}) {
   const [stats, top] = await Promise.all([
     Promise.all(objects.map(async (f) => { const st = await fs.stat(f).catch(() => null); return `${f}:${st?.mtimeMs}:${st?.size}`; })),
     fs.readdir(buildDir, { withFileTypes: true }).then((entries) => entries.filter((d) => d.isFile() && !OWN.has(d.name)).map((d) => d.name).sort()),
   ]);
-  const hashes = await Promise.all(top.map(async (n) => `${n}:${await sha256File(path.join(buildDir, n))}`));
-  return sha256([recipeText, ...stats, ...hashes].join('\n'));
+  const objectsKey = sha256([recipeText, ...stats].join('\n'));
+  if (checkOnly) {
+    if (!prevStamp) return { upToDate: false, key: null, objectsKey, files: null };
+    if (prevStamp.objectsKey !== undefined) {
+      if (prevStamp.objectsKey !== objectsKey) return { upToDate: false, key: null, objectsKey, files: null };
+      const prevFiles = prevStamp.files;
+      if (prevFiles) {
+        const prevNames = Object.keys(prevFiles);
+        if (prevNames.length !== top.length) return { upToDate: false, key: null, objectsKey, files: null };
+        for (let i = 0; i < top.length; i++) if (!Object.hasOwn(prevFiles, top[i])) return { upToDate: false, key: null, objectsKey, files: null };
+      }
+    }
+  }
+  const { files, hashes } = await snapshotTopFiles(buildDir, top, prevStamp?.files ?? null, Date.now());
+  const key = sha256([recipeText, ...stats, ...hashes].join('\n'));
+  return { upToDate: Boolean(prevStamp) && prevStamp.key === key, key, objectsKey, files };
 }
 
 /**
@@ -392,13 +432,13 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
       identity: [`${board.platform.id}@${board.platform.version}`, board.platform.dir, ...board.tools.map((x) => `${x.packager}:${x.name}@${x.version}`)].join('\n'),
       immutableRoots: [board.platform.dir, ...board.tools.map((x) => x.dir), ...libs.filter((l) => l.root.store).map((l) => l.dir)],
     };
-    /* 全局目标文件缓存：每个编译阶段开始时新建（入缓存的“依赖未在构建中被改动”判断以阶段开始为基准） */
-    const objectCache = () => createObjectCache({ root: path.join(dirs(ctx.env).cache, 'objects'), ...cacheScope });
+    /* 全局目标文件缓存：跨阶段共享不可变路径与响应文件记忆，每阶段保持独立 since 基准 */
+    const keyer = commandKeyer(cacheScope);
+    const objectCache = () => createObjectCache({ root: path.join(dirs(ctx.env).cache, 'objects'), ...cacheScope, shared: keyer._shared });
     const base = [board.props.get('build.core.path'), board.props.get('build.variant.path')].filter(Boolean);
     const sketchObject = (source) => objectPath(buildDir, 'sketch', path.join(buildDir, 'sketch'), source);
     /* sketch 提前编译（./early）：sketch 链一定下就与剩余的库源文件发现并行编译 sketch；它证明了串行时必然同样失败的错误立即停掉发现、以它失败 */
     const discovery = new AbortController();
-    const keyer = commandKeyer(cacheScope);
     const early = createEarlySketch({ props: board.props, units: staged.sources.map((source) => ({ source, object: sketchObject(source) })), libs, keyer, objectCache,
       opts, onFailure: (e) => discovery.abort(e), owner: variant });
     /* 两遍合一遍（./early 的 createEarlyLibraries）：库源文件的发现预处理就是它的真编译，库阶段采纳目标文件；全部在发现之内结束（discover 返回前全部了结） */
@@ -447,8 +487,10 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
     const linked = [...direct, ...lb.objects, ...core.variantObjects, ...archives, core.archive];
     const stampFile = path.join(buildDir, STAMP);
     const stamp = await readJson(stampFile, null);
-    const upToDate = Boolean(stamp) && stamp.key === (await linkKey(buildDir, recipeText, linked));
+    const preLink = await computeLinkState(buildDir, recipeText, linked, stamp, { checkOnly: true });
+    const upToDate = preLink.upToDate;
     let { bootloader, size } = upToDate ? stamp : {};
+    let artifactFiles = upToDate ? preLink.files : null;
     if (!upToDate) {
       progress.phase('link');
       await link(board, [...direct, ...lb.objects], core, lb.ldflags, opts, archives);
@@ -458,13 +500,16 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
       size = await measureSize(board.props, opts);
       await runHooks(board.props, 'postbuild', opts);
       t = lap('objcopy', t);
-      await writeJsonAtomic(stampFile, { key: await linkKey(buildDir, recipeText, linked), bootloader, size });
+      const postLink = await computeLinkState(buildDir, recipeText, linked, stamp);
+      artifactFiles = postLink.files;
+      await writeJsonCompactAtomic(stampFile, { key: postLink.key, objectsKey: postLink.objectsKey, files: postLink.files, bootloader, size });
     }
     await writeCompileCommands(buildDir, [...sk.commands, ...lb.commands, ...core.commands]);
     /* 这次编译了单元（新条目入了全局缓存；新的构建目录必然如此：暂存的 sketch 带着它的 #line 路径，sketch 单元总要编译）：
      * 目标文件 + 发现缓存 + 缺省位置的构建目录按最近最少使用淘汰到容量上限（cfg.cacheLimit），本次用过的在宽限期内不动；本构建持有自己目录的锁，淘汰不会动它 */
-    if (sk.compiled + lb.compiled + core.compiled > 0) await trimCaches(ctx, { writtenBy: cacheWritten });
-    const artifacts = await listArtifacts(buildDir, sketch.mainFile);
+    const compiledTotal = sk.compiled + lb.compiled + core.compiled;
+    if (shouldTrimAfterBuild(ctx, compiledTotal)) await trimCaches(ctx, { writtenBy: cacheWritten });
+    const artifacts = await listArtifacts(buildDir, sketch.mainFile, artifactFiles);
     const td = performance.now();
     if (data) progress.phase('image', 'filesystem image');
     const image = data ? await makeDataImage(ctx, board, data, { buildDir, project: sketch.mainFile, signal: req.signal }) : null;

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 core/config 的 dirs，core/errors 的 fail/EXIT，core/fsx 的 rmrf，./install 的 dependedTools，node:fs。
  * [OUTPUT]: 对外提供 collectGarbage(ctx, {all, scope}) → {freedBytes, removed[]}（scope: 'build' 只清编译缓存，见下）、trimCaches(ctx, {limit, now, writtenBy}) → {totalBytes, freedBytes, removed[]}（全局目标文件 + 依赖发现缓存 + 缺省位置的构建目录按最近最少使用淘汰到容量上限；
- *           writtenBy = 调用方缓存写入全部结束的时刻：同一进程里同一缓存与上限的淘汰正在进行、且在它之后才开始扫描时直接共用那一次的结果）、
+ *           writtenBy = 调用方缓存写入全部结束的时刻：同一进程里同一缓存与上限的淘汰正在进行、且在它之后才开始扫描时直接共用那一次的结果）、shouldTrimAfterBuild(ctx, compiledUnits)（构建尾部节流门禁：无上限或距上次扫描未满 60s 且保守增量远低于上限时跳过冗余全盘扫描）、
  *           buildDirLock(dir)（构建目录唯一的锁路径 <dir>.lock）、useBuildDir(env, dir) → release()（仿真运行期间读用 cache/builds/<键>：占用中不被淘汰或 gc 移走；别处的目录不管）、USE_GRACE_MS。
  * [POS]: store 的空间回收；清理可再生的缓存（构建目录、全局 core 缓存、目标文件缓存与依赖发现缓存、残留下载与已不存在进程留下的解包暂存——平台/工具与库存储里的都算）与被取代的工具版本，已装平台与已发布的库版本永不触碰。
  *        容量上限（cfg.cacheLimit，ITERB_CACHE_LIMIT / config.json 的 cacheLimit，缺省 2 GiB）：淘汰单位是缓存键目录（cache/objects 与 cache/discovery 下的 <xx>/<键>）与缺省位置的构建目录（cache/builds/<键>），
@@ -20,10 +20,55 @@ import os from 'node:os';
 import path from 'node:path';
 import { dirs } from '../core/config.mjs';
 import { EXIT, fail } from '../core/errors.mjs';
-import { processAlive, rmrf, touch, withLock } from '../core/fsx.mjs';
+import { processAlive, rmrf, touch, withLock, writeFileAtomic } from '../core/fsx.mjs';
 import { dependedTools } from './install.mjs';
 
-const SCAN_CONCURRENCY = 24;
+const SCAN_CONCURRENCY = 64;
+const SIZE_INDEX_VERSION = 1;
+const SIZE_INDEX_FILE = 'gc-sizes.json';
+const HEX32_DIR = /^[0-9a-f]{32}$/;
+const HEX32_JSON = /^[0-9a-f]{32}\.json$/;
+const TRIM_COOLDOWN_MS = 60_000;
+const UNIT_BUDGET_BYTES = 4 * 1024 * 1024;
+const sizeIndexes = new Map(); // resolved cacheDir -> { loaded: Promise|true, dirty: boolean, entries: Object }
+const lastTrims = new Map(); // resolved cacheDir -> { totalBytes: number, at: number, addedUnits: number }
+
+async function getSizeIndex(cacheDir) {
+  const root = path.resolve(cacheDir);
+  let state = sizeIndexes.get(root);
+  if (!state) {
+    state = { loaded: null, dirty: false, entries: Object.create(null), file: path.join(root, SIZE_INDEX_FILE) };
+    state.loaded = fs.readFile(state.file, 'utf8').then((txt) => {
+      const data = JSON.parse(txt);
+      if (data && data.v === SIZE_INDEX_VERSION && data.entries && typeof data.entries === 'object') {
+        Object.assign(state.entries, data.entries);
+      }
+    }, () => {}).finally(() => { state.loaded = true; });
+    sizeIndexes.set(root, state);
+  }
+  if (state.loaded !== true) await state.loaded;
+  return state;
+}
+
+async function flushSizeIndex(state) {
+  if (!state.dirty) return;
+  state.dirty = false;
+  try {
+    await writeFileAtomic(state.file, JSON.stringify({ v: SIZE_INDEX_VERSION, entries: state.entries }));
+  } catch { /* 只读或目录尚不存在时静默跳过 */ }
+}
+
+/** 构建编译单元后是否需要立即执行全盘淘汰扫描（limit <= 0 或 60s 内已扫且保守估计远低于 limit 时跳过）。 */
+export function shouldTrimAfterBuild(ctx, compiledUnits) {
+  const limit = ctx.cfg.cacheLimit;
+  if (!limit || compiledUnits <= 0) return false;
+  const root = path.resolve(dirs(ctx.env).cache);
+  const prev = lastTrims.get(root);
+  if (!prev) return true;
+  if (Date.now() - prev.at >= TRIM_COOLDOWN_MS) return true;
+  prev.addedUnits += compiledUnits;
+  return prev.totalBytes + prev.addedUnits * UNIT_BUDGET_BYTES >= limit * 0.85;
+}
 
 async function mapLimit(items, limit, fn) {
   if (!items.length) return [];
@@ -133,7 +178,13 @@ export async function collectGarbage(ctx, { all = false, scope } = {}) {
     staleUseMarkers(d.cache),
   ]);
   const targets = [...pkgStaging, ...libStaging, ...tools];
-  if (all) targets.push(path.join(d.cache, 'core'), path.join(d.cache, 'search-index'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
+  if (all) {
+    targets.push(path.join(d.cache, 'core'), path.join(d.cache, 'search-index'), ...LRU_CACHES.map((c) => path.join(d.cache, c)), d.downloads);
+    const cacheRoot = path.resolve(d.cache);
+    sizeIndexes.delete(cacheRoot);
+    lastTrims.delete(cacheRoot);
+    await rmrf(path.join(d.cache, SIZE_INDEX_FILE)).catch(() => {});
+  }
   targets.push(...evictions, ...markers);
   const [targetFreed, staleLocks, builds] = await Promise.all([
     removeTargets(targets),
@@ -155,6 +206,10 @@ export async function collectGarbage(ctx, { all = false, scope } = {}) {
  */
 async function clearBuildCaches(ctx) {
   const d = dirs(ctx.env);
+  const cacheRoot = path.resolve(d.cache);
+  sizeIndexes.delete(cacheRoot);
+  lastTrims.delete(cacheRoot);
+  await rmrf(path.join(d.cache, SIZE_INDEX_FILE)).catch(() => {});
   const [evictions, markers] = await Promise.all([staleEvictions(d.cache), staleUseMarkers(d.cache)]);
   const leftovers = [...evictions, ...markers];
   const [leftoverFreed, staleLocks, builds, ...keyGroups] = await Promise.all([
@@ -198,16 +253,64 @@ const USE_MARKER = /^\.use-(.+)-(\d+)-[0-9a-f]+$/;
 /** 最近这么久之内用过的键目录不淘汰：远长于一次查找 / 发布本身（毫秒级），覆盖时钟与文件系统时间戳粒度 */
 export const USE_GRACE_MS = 10 * 60 * 1000;
 
-async function keyDirs(root) {
+async function keyDirs(root, cacheName = null, idx = null, seenKeys = null) {
   const shards = (await fs.readdir(root).catch(() => [])).filter((s) => !s.startsWith('.'));
+  if (!shards.length) return [];
+  const isObjects = cacheName === 'objects';
+  const entryRe = isObjects ? HEX32_DIR : HEX32_JSON;
   const perShard = await mapLimit(shards, SCAN_CONCURRENCY, async (shard) => {
     const shardDir = path.join(root, shard);
     const keys = (await fs.readdir(shardDir).catch(() => [])).filter((k) => !k.startsWith('.'));
+    if (!keys.length) return [];
     const list = await Promise.all(keys.map(async (key) => {
       const dir = path.join(shardDir, key);
       const st = await fs.stat(dir).catch(() => null);
       if (!st?.isDirectory()) return null;
-      return { dir, used: st.mtimeMs, size: await sizeOfDir(dir) };
+      const rel = idx && cacheName ? `${cacheName}/${shard}/${key}` : null;
+      if (rel) seenKeys?.add(rel);
+      const cached = rel ? idx.entries[rel] : null;
+      /* 内容寻址条目（32位 hex）发布后不可变：键目录 mtime+ctime 未变时 1 次 stat 直出，免递归 readdir/lstat */
+      if (cached && cached.m === st.mtimeMs && cached.c === st.ctimeMs) {
+        return { dir, used: st.mtimeMs, size: cached.s, rel };
+      }
+      if (!rel) return { dir, used: st.mtimeMs, size: await sizeOfDir(dir) };
+      const children = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+      if (!children.length) {
+        if (cached) { delete idx.entries[rel]; idx.dirty = true; }
+        return { dir, used: st.mtimeMs, size: 0, rel };
+      }
+      let allContentAddressed = true;
+      const prevEntries = cached?.e;
+      const nextEntries = Object.create(null);
+      let total = 0;
+      let pending = null;
+      for (let i = 0; i < children.length; i++) {
+        const ch = children[i];
+        const name = ch.name;
+        const okHex = entryRe.test(name) && (isObjects ? ch.isDirectory() : ch.isFile());
+        if (!okHex) allContentAddressed = false;
+        if (okHex && prevEntries && prevEntries[name] !== undefined) {
+          const sz = prevEntries[name];
+          nextEntries[name] = sz;
+          total += sz;
+        } else {
+          const childPath = path.join(dir, name);
+          const p = (ch.isDirectory() ? sizeOfDir(childPath) : fs.lstat(childPath).then((s) => s.size, () => 0)).then((sz) => {
+            if (okHex) nextEntries[name] = sz;
+            total += sz;
+          });
+          (pending ??= []).push(p);
+        }
+      }
+      if (pending) await Promise.all(pending);
+      if (allContentAddressed) {
+        idx.entries[rel] = { m: st.mtimeMs, c: st.ctimeMs, s: total, e: nextEntries };
+        idx.dirty = true;
+      } else if (cached) {
+        delete idx.entries[rel];
+        idx.dirty = true;
+      }
+      return { dir, used: st.mtimeMs, size: total, rel };
     }));
     return list.filter(Boolean);
   });
@@ -359,10 +462,24 @@ export async function trimCaches(ctx, { limit = ctx.cfg.cacheLimit, now = Date.n
 const trimming = new Map();
 
 async function trimOnce(d, limit, now) {
-  const units = (await Promise.all([...LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c))), buildDirs(d.cache)])).flat();
-  let total = units.reduce((n, u) => n + u.size, 0);
+  const cacheRoot = path.resolve(d.cache);
+  const idx = await getSizeIndex(d.cache);
+  const seenKeys = new Set();
+  const units = (await Promise.all([
+    ...LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c), c, idx, seenKeys)),
+    buildDirs(d.cache),
+  ])).flat();
+  for (const k in idx.entries) {
+    if (!seenKeys.has(k)) { delete idx.entries[k]; idx.dirty = true; }
+  }
+  let total = 0;
+  for (let i = 0; i < units.length; i++) total += units[i].size;
   const removed = []; let freedBytes = 0;
-  if (!limit || total <= limit) return { totalBytes: total, freedBytes, removed };
+  if (!limit || total <= limit) {
+    await flushSizeIndex(idx);
+    lastTrims.set(cacheRoot, { totalBytes: total, at: Date.now(), addedUnits: 0 });
+    return { totalBytes: total, freedBytes, removed };
+  }
   units.sort((a, b) => a.used - b.used);
   let cursor = 0;
   while (total > limit && cursor < units.length) {
@@ -382,6 +499,14 @@ async function trimOnce(d, limit, now) {
     total -= evicted.freedBytes;
     freedBytes += evicted.freedBytes;
     removed.push(...evicted.removed);
+    if (evicted.removed.length) {
+      const gone = new Set(evicted.removed);
+      for (let i = 0; i < batch.length; i++) {
+        if (batch[i].rel && gone.has(batch[i].dir)) { delete idx.entries[batch[i].rel]; idx.dirty = true; }
+      }
+    }
   }
+  await flushSizeIndex(idx);
+  lastTrims.set(cacheRoot, { totalBytes: total, at: Date.now(), addedUnits: 0 });
   return { totalBytes: total, freedBytes, removed };
 }

@@ -77,30 +77,44 @@ function relKey(rootReal, targetReal) {
  *  损坏、版本不匹配、stat 不符或目录只读时一律无感回退重新扫描，绝不抛错阻断编译。
  * ------------------------------------------------------------------ */
 const rootStores = new Map(); // `${cacheDir}\n${fp}` -> Promise<RootStore>
+const rootFpPending = new Map(); // rootReal -> Promise<string|null>（并发去重）
+const rootFpResolved = new Map(); // rootReal -> { mtimeMs, ctimeMs, fp }（快速复验）
 
 async function rootFingerprint(rootReal) {
   const st = await statOf(rootReal);
   if (!st?.isDirectory()) return null;
-  const markers = await Promise.all(['iterb.json', 'installed.json', 'platform.txt'].map(async (f) => {
-    const ms = await statOf(path.join(rootReal, f));
-    return ms?.isFile() ? `${f}:${ms.size}:${ms.mtimeMs}` : null;
-  }));
-  return sha256(JSON.stringify({
-    v: INDEX_VERSION,
-    p: process.platform,
-    r: normPath(rootReal),
-    d: `${st.mtimeMs}:${st.ctimeMs}`,
-    m: markers.filter(Boolean),
-  }));
+  const cached = rootFpResolved.get(rootReal);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.ctimeMs === st.ctimeMs) return cached.fp;
+  let p = rootFpPending.get(rootReal);
+  if (!p) {
+    p = (async () => {
+      const markers = await Promise.all(['iterb.json', 'installed.json', 'platform.txt'].map(async (f) => {
+        const ms = await statOf(path.join(rootReal, f));
+        return ms?.isFile() ? `${f}:${ms.size}:${ms.mtimeMs}` : null;
+      }));
+      const fp = sha256(JSON.stringify({
+        v: INDEX_VERSION,
+        p: process.platform,
+        r: normPath(rootReal),
+        d: `${st.mtimeMs}:${st.ctimeMs}`,
+        m: markers.filter(Boolean),
+      }));
+      rootFpResolved.set(rootReal, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, fp });
+      return fp;
+    })().finally(() => { rootFpPending.delete(rootReal); });
+    rootFpPending.set(rootReal, p);
+  }
+  return p;
 }
 
 async function loadRootIndexFile(file, fp, rootReal) {
   try {
-    const data = JSON.parse(await fs.readFile(file, 'utf8'));
+    const [st, text] = await Promise.all([statOf(file), fs.readFile(file, 'utf8')]);
+    const data = JSON.parse(text);
     if (!data || data.v !== INDEX_VERSION || data.platform !== process.platform || data.fp !== fp || data.root !== normPath(rootReal)) return null;
     const listings = data.listings && typeof data.listings === 'object' && !Array.isArray(data.listings) ? data.listings : {};
     const names = data.names && typeof data.names === 'object' && !Array.isArray(data.names) ? data.names : {};
-    return { listings, names };
+    return { listings, names, diskStamp: st ? `${st.size}:${st.mtimeMs}` : null };
   } catch {
     return null;
   }
@@ -116,13 +130,71 @@ async function getRootStore(cacheDir, rootReal) {
       const loaded = await loadRootIndexFile(file, fp, rootReal);
       const listings = Object.assign(Object.create(null), loaded?.listings);
       const names = Object.assign(Object.create(null), loaded?.names);
+      let lastDiskStamp = loaded?.diskStamp ?? null;
       let pendingListings = Object.create(null);
       let pendingNames = Object.create(null);
       let dirty = false;
       let flushing = null;
+      let activePlans = 0;
+      let wantFlush = false;
+      const flush = async () => {
+        if (!dirty) return;
+        if (flushing) {
+          await flushing;
+          if (!dirty) return;
+        }
+        flushing = (async () => {
+          while (dirty) {
+            const nextListings = pendingListings;
+            const nextNames = pendingNames;
+            pendingListings = Object.create(null);
+            pendingNames = Object.create(null);
+            dirty = false;
+            try {
+              const curSt = await statOf(file);
+              const curStamp = curSt ? `${curSt.size}:${curSt.mtimeMs}` : null;
+              let mergedListings = listings;
+              let mergedNames = names;
+              if (curStamp !== null && curStamp !== lastDiskStamp) {
+                const disk = await loadRootIndexFile(file, fp, rootReal);
+                if (disk) {
+                  mergedListings = Object.assign(Object.create(null), disk.listings, listings, nextListings);
+                  mergedNames = Object.assign(Object.create(null), disk.names, names, nextNames);
+                  Object.assign(listings, mergedListings);
+                  Object.assign(names, mergedNames);
+                }
+              }
+              const payload = JSON.stringify({
+                v: INDEX_VERSION,
+                platform: process.platform,
+                root: normPath(rootReal),
+                fp,
+                listings: mergedListings,
+                names: mergedNames,
+              });
+              await writeFileAtomic(file, payload);
+              const afterSt = await statOf(file);
+              lastDiskStamp = afterSt ? `${afterSt.size}:${afterSt.mtimeMs}` : null;
+            } catch {
+              /* 只读目录、权限不足或并发写异常：静默跳过，绝不阻断编译 */
+            }
+          }
+        })().finally(() => { flushing = null; });
+        return flushing;
+      };
       return {
         file,
         fp,
+        enter() { activePlans++; },
+        leave(canFlush) {
+          if (canFlush) wantFlush = true;
+          activePlans = Math.max(0, activePlans - 1);
+          if (activePlans === 0 && wantFlush) {
+            wantFlush = false;
+            if (dirty) return flush();
+          }
+          return null;
+        },
         getListing(dirKey, dirMtimeMs) {
           const e = listings[dirKey];
           if (!e || typeof e !== 'object' || e.m !== dirMtimeMs || !Array.isArray(e.f) || !e.f.every((x) => typeof x === 'string')) return undefined;
@@ -146,41 +218,7 @@ async function getRootStore(cacheDir, rootReal) {
           pendingNames[fileKey] = entry;
           dirty = true;
         },
-        async flush() {
-          if (!dirty) return;
-          if (flushing) {
-            await flushing;
-            if (!dirty) return;
-          }
-          flushing = (async () => {
-            while (dirty) {
-              const nextListings = pendingListings;
-              const nextNames = pendingNames;
-              pendingListings = Object.create(null);
-              pendingNames = Object.create(null);
-              dirty = false;
-              try {
-                const disk = await loadRootIndexFile(file, fp, rootReal);
-                const mergedListings = Object.assign(Object.create(null), disk?.listings, listings, nextListings);
-                const mergedNames = Object.assign(Object.create(null), disk?.names, names, nextNames);
-                Object.assign(listings, mergedListings);
-                Object.assign(names, mergedNames);
-                const payload = JSON.stringify({
-                  v: INDEX_VERSION,
-                  platform: process.platform,
-                  root: normPath(rootReal),
-                  fp,
-                  listings: mergedListings,
-                  names: mergedNames,
-                });
-                await writeFileAtomic(file, payload);
-              } catch {
-                /* 只读目录、权限不足或并发写异常：静默跳过，绝不阻断编译 */
-              }
-            }
-          })().finally(() => { flushing = null; });
-          return flushing;
-        },
+        flush,
       };
     })());
   }
@@ -262,8 +300,9 @@ export function responseFileText(args) {
   return `${out.join(' ')}\n`;
 }
 
-/* 按 (file, size, mtimeMs, ctimeMs) 记忆已解析的 @参数文件（仍每次 stat 并登记 watch，确保 stale 核对语义不变） */
+/* 按 (file, size, mtimeMs, ctimeMs) 记忆已解析的 @参数文件，附并发去重（仍每次 stat 并登记 watch，确保 stale 核对语义不变） */
 const rspParsedCache = new Map();
+const rspParsedPending = new Map();
 
 /* 参数树：{value} 或 {ref（原 @参数）, file, items}；按原顺序展开。读不到的 @file GCC 当普通参数——不去猜，返回 null */
 async function expandArgs(args, cwd, depth, watch) {
@@ -282,11 +321,19 @@ async function expandArgs(args, cwd, depth, watch) {
     if (cached && cached.stamp === stamp) {
       parsed = cached.parsed;
     } else {
-      const bytes = await fs.readFile(file).catch(() => null);
-      if (!bytes) return null;
-      const text = bytes.toString('latin1');
-      parsed = nonAscii(text) ? null : parseResponseFile(text); // 非 ASCII 字节：GCC 按 ANSI 代码页理解其中的路径，这里对应不上
-      rspParsedCache.set(file, { stamp, parsed });
+      const pk = `${file}\0${stamp}`;
+      let p = rspParsedPending.get(pk);
+      if (!p) {
+        p = fs.readFile(file).then((bytes) => {
+          const text = bytes.toString('latin1');
+          const res = nonAscii(text) ? null : parseResponseFile(text);
+          rspParsedCache.set(file, { stamp, parsed: res });
+          return res;
+        }, () => null).finally(() => { rspParsedPending.delete(pk); });
+        rspParsedPending.set(pk, p);
+      }
+      parsed = await p;
+      if (parsed === null) return null;
     }
     const sub = parsed && await expandArgs(parsed, cwd, depth + 1, watch);
     if (!sub) return null;
@@ -490,23 +537,40 @@ async function scanDir(root, isFixed = null) {
   const out = new Set();
   let cyclic = false;
   let external = false;
+  let rootRealPromise = null;
+  const getRootStack = () => {
+    rootRealPromise ??= realOf(root).then((r) => [r ?? root]);
+    return rootRealPromise;
+  };
   const visit = async (dir, rel, stack) => {
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
-    await Promise.all(entries.map(async (e) => {
-      const full = path.join(dir, e.name); const name = rel ? `${rel}/${e.name}` : e.name;
-      const st = e.isSymbolicLink() ? await statOf(full) : e;
-      let linkReal = null;
-      if (e.isSymbolicLink()) {
-        linkReal = await realOf(full);
-        if (isFixed && (!linkReal || !isFixed(linkReal))) external = true;
+    if (!entries.length) return;
+    let pending = null;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const name = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isFile()) {
+        out.add(fold(name));
+      } else if (e.isDirectory()) {
+        (pending ??= []).push(visit(path.join(dir, e.name), name, stack));
+      } else if (e.isSymbolicLink()) {
+        const full = path.join(dir, e.name);
+        (pending ??= []).push((async () => {
+          const [st, linkReal, curStack] = await Promise.all([statOf(full), realOf(full), stack ?? getRootStack()]);
+          if (isFixed && (!linkReal || !isFixed(linkReal))) external = true;
+          if (st?.isDirectory()) {
+            if (linkReal) {
+              const fl = fold(linkReal);
+              if (curStack.some((s) => fold(s) === fl)) { cyclic = true; return; }
+            }
+            await visit(full, name, linkReal ? [...curStack, linkReal] : curStack);
+          } else if (st?.isFile()) out.add(fold(name));
+        })());
       }
-      if (st?.isDirectory()) {
-        if (linkReal && stack.some((s) => fold(s) === fold(linkReal))) { cyclic = true; return; }
-        await visit(full, name, linkReal ? [...stack, linkReal] : stack);
-      } else if (st?.isFile()) out.add(fold(name));
-    }));
+    }
+    if (pending) await Promise.all(pending);
   };
-  await visit(root, '', [(await realOf(root)) ?? root]);
+  await visit(root, '', null);
   return { list: cyclic ? null : out, external };
 }
 
@@ -520,25 +584,38 @@ const fixedEntries = new Map(); // 目录 → Promise<Set|null>：只列一层�
 const fixedNames = new Map(); // 文件（实际路径）→ Promise<string[]|null>
 const fixedNamesResolved = new Map(); // 文件（实际路径）→ string[]|null（已解析同步快路径）
 const fixedReals = new Map(); // 路径 → 实际路径
+const fixedRealsPending = new Map(); // 路径 → Promise<string|null>（并发去重 realpath）
 const fixedFiles = new Map(); // 原样路径 → {file, dir, dirRaw, id, size, mtimeMs}（文件与所在目录的实际路径及 stat）
 const fixedDirStats = new Map(); // 原样路径 → Promise<fs.Stats|null>：目录 stat（存在性 + mtimeMs）
 const fixedDotted = new Map(); // 不可变锚点下拼出的路径 → Promise<boolean>：是不是文件
+const fixedLocsPending = new Map(); // 不可变目录并发定位去重（raw → Promise<Loc>）
 const fixedChainIndexes = new Map(); // 不可变搜索链键 → {locs, index: Map<key, Loc[]>}（O(1) 反查哪些不可变目录含该头文件）
 const MAX_CHAIN_INDEXES = 16;
 
+let lastChainEntry = null;
 function getFixedChainIndex(fixedChain) {
-  if (!fixedChain.length) return null;
-  const key = fixedChain.map((l) => l.folded).join('\n');
-  const cached = fixedChainIndexes.get(key);
-  if (cached && cached.locs.length === fixedChain.length) {
+  const len = fixedChain.length;
+  if (!len) return null;
+  if (lastChainEntry && lastChainEntry.locs.length === len) {
     let same = true;
-    for (let i = 0; i < fixedChain.length; i++) {
+    const locs = lastChainEntry.locs;
+    for (let i = 0; i < len; i++) {
+      if (locs[i] !== fixedChain[i]) { same = false; break; }
+    }
+    if (same) return lastChainEntry.index;
+  }
+  let key = fixedChain[0].folded;
+  for (let i = 1; i < len; i++) key += `\n${fixedChain[i].folded}`;
+  const cached = fixedChainIndexes.get(key);
+  if (cached && cached.locs.length === len) {
+    let same = true;
+    for (let i = 0; i < len; i++) {
       if (cached.locs[i] !== fixedChain[i]) { same = false; break; }
     }
-    if (same) return cached.index;
+    if (same) { lastChainEntry = cached; return cached.index; }
   }
   const index = new Map();
-  for (let i = 0; i < fixedChain.length; i++) {
+  for (let i = 0; i < len; i++) {
     const loc = fixedChain[i];
     for (const k of loc.list) {
       const arr = index.get(k);
@@ -549,7 +626,9 @@ function getFixedChainIndex(fixedChain) {
   if (fixedChainIndexes.size >= MAX_CHAIN_INDEXES) {
     fixedChainIndexes.delete(fixedChainIndexes.keys().next().value);
   }
-  fixedChainIndexes.set(key, { locs: fixedChain.slice(), index });
+  const entry = { locs: fixedChain.slice(), index };
+  fixedChainIndexes.set(key, entry);
+  lastChainEntry = entry;
   return index;
 }
 
@@ -609,8 +688,23 @@ export async function searchPlan(cmd, opts = {}) {
   const scope = cmd.search;
   if (!scope?.scratch) return identity(cmd);
   const cwd = path.resolve(cmd.cwd ?? process.cwd());
-  const roots = (await Promise.all(scope.roots.map(realOf))).filter(Boolean);
+  const resolveRealDedup = (abs) => {
+    if (fixedReals.has(abs)) return Promise.resolve(fixedReals.get(abs));
+    let p = fixedRealsPending.get(abs);
+    if (!p) {
+      p = realOf(abs).finally(() => { fixedRealsPending.delete(abs); });
+      fixedRealsPending.set(abs, p);
+    }
+    return p;
+  };
+  const roots = (await Promise.all(scope.roots.map((r) => {
+    const abs = path.resolve(cwd, r);
+    const hit = fixedReals.get(abs);
+    if (hit !== undefined) return hit;
+    return resolveRealDedup(abs).then((res) => { if (res) fixedReals.set(abs, res); return res; });
+  }))).filter(Boolean);
   const cacheDir = resolveCacheDir(scope, opts);
+  const enteredStores = new Set();
   const rootInfos = [...new Set(roots)].map((r) => {
     const norm = stripTrailingSep(normPath(r));
     let storePromise = null;
@@ -620,7 +714,10 @@ export async function searchPlan(cmd, opts = {}) {
       prefix: norm + path.sep,
       store: () => {
         if (!cacheDir) return Promise.resolve(null);
-        storePromise ??= getRootStore(cacheDir, r);
+        storePromise ??= getRootStore(cacheDir, r).then((s) => {
+          if (s && !enteredStores.has(s)) { s.enter(); enteredStores.add(s); }
+          return s;
+        });
         return storePromise;
       },
       loadedStore: () => storePromise,
@@ -643,10 +740,17 @@ export async function searchPlan(cmd, opts = {}) {
   };
   const fixed = (r) => Boolean(ownerRoot(r));
   const flushStores = async () => {
-    if (!cacheDir || signal?.aborted) return;
+    if (!cacheDir) return;
     const loaded = (await Promise.all(rootInfos.map((i) => i.loadedStore()).filter(Boolean))).filter(Boolean);
-    const stores = [...new Set(loaded)];
-    await Promise.all(stores.map((s) => s.flush()));
+    const stores = [...new Set([...enteredStores, ...loaded])];
+    const canFlush = !signal?.aborted;
+    const flushes = [];
+    for (let i = 0; i < stores.length; i++) {
+      const s = stores[i];
+      const f = enteredStores.has(s) ? s.leave(canFlush) : (canFlush ? s.flush() : null);
+      if (f) flushes.push(f);
+    }
+    if (flushes.length) await Promise.all(flushes);
   };
   const reals = new Map();
   const real = (p) => {
@@ -654,7 +758,7 @@ export async function searchPlan(cmd, opts = {}) {
       reals.set(p, (async () => {
         const abs = path.resolve(cwd, p);
         if (fixedReals.has(abs)) return fixedReals.get(abs);
-        const r = await realOf(abs);
+        const r = await resolveRealDedup(abs);
         if (fixed(r)) fixedReals.set(abs, r);
         return r;
       })());
@@ -675,42 +779,60 @@ export async function searchPlan(cmd, opts = {}) {
     /* 位置 = 一个会被拼上查找名去打开的目录：搜索链（命令里的目录 + 内建目录）与包含者所在目录 */
     const mutableListings = new Map();
     const locations = new Map();
+    const locBatchKey = rootInfos.map((i) => i.norm).join('\0');
     const location = (raw) => {
       const fast = fixedLocs.get(raw);
       if (fast && ownerRoot(fast.real)) return fast;
       if (!locations.has(raw)) {
-        locations.set(raw, (async () => {
-          const r = await real(raw);
-          const owner = ownerRoot(r);
-          const isFixed = Boolean(owner);
-          if (isFixed && !fixedDirStats.has(raw)) fixedDirStats.set(raw, statOf(raw));
-          const st = isFixed ? await fixedDirStats.get(raw) : await statOf(raw);
-          const exists = Boolean(st?.isDirectory());
-          if (!isFixed) watch(path.resolve(cwd, raw), st);
-          const memo = isFixed ? fixedListings : mutableListings;
-          if (!memo.has(raw)) {
-            if (!exists) {
-              memo.set(raw, Promise.resolve(new Set()));
-            } else if (isFixed) {
-              memo.set(raw, (async () => {
-                const store = await owner.store();
-                const dirKey = relKey(owner.real, r);
-                const cached = store && dirKey !== null ? store.getListing(dirKey, st.mtimeMs) : undefined;
-                if (cached !== undefined) return cached;
-                const { list, external } = await scanDir(raw, fixed);
-                if (list !== null && !external && store && dirKey !== null) store.setListing(dirKey, st.mtimeMs, [...list].sort());
-                return list;
-              })());
-            } else {
-              memo.set(raw, listDir(raw));
-            }
-          }
-          const loc = { raw, real: r, fixed: isFixed, exists, list: await memo.get(raw), folded: fold(raw) };
-          if (isFixed) fixedLocs.set(raw, loc);
-          return loc;
-        })());
+        const p = buildLocation(raw, `${locBatchKey}\0${raw}`);
+        locations.set(raw, p);
       }
       return locations.get(raw);
+    };
+    const buildLocation = (raw, lk) => {
+      let p = fixedLocsPending.get(lk);
+      if (!p) {
+        p = (async () => {
+          const r = await real(raw);
+          const owner = ownerRoot(r);
+          if (owner) {
+            const fast = fixedLocs.get(raw);
+            if (fast && ownerRoot(fast.real)) return fast;
+            if (!fixedDirStats.has(raw)) fixedDirStats.set(raw, statOf(raw));
+            const st = await fixedDirStats.get(raw);
+            const exists = Boolean(st?.isDirectory());
+            if (!fixedListings.has(raw)) {
+              if (!exists) {
+                fixedListings.set(raw, Promise.resolve(new Set()));
+              } else {
+                fixedListings.set(raw, (async () => {
+                  const store = await owner.store();
+                  const dirKey = relKey(owner.real, r);
+                  const cached = store && dirKey !== null ? store.getListing(dirKey, st.mtimeMs) : undefined;
+                  if (cached !== undefined) return cached;
+                  const { list, external } = await scanDir(raw, fixed);
+                  if (list !== null && !external && store && dirKey !== null) store.setListing(dirKey, st.mtimeMs, [...list].sort());
+                  return list;
+                })());
+              }
+            }
+            const loc = { raw, real: r, fixed: true, exists, list: await fixedListings.get(raw), folded: fold(raw) };
+            fixedLocs.set(raw, loc);
+            return loc;
+          }
+          return null;
+        })().finally(() => { fixedLocsPending.delete(lk); });
+        fixedLocsPending.set(lk, p);
+      }
+      return p.then(async (fixedHit) => {
+        if (fixedHit) return fixedHit;
+        const r = await real(raw);
+        const st = await statOf(raw);
+        const exists = Boolean(st?.isDirectory());
+        watch(path.resolve(cwd, raw), st);
+        if (!mutableListings.has(raw)) mutableListings.set(raw, exists ? listDir(raw) : Promise.resolve(new Set()));
+        return { raw, real: r, fixed: false, exists, list: await mutableListings.get(raw), folded: fold(raw) };
+      });
     };
     const chain = [];
     const seen = new Set();
@@ -839,10 +961,14 @@ export async function searchPlan(cmd, opts = {}) {
     const visit = async (p) => {
       let known = fixedFiles.get(p);
       if (!known || !fixed(known.file) || !fixed(known.dir)) {
-        const st = await statOf(p);
+        const lst = await fs.lstat(p).catch(() => null);
+        if (!lst) return null;
+        const isSym = lst.isSymbolicLink();
+        const st = isSym ? await statOf(p) : lst;
         if (!st?.isFile()) return null;
         const dirRaw = path.dirname(p);
-        const [file, dir] = await Promise.all([real(p), real(dirRaw)]);
+        const dir = await real(dirRaw);
+        const file = isSym ? await real(p) : (dir ? path.join(dir, path.basename(p)) : null);
         if (!file || !dir) { ok = false; return null; }
         known = { file, dir, dirRaw, id: `${fold(file)}\n${fold(dir)}`, size: st.size, mtimeMs: st.mtimeMs };
         if (fixed(file) && fixed(dir)) fixedFiles.set(p, known);
@@ -1003,7 +1129,27 @@ export async function searchPlan(cmd, opts = {}) {
     /* 运行后核对：可变文件的 stat、可变目录里闭包名字的存在性（重新列目录） */
     const mutable = [...usedLocations.values()];
     const keys = mutable.length ? [...names.keys()] : [];
-    const presence = (lists) => JSON.stringify(lists.map((l) => (l === null ? null : keys.filter((k) => l.has(k)))));
+    const presence = (lists) => {
+      const out = new Array(lists.length);
+      for (let i = 0; i < lists.length; i++) {
+        const l = lists[i];
+        if (l === null) { out[i] = null; continue; }
+        const hit = [];
+        for (let j = 0; j < keys.length; j++) if (l.has(keys[j])) hit.push(j);
+        out[i] = hit;
+      }
+      return out;
+    };
+    const samePresence = (a, b) => {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        const x = a[i]; const y = b[i];
+        if (x === null || y === null) { if (x !== y) return false; continue; }
+        if (x.length !== y.length) return false;
+        for (let j = 0; j < x.length; j++) if (x[j] !== y[j]) return false;
+      }
+      return true;
+    };
     const before = presence(mutable.map((l) => l.list));
     const stale = async () => {
       const watchedEntries = [...watched];
@@ -1014,7 +1160,7 @@ export async function searchPlan(cmd, opts = {}) {
       for (let i = 0; i < watchedEntries.length; i++) {
         if (stampOf(watchedStats[i]) !== watchedEntries[i][1]) return true;
       }
-      return presence(mutableLists) !== before;
+      return !samePresence(presence(mutableLists), before);
     };
     return { argv: [cmd.argv[0], ...rendered], chain: chainLocs.length, dropped, stale };
   } finally {

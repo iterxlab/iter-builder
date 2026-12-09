@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./recipe 的 runRecipe/buildRecipeContext（Windows 产物路径相对构建目录），core/fsx。
- * [OUTPUT]: 对外提供 measureSize(props, opts)、mergeBootloader(props)、mergeHexFiles/parseMergehexArgs（内置 mergehex）、writeCompileCommands、listArtifacts。
+ * [OUTPUT]: 对外提供 measureSize(props, opts)、mergeBootloader(props)、mergeHexFiles/parseMergehexArgs（内置 mergehex）、writeCompileCommands（内容不变跳过写盘）、listArtifacts(buildDir, project, knownFiles?)。
  * [POS]: build 的产物层；容量统计（recipe.size.* 正则求和 + 上限门禁）、bootloader 合并（.with_bootloader.hex/.bin）、
  *        compile_commands.json（clangd/VS Code 直接可用）与产物清单（sha256）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -8,7 +8,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { exists, sha256File, writeFileAtomic, writeJsonAtomic } from '../core/fsx.mjs';
+import { exists, sha256File, writeFileAtomic } from '../core/fsx.mjs';
 import { buildRecipeContext, runRecipe } from './recipe.mjs';
 
 /* Go 正则 → JS：去掉 (?m) 之类内联标志，统一按多行匹配 */
@@ -315,15 +315,22 @@ export function parseMergehexArgs(args) {
 export async function writeCompileCommands(buildDir, commands) {
   /* directory：编译实际的工作目录（固定工作目录或 Windows 非 ASCII 时的构建目录）；没有时退回构建目录 */
   const db = commands.map((c) => ({ directory: c.cwd ?? buildDir, arguments: c.argv, file: c.file }));
-  await writeJsonAtomic(path.join(buildDir, 'compile_commands.json'), db);
+  const file = path.join(buildDir, 'compile_commands.json');
+  const text = JSON.stringify(db);
+  const old = await fs.readFile(file, 'utf8').catch(() => null);
+  if (old === text) return;
+  await writeFileAtomic(file, text);
 }
 
-/** 构建根目录下 <project>.* 产物 + sha256。 */
-export async function listArtifacts(buildDir, project) {
+/** 构建根目录下 <project>.* 产物 + sha256（knownFiles 由 linkKey 传入时直接复用已算出的 size/sha256，免重复哈希）。 */
+export async function listArtifacts(buildDir, project, knownFiles = null) {
   const names = (await fs.readdir(buildDir)).filter((n) => n.startsWith(`${project}.`) && !n.endsWith('.cpp')).sort();
   return Promise.all(names.map(async (n) => {
     const p = path.join(buildDir, n);
-    const [st, digest] = await Promise.all([fs.stat(p), sha256File(p)]);
+    const known = knownFiles?.[n];
+    if (known) return { name: n, path: p, size: known.size, sha256: known.sha256 };
+    const st = await fs.stat(p);
+    const digest = await sha256File(p, st);
     return { name: n, path: p, size: st.size, sha256: digest };
   }));
 }

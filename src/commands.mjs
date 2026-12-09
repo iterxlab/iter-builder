@@ -106,6 +106,7 @@ export const COMMANDS = {
   boards: {
     usage: 'iterb boards [text] [--common]     installed boards (FQBNs); --common: short names usable as -b',
     args: { boolean: ['common'] },
+    context: (flags) => !flags.common,
     run: (ctx, { positional, flags }) => (flags.common ? api.commonBoards(positional.join(' ')) : api.boards(ctx, positional.join(' '))),
     human: (r) => r.map((b) => (b.alias ? `${b.alias.padEnd(20)} ${b.name.padEnd(42)} ${b.fqbn}${b.note ? `\n${' '.repeat(21)}note: ${b.note}` : ''}` : `${b.fqbn.padEnd(44)} ${b.name}`)).join('\n')
       || 'no board matches (try: iterb boards --common, iterb search <text>)',

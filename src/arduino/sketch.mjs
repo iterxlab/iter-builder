@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { sha256File, walkFiles, writeFileAtomic } from '../core/fsx.mjs';
+import { sha256FileCached, walkFiles, writeFileAtomic } from '../core/fsx.mjs';
 
 const INO = /\.(ino|pde)$/i;
 const SOURCE = /\.(c|cpp|cc|cxx|S|s|h|hpp|hh|hxx|tpp|ipp)$/;
@@ -42,7 +42,7 @@ export async function sketchSourcesDigest(sketchDir, skipDirs = []) {
     return parts.flat();
   };
   const files = (await walk(sketchDir)).sort();
-  const parts = await Promise.all(files.map(async (f) => `${path.relative(sketchDir, f)}:${await sha256File(f)}`));
+  const parts = await Promise.all(files.map(async (f) => `${path.relative(sketchDir, f)}:${await sha256FileCached(f)}`));
   return createHash('sha256').update(parts.join('\n')).digest('hex');
 }
 

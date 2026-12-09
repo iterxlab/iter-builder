@@ -244,7 +244,8 @@ export function createEarlyLibraries({ props, keyer, objectCache, objectOf, log,
     async run(unit, includes, pre, { signal, limit, previous }) {
       const u = { ...unit, includes };
       const cmd = unitCommand(props, u);
-      if (!samePreprocessing(cmd, pre, unit.source) || !(await listsAllOpened(cmd))) return null;
+      const allOpened = keyer.listsAllOpened ? await keyer.listsAllOpened(cmd) : await listsAllOpened(cmd);
+      if (!samePreprocessing(cmd, pre, unit.source) || !allOpened) return null;
       if (previous && await unitUpToDate(props, { ...u, includes: previous })) return null;
       cache ??= objectCache();
       if (await cache.has(cmd, u)) return null;
