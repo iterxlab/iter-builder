@@ -165,41 +165,21 @@ export async function espEmuModule(ctx) { return loadModule(await ensureEspEmu(c
 /* 高频只读状态查询方法（不触发 console 日志）：直接绑定免 try/finally 与 arguments 分配 */
 const DIRECT_EMU_METHODS = new Set(['cycles', 'cycles_per_us', 'faulted', 'needs_restart', 'has_default_rom']);
 
-/* 一个模拟器实例：构造与每个可能打日志的方法调用期间日志归这次运行（log 是这次运行的 ctx.log）；按形参数特化免 arguments 分配 */
+/* 一个模拟器实例：构造与每个可能打日志的方法调用期间日志归这次运行（log 是这次运行的 ctx.log）；按实参数快路径转发免 rest 数组分配，同时兼容默认参数与 (...args) 包装 */
 function wrapEmuMethod(fn, emu, sink) {
-  const arity = fn.length;
-  if (arity === 0) {
-    return function () {
-      const outer = logSink;
-      logSink = sink;
-      try { return fn.call(emu); } finally { logSink = outer; }
-    };
-  }
-  if (arity === 1) {
-    return function (a) {
-      const outer = logSink;
-      logSink = sink;
-      try { return fn.call(emu, a); } finally { logSink = outer; }
-    };
-  }
-  if (arity === 2) {
-    return function (a, b) {
-      const outer = logSink;
-      logSink = sink;
-      try { return fn.call(emu, a, b); } finally { logSink = outer; }
-    };
-  }
-  if (arity === 3) {
-    return function (a, b, c) {
-      const outer = logSink;
-      logSink = sink;
-      try { return fn.call(emu, a, b, c); } finally { logSink = outer; }
-    };
-  }
-  return function (...args) {
+  return function (a, b, c) {
     const outer = logSink;
     logSink = sink;
-    try { return fn.apply(emu, args); } finally { logSink = outer; }
+    try {
+      const n = arguments.length;
+      if (n === 0) return fn.call(emu);
+      if (n === 1) return fn.call(emu, a);
+      if (n === 2) return fn.call(emu, a, b);
+      if (n === 3) return fn.call(emu, a, b, c);
+      return fn.apply(emu, arguments);
+    } finally {
+      logSink = outer;
+    }
   };
 }
 

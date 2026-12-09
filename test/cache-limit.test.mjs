@@ -1,12 +1,13 @@
 /**
- * [INPUT]: 依赖 store/gc 的 trimCaches/collectGarbage/USE_GRACE_MS，core/config 的 loadConfig/parseSize/DEFAULT_CACHE_LIMIT，src/context 的 createContext。
+ * [INPUT]: 依赖 store/gc 的 trimCaches/collectGarbage/shouldTrimAfterBuild/USE_GRACE_MS，core/config 的 loadConfig/parseSize/DEFAULT_CACHE_LIMIT，src/context 的 createContext。
  * [OUTPUT]: 全局目标文件 + 依赖发现缓存的容量上限回归：超限时从最久未用的键目录淘汰到不超过上限；宽限期内用过的不淘汰（可暂时超出）；
  *           Windows 上正被打开的条目改名失败、不淘汰；上限来自 ITERB_CACHE_LIMIT / config.json 的 cacheLimit（缺省 2 GiB，0 = 不设，写错报 USAGE）；
  *           同一进程里并行构建的淘汰：正在进行、且在调用方缓存写入结束（writtenBy）之后才开始的那次直接共用，否则（或没给 writtenBy）各自做；
  *           gc 缺省淘汰到上限并收走死进程留下的 .evict-*，gc --all 连 cache/objects 一起清；
  *           缺省位置的构建目录（cache/builds/<键>）与两个缓存合计、按最近使用一起淘汰，宽限期内用过的不动，正被占用的（useBuildDir）多久都不动（淘汰与 gc 都是），
  *           构建持有的 <buildDir>.lock（唯一的锁）使淘汰与 gc 不等待地跳过该目录、锁本身不当构建目录，死进程的锁不算、目录已不在的死锁被 gc 收走，仿真登记占用要等同目录的构建；
- *           进程已不在的占用标记不算并被 gc 收走，别处的构建目录不受管理；临时目录里的 sketch 的构建淘汰旧构建目录、保留自己的。
+ *           进程已不在的占用标记不算并被 gc 收走，别处的构建目录不受管理；临时目录里的 sketch 的构建淘汰旧构建目录、保留自己的；
+ *           shouldTrimAfterBuild 计入构建产物字节并响应 cacheLimit 调低/从 0 启用；gc-sizes.json 受 1s 墙钟落定守卫保护、同滴答连续写入不会缓存陈旧体积。
  * [POS]: test 的离线单元测试。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -15,7 +16,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { buildDirLock, collectGarbage, trimCaches, useBuildDir, USE_GRACE_MS } from '../src/store/gc.mjs';
+import { buildDirLock, collectGarbage, shouldTrimAfterBuild, trimCaches, useBuildDir, USE_GRACE_MS } from '../src/store/gc.mjs';
 import { build } from '../src/build/index.mjs';
 import { DEP_SETTLE_MS } from '../src/build/objcache.mjs';
 import { FQBN, fakeContext } from './fake-platform.mjs';
@@ -301,4 +302,46 @@ test('a build of a sketch in a new temporary directory evicts old build director
   assert.ok(b.artifacts.length > 0);
   for (const f of b.artifacts) assert.ok(await present(f.path), `${f.name} of the build that ran the eviction is kept`);
   assert.deepEqual((await fs.readdir(path.join(root, 'home', 'cache', 'builds'))).filter((n) => n.startsWith('.')), [], 'released: no marker left');
+});
+
+test('gc-sizes index enforces wall-clock settle window and never caches same-tick growth', async (t) => {
+  const { root, ctx } = await home(); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const keyDir = path.join(root, 'cache', 'objects', 'aa', '0123456789abcdef0123456789abcdef');
+  const e1 = '11111111111111111111111111111111';
+  const e2 = '22222222222222222222222222222222';
+  await fs.mkdir(path.join(keyDir, e1), { recursive: true });
+  await fs.writeFile(path.join(keyDir, e1, 'object.o'), Buffer.alloc(4096));
+  const st1 = await fs.stat(keyDir);
+  /* 即使传入未来合成 now，墙钟未满 1s 的目录不得写入 gc-sizes.json */
+  const r1 = await trimCaches(ctx, { limit: 10 ** 9, now: Date.now() + 100 * HOUR });
+  assert.equal(r1.totalBytes, 4096);
+  const idxRaw = await fs.readFile(path.join(root, 'cache', 'gc-sizes.json'), 'utf8').catch(() => null);
+  const idxData = idxRaw ? JSON.parse(idxRaw) : { entries: {} };
+  assert.equal(idxData.entries['objects/aa/0123456789abcdef0123456789abcdef'], undefined, 'unsettled key dir is not indexed');
+
+  /* 同滴答再写入第二个 32-hex 条目并强行还原 mtime：二次扫描必须看到最新合计体积 */
+  await fs.mkdir(path.join(keyDir, e2), { recursive: true });
+  await fs.writeFile(path.join(keyDir, e2, 'object.o'), Buffer.alloc(8192));
+  await fs.utimes(keyDir, st1.atime, st1.mtime);
+  const r2 = await trimCaches(ctx, { limit: 10 ** 9, now: Date.now() + 100 * HOUR });
+  assert.equal(r2.totalBytes, 4096 + 8192);
+});
+
+test('shouldTrimAfterBuild accounts for build artifact bytes and reacts immediately when cacheLimit shrinks or activates', async (t) => {
+  const { root, ctx } = await home(); t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const MiB = 1024 * 1024;
+  await trimCaches(ctx, { limit: 100 * MiB });
+  ctx.cfg.cacheLimit = 100 * MiB;
+  assert.equal(shouldTrimAfterBuild(ctx, 1, 10 * MiB), false, 'small build well under 85% budget skips scan');
+  assert.equal(shouldTrimAfterBuild(ctx, 1, 80 * MiB), true, 'large artifact bytes push cumulative delta over 85% even for 1 unit');
+
+  await trimCaches(ctx, { limit: 100 * MiB });
+  ctx.cfg.cacheLimit = 50 * MiB;
+  assert.equal(shouldTrimAfterBuild(ctx, 1, 0), true, 'shrinking cacheLimit mid-process forces immediate trim');
+
+  await trimCaches(ctx, { limit: 0 });
+  ctx.cfg.cacheLimit = 0;
+  assert.equal(shouldTrimAfterBuild(ctx, 1, 0), false, 'limit=0 skips trim');
+  ctx.cfg.cacheLimit = 100 * MiB;
+  assert.equal(shouldTrimAfterBuild(ctx, 1, 0), true, 'enabling cacheLimit after limit=0 forces immediate trim');
 });

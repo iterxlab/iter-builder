@@ -1,8 +1,9 @@
 /**
- * [INPUT]: 依赖 src/sim/engines/espemu 的 espEmuModule、src/context 的 createContext、core/fsx 的 sha256 与 node:child_process。
+ * [INPUT]: 依赖 src/sim/engines/espemu 的 espEmuModule/runEspEmu、src/context 的 createContext、core/fsx 的 sha256 与 node:child_process。
  * [OUTPUT]: esp-emu 包装模块加载的离线回归：首次在工具目录生成内容寻址 esp_emu.iterb-wrapped.<sha256前12位>.mjs 并经 file:// 导入，
  *           后续冷进程直接复用不重写；内容被改写时原子修复重写；CONSOLE_BINDING / __iterbSetLog 正常拦截日志且不进 stdout；
- *           并发调用只初始化一次且返回同一模块实例；工具目录不可写时无感回退 data: URL。
+ *           并发调用只初始化一次且返回同一模块实例；工具目录不可写时无感回退 data: URL；
+ *           WasmEmulator.prototype 上带默认参数或 (...args) 包装的方法完整保留全部实参（不按 fn.length 截断）。
  * [POS]: test 的仿真引擎加载单测；离线假模块，不需要下载真实 WASM。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -16,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { createContext } from '../src/context.mjs';
 import { sha256 } from '../src/core/fsx.mjs';
-import { espEmuModule } from '../src/sim/engines/espemu.mjs';
+import { espEmuModule, runEspEmu } from '../src/sim/engines/espemu.mjs';
 
 const execFileAsync = promisify(execFile);
 const ESPEMU_MODULE_URL = pathToFileURL(path.resolve('src/sim/engines/espemu.mjs')).href;
@@ -124,4 +125,52 @@ test('espemu falls back to data: URL import when the wrapped path cannot be writ
   mod.emitAll();
   assert.deepEqual(seen, [['log', 'hello-log'], ['warn', 'hello-warn'], ['error', 'hello-err']]);
   assert.ok((await fs.stat(wrapped)).isDirectory(), 'blocking directory was left untouched');
+});
+
+test('espemu wrapper forwards all arguments for default-parameter and rest-(...args) prototype methods', async (t) => {
+  const PROBE_JS = `
+export const recorded = { bootArgs: null, fwArgs: null, multiArgs: [] };
+export class WasmEmulator {
+  constructor(chip) { this.chip = chip; this._cycles = 0; }
+  has_default_rom() { return true; }
+  load_default_rom() {}
+  set_boot_from_rom(v = false) { recorded.bootArgs = [v]; }
+  load_firmware(...args) { recorded.fwArgs = args.map((x) => x.length); }
+  cycles() { return this._cycles; }
+  cycles_per_us() { return 16; }
+  faulted() { return false; }
+  needs_restart() { return false; }
+  gpio_state() { return [0, 0]; }
+  probe(a = 0) { recorded.multiArgs.push(Array.from(arguments)); return a; }
+  run_until(n) {
+    this._cycles += n;
+    this.probe();
+    this.probe(1);
+    this.probe(1, 2);
+    this.probe(1, 2, 3);
+    this.probe(1, 2, 3, 4);
+    return 'ok\\n';
+  }
+  free() {}
+}
+export default async function init() {}
+`;
+  const { home, ctx } = await makeFakeHome(t, PROBE_JS);
+  const mod = await espEmuModule(ctx);
+  /* 模拟剖析脚本按 espemu.mjs 契约用 (...args)（fn.length === 0）包裹原型方法 */
+  const origRunUntil = mod.WasmEmulator.prototype.run_until;
+  const wrappedCalls = [];
+  mod.WasmEmulator.prototype.run_until = function (...args) {
+    wrappedCalls.push(args);
+    return origRunUntil.apply(this, args);
+  };
+  const flash = path.join(home, 'firmware.bin');
+  await fs.writeFile(flash, Buffer.alloc(16, 0xaa));
+  const res = await runEspEmu({ ctx, chip: 'esp32c3', flashImage: flash, durationMs: 1 });
+  assert.equal(res.simulatedMs, 1);
+  assert.equal(res.serial, 'ok\n');
+  assert.deepEqual(mod.recorded.bootArgs, [true], 'default-param method receives explicit argument');
+  assert.deepEqual(mod.recorded.fwArgs, [16], 'rest-param method receives full argument');
+  assert.deepEqual(wrappedCalls, [[16_000]], 'prototype (...args) wrapper receives asked cycles');
+  assert.deepEqual(mod.recorded.multiArgs, [[], [1], [1, 2], [1, 2, 3], [1, 2, 3, 4]], 'all 0..4+ arities forwarded intact');
 });

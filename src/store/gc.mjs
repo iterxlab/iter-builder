@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 core/config 的 dirs，core/errors 的 fail/EXIT，core/fsx 的 rmrf，./install 的 dependedTools，node:fs。
  * [OUTPUT]: 对外提供 collectGarbage(ctx, {all, scope}) → {freedBytes, removed[]}（scope: 'build' 只清编译缓存，见下）、trimCaches(ctx, {limit, now, writtenBy}) → {totalBytes, freedBytes, removed[]}（全局目标文件 + 依赖发现缓存 + 缺省位置的构建目录按最近最少使用淘汰到容量上限；
- *           writtenBy = 调用方缓存写入全部结束的时刻：同一进程里同一缓存与上限的淘汰正在进行、且在它之后才开始扫描时直接共用那一次的结果）、shouldTrimAfterBuild(ctx, compiledUnits)（构建尾部节流门禁：无上限或距上次扫描未满 60s 且保守增量远低于上限时跳过冗余全盘扫描）、
+ *           writtenBy = 调用方缓存写入全部结束的时刻：同一进程里同一缓存与上限的淘汰正在进行、且在它之后才开始扫描时直接共用那一次的结果）、shouldTrimAfterBuild(ctx, compiledUnits, addedBytes?)（构建尾部节流门禁：无上限或距上次扫描未满 60s、上限未收紧且按单元+构建产物累计增量低于上限 85% 时跳过冗余全盘扫描）、
  *           buildDirLock(dir)（构建目录唯一的锁路径 <dir>.lock）、useBuildDir(env, dir) → release()（仿真运行期间读用 cache/builds/<键>：占用中不被淘汰或 gc 移走；别处的目录不管）、USE_GRACE_MS。
  * [POS]: store 的空间回收；清理可再生的缓存（构建目录、全局 core 缓存、目标文件缓存与依赖发现缓存、残留下载与已不存在进程留下的解包暂存——平台/工具与库存储里的都算）与被取代的工具版本，已装平台与已发布的库版本永不触碰。
  *        容量上限（cfg.cacheLimit，ITERB_CACHE_LIMIT / config.json 的 cacheLimit，缺省 2 GiB）：淘汰单位是缓存键目录（cache/objects 与 cache/discovery 下的 <xx>/<键>）与缺省位置的构建目录（cache/builds/<键>），
@@ -29,9 +29,10 @@ const SIZE_INDEX_FILE = 'gc-sizes.json';
 const HEX32_DIR = /^[0-9a-f]{32}$/;
 const HEX32_JSON = /^[0-9a-f]{32}\.json$/;
 const TRIM_COOLDOWN_MS = 60_000;
+const DIR_SETTLE_MS = 1000;
 const UNIT_BUDGET_BYTES = 4 * 1024 * 1024;
 const sizeIndexes = new Map(); // resolved cacheDir -> { loaded: Promise|true, dirty: boolean, entries: Object }
-const lastTrims = new Map(); // resolved cacheDir -> { totalBytes: number, at: number, addedUnits: number }
+const lastTrims = new Map(); // resolved cacheDir -> { totalBytes: number, at: number, limit: number, addedBytes: number }
 
 async function getSizeIndex(cacheDir) {
   const root = path.resolve(cacheDir);
@@ -58,16 +59,17 @@ async function flushSizeIndex(state) {
   } catch { /* 只读或目录尚不存在时静默跳过 */ }
 }
 
-/** 构建编译单元后是否需要立即执行全盘淘汰扫描（limit <= 0 或 60s 内已扫且保守估计远低于 limit 时跳过）。 */
-export function shouldTrimAfterBuild(ctx, compiledUnits) {
+/** 构建编译单元后是否需要立即执行全盘淘汰扫描（limit <= 0 或 60s 内已扫、上限未收紧且单元与构建产物保守增量远低于 limit 时跳过）。 */
+export function shouldTrimAfterBuild(ctx, compiledUnits, addedBytes = 0) {
   const limit = ctx.cfg.cacheLimit;
   if (!limit || compiledUnits <= 0) return false;
   const root = path.resolve(dirs(ctx.env).cache);
   const prev = lastTrims.get(root);
   if (!prev) return true;
+  if (!prev.limit || limit < prev.limit) return true;
   if (Date.now() - prev.at >= TRIM_COOLDOWN_MS) return true;
-  prev.addedUnits += compiledUnits;
-  return prev.totalBytes + prev.addedUnits * UNIT_BUDGET_BYTES >= limit * 0.85;
+  prev.addedBytes += compiledUnits * UNIT_BUDGET_BYTES + (addedBytes > 0 ? addedBytes : 0);
+  return prev.totalBytes + prev.addedBytes >= limit * 0.85;
 }
 
 async function mapLimit(items, limit, fn) {
@@ -253,11 +255,12 @@ const USE_MARKER = /^\.use-(.+)-(\d+)-[0-9a-f]+$/;
 /** 最近这么久之内用过的键目录不淘汰：远长于一次查找 / 发布本身（毫秒级），覆盖时钟与文件系统时间戳粒度 */
 export const USE_GRACE_MS = 10 * 60 * 1000;
 
-async function keyDirs(root, cacheName = null, idx = null, seenKeys = null) {
+async function keyDirs(root, cacheName = null, idx = null, seenKeys = null, wallNow = Date.now()) {
   const shards = (await fs.readdir(root).catch(() => [])).filter((s) => !s.startsWith('.'));
   if (!shards.length) return [];
   const isObjects = cacheName === 'objects';
   const entryRe = isObjects ? HEX32_DIR : HEX32_JSON;
+  const settleCutoff = wallNow - DIR_SETTLE_MS;
   const perShard = await mapLimit(shards, SCAN_CONCURRENCY, async (shard) => {
     const shardDir = path.join(root, shard);
     const keys = (await fs.readdir(shardDir).catch(() => [])).filter((k) => !k.startsWith('.'));
@@ -269,8 +272,9 @@ async function keyDirs(root, cacheName = null, idx = null, seenKeys = null) {
       const rel = idx && cacheName ? `${cacheName}/${shard}/${key}` : null;
       if (rel) seenKeys?.add(rel);
       const cached = rel ? idx.entries[rel] : null;
-      /* 内容寻址条目（32位 hex）发布后不可变：键目录 mtime+ctime 未变时 1 次 stat 直出，免递归 readdir/lstat */
-      if (cached && cached.m === st.mtimeMs && cached.c === st.ctimeMs) {
+      const settled = Math.max(st.mtimeMs, st.ctimeMs) < settleCutoff;
+      /* 内容寻址条目（32位 hex）发布后不可变：键目录已落定（>1s）且 mtime+ctime 未变时 1 次 stat 直出，免递归 readdir/lstat */
+      if (settled && cached && cached.m === st.mtimeMs && cached.c === st.ctimeMs) {
         return { dir, used: st.mtimeMs, size: cached.s, rel };
       }
       if (!rel) return { dir, used: st.mtimeMs, size: await sizeOfDir(dir) };
@@ -303,10 +307,10 @@ async function keyDirs(root, cacheName = null, idx = null, seenKeys = null) {
         }
       }
       if (pending) await Promise.all(pending);
-      if (allContentAddressed) {
+      if (allContentAddressed && settled) {
         idx.entries[rel] = { m: st.mtimeMs, c: st.ctimeMs, s: total, e: nextEntries };
         idx.dirty = true;
-      } else if (cached) {
+      } else if (cached && (!allContentAddressed || (cached.m === st.mtimeMs && cached.c === st.ctimeMs))) {
         delete idx.entries[rel];
         idx.dirty = true;
       }
@@ -465,8 +469,9 @@ async function trimOnce(d, limit, now) {
   const cacheRoot = path.resolve(d.cache);
   const idx = await getSizeIndex(d.cache);
   const seenKeys = new Set();
+  const wallNow = Date.now();
   const units = (await Promise.all([
-    ...LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c), c, idx, seenKeys)),
+    ...LRU_CACHES.map((c) => keyDirs(path.join(d.cache, c), c, idx, seenKeys, wallNow)),
     buildDirs(d.cache),
   ])).flat();
   for (const k in idx.entries) {
@@ -477,7 +482,7 @@ async function trimOnce(d, limit, now) {
   const removed = []; let freedBytes = 0;
   if (!limit || total <= limit) {
     await flushSizeIndex(idx);
-    lastTrims.set(cacheRoot, { totalBytes: total, at: Date.now(), addedUnits: 0 });
+    lastTrims.set(cacheRoot, { totalBytes: total, at: Date.now(), limit, addedBytes: 0 });
     return { totalBytes: total, freedBytes, removed };
   }
   units.sort((a, b) => a.used - b.used);
@@ -507,6 +512,6 @@ async function trimOnce(d, limit, now) {
     }
   }
   await flushSizeIndex(idx);
-  lastTrims.set(cacheRoot, { totalBytes: total, at: Date.now(), addedUnits: 0 });
+  lastTrims.set(cacheRoot, { totalBytes: total, at: Date.now(), limit, addedBytes: 0 });
   return { totalBytes: total, freedBytes, removed };
 }

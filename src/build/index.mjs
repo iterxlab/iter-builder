@@ -346,26 +346,31 @@ async function snapshotTopFiles(buildDir, top, prevFiles, now) {
 }
 
 async function computeLinkState(buildDir, recipeText, objects, prevStamp = null, { checkOnly = false } = {}) {
+  let linkedBytes = 0;
   const [stats, top] = await Promise.all([
-    Promise.all(objects.map(async (f) => { const st = await fs.stat(f).catch(() => null); return `${f}:${st?.mtimeMs}:${st?.size}`; })),
+    Promise.all(objects.map(async (f) => {
+      const st = await fs.stat(f).catch(() => null);
+      if (st) linkedBytes += st.size;
+      return `${f}:${st?.mtimeMs}:${st?.size}`;
+    })),
     fs.readdir(buildDir, { withFileTypes: true }).then((entries) => entries.filter((d) => d.isFile() && !OWN.has(d.name)).map((d) => d.name).sort()),
   ]);
   const objectsKey = sha256([recipeText, ...stats].join('\n'));
   if (checkOnly) {
-    if (!prevStamp) return { upToDate: false, key: null, objectsKey, files: null };
+    if (!prevStamp) return { upToDate: false, key: null, objectsKey, files: null, linkedBytes };
     if (prevStamp.objectsKey !== undefined) {
-      if (prevStamp.objectsKey !== objectsKey) return { upToDate: false, key: null, objectsKey, files: null };
+      if (prevStamp.objectsKey !== objectsKey) return { upToDate: false, key: null, objectsKey, files: null, linkedBytes };
       const prevFiles = prevStamp.files;
       if (prevFiles) {
         const prevNames = Object.keys(prevFiles);
-        if (prevNames.length !== top.length) return { upToDate: false, key: null, objectsKey, files: null };
-        for (let i = 0; i < top.length; i++) if (!Object.hasOwn(prevFiles, top[i])) return { upToDate: false, key: null, objectsKey, files: null };
+        if (prevNames.length !== top.length) return { upToDate: false, key: null, objectsKey, files: null, linkedBytes };
+        for (let i = 0; i < top.length; i++) if (!Object.hasOwn(prevFiles, top[i])) return { upToDate: false, key: null, objectsKey, files: null, linkedBytes };
       }
     }
   }
   const { files, hashes } = await snapshotTopFiles(buildDir, top, prevStamp?.files ?? null, Date.now());
   const key = sha256([recipeText, ...stats, ...hashes].join('\n'));
-  return { upToDate: Boolean(prevStamp) && prevStamp.key === key, key, objectsKey, files };
+  return { upToDate: Boolean(prevStamp) && prevStamp.key === key, key, objectsKey, files, linkedBytes };
 }
 
 /**
@@ -491,6 +496,7 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
     const upToDate = preLink.upToDate;
     let { bootloader, size } = upToDate ? stamp : {};
     let artifactFiles = upToDate ? preLink.files : null;
+    let buildBytes = preLink.linkedBytes;
     if (!upToDate) {
       progress.phase('link');
       await link(board, [...direct, ...lb.objects], core, lb.ldflags, opts, archives);
@@ -502,13 +508,17 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
       t = lap('objcopy', t);
       const postLink = await computeLinkState(buildDir, recipeText, linked, stamp);
       artifactFiles = postLink.files;
+      buildBytes = postLink.linkedBytes;
       await writeJsonCompactAtomic(stampFile, { key: postLink.key, objectsKey: postLink.objectsKey, files: postLink.files, bootloader, size });
     }
     await writeCompileCommands(buildDir, [...sk.commands, ...lb.commands, ...core.commands]);
     /* 这次编译了单元（新条目入了全局缓存；新的构建目录必然如此：暂存的 sketch 带着它的 #line 路径，sketch 单元总要编译）：
      * 目标文件 + 发现缓存 + 缺省位置的构建目录按最近最少使用淘汰到容量上限（cfg.cacheLimit），本次用过的在宽限期内不动；本构建持有自己目录的锁，淘汰不会动它 */
     const compiledTotal = sk.compiled + lb.compiled + core.compiled;
-    if (shouldTrimAfterBuild(ctx, compiledTotal)) await trimCaches(ctx, { writtenBy: cacheWritten });
+    if (artifactFiles) {
+      for (const name of Object.keys(artifactFiles)) buildBytes += artifactFiles[name]?.size || 0;
+    }
+    if (shouldTrimAfterBuild(ctx, compiledTotal, buildBytes)) await trimCaches(ctx, { writtenBy: cacheWritten });
     const artifacts = await listArtifacts(buildDir, sketch.mainFile, artifactFiles);
     const td = performance.now();
     if (data) progress.phase('image', 'filesystem image');
