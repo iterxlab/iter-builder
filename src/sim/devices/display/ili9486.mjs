@@ -16,6 +16,8 @@ const freshRegisters = () => ({
   colStart: 0, colEnd: WIDTH - 1, rowStart: 0, rowEnd: HEIGHT - 1, col: 0, row: 0,
 });
 const rgb111 = (bits) => (bits & 4 ? 0xf800 : 0) | (bits & 2 ? 0x07e0 : 0) | (bits & 1 ? 0x001f : 0);
+const RGB111_HI = Uint8Array.from({ length: 8 }, (_, b) => rgb111(b) >> 8);
+const RGB111_LO = Uint8Array.from({ length: 8 }, (_, b) => rgb111(b) & 0xff);
 const panelInit = (op) => (op >= 0xb0 && op <= 0xb7) || (op >= 0xc0 && op <= 0xc5)
   || (op >= 0xe0 && op <= 0xe2) || (op >= 0xf1 && op <= 0xf9);
 
@@ -39,9 +41,11 @@ export const ili9486 = {
     const { width, height, xOffset, yOffset, mount, spi16 } = io.params;
     const gram = new Uint8Array(WIDTH * HEIGHT * 2);
     let r = freshRegisters();
-    let op = null;
+    let op = -1;
+    let isWriting = false;
     let count = 0;
     let value = 0;
+    let p0 = 0;
     let highByte = null;
     let pixelBytes = 0;
     let unmodeled = 0;
@@ -58,7 +62,8 @@ export const ili9486 = {
     function reset() {
       r = freshRegisters();
       syncMadctl();
-      op = null;
+      op = -1;
+      isWriting = false;
       count = 0;
       highByte = null;
       cachedFrame = null;
@@ -71,7 +76,7 @@ export const ili9486 = {
       io.mark();
     }
 
-    function writePixel(word) {
+    function writePixelBytes(hi, lo) {
       // The glass origin is the first source output with MX set. MV exchanges
       // the address counters before the source and gate scan directions apply.
       let x = mv ? r.row : r.col;
@@ -80,8 +85,6 @@ export const ili9486 = {
       if (invY) y = HEIGHT - 1 - y;
       if (x >= 0 && x < WIDTH && y >= 0 && y < HEIGHT) {
         const i = (y * WIDTH + x) << 1;
-        const hi = (word >> 8) & 0xff;
-        const lo = word & 0xff;
         if (gram[i] !== hi || gram[i + 1] !== lo) {
           gram[i] = hi;
           gram[i + 1] = lo;
@@ -96,8 +99,13 @@ export const ili9486 = {
       io.mark();
     }
 
+    function writePixel(word) {
+      writePixelBytes((word >> 8) & 0xff, word & 0xff);
+    }
+
     function command(byte) {
       op = byte;
+      isWriting = byte === 0x2c || byte === 0x3c;
       count = 0;
       value = 0;
       switch (op) {
@@ -122,26 +130,29 @@ export const ili9486 = {
       io.mark();
     }
 
-    const writing = () => op === 0x2c || op === 0x3c;
     function data(byte) {
-      if (writing()) {
+      if (isWriting) {
         const format = r.colmod & 7;
-        if (format === 1) {
-          writePixel(rgb111(byte >> 3));
-          writePixel(rgb111(byte));
+        if (format === 5) {
+          if (count === 0) { p0 = byte; count = 1; return; }
+          count = 0;
+          writePixelBytes(p0, byte);
           return;
         }
-        if (format !== 5 && format !== 6) return;
-        value = (value << 8) | byte;
-        if (++count < (format === 5 ? 2 : 3)) return;
-        if (format === 5) writePixel(value);
-        else {
+        if (format === 6) {
+          value = (value << 8) | byte;
+          if (++count < 3) return;
           const red = value >> 16;
           const green = (value >> 8) & 255;
           writePixel(((red >> 3) << 11) | ((green >> 2) << 5) | (byte >> 3));
+          value = 0;
+          count = 0;
+          return;
         }
-        value = 0;
-        count = 0;
+        if (format === 1) {
+          writePixel(rgb111(byte >> 3));
+          writePixel(rgb111(byte));
+        }
         return;
       }
       if (op === 0x2a || op === 0x2b) {
@@ -157,9 +168,11 @@ export const ili9486 = {
       } else if (op === 0x36) { r.madctl = byte; syncMadctl(); }
       else if (op === 0x3a) {
         r.colmod = byte;
-        if (![1, 5, 6].includes(byte & 7)) report('unsupported pixel format', { colmod: byte });
+        const m = byte & 7;
+        if (m !== 1 && m !== 5 && m !== 6) report('unsupported pixel format', { colmod: byte });
       } else return;
-      op = null; // Register parameters latch once, on the last required byte.
+      op = -1; // Register parameters latch once, on the last required byte.
+      isWriting = false;
       io.mark();
     }
 
@@ -179,7 +192,7 @@ export const ili9486 = {
           }
           if (spi16) {
             if (highByte === null) { highByte = byte; return; }
-            if (io.level('dc') === 1 && writing() && (r.colmod & 7) === 5) peer.byte(highByte);
+            if (io.level('dc') === 1 && isWriting && (r.colmod & 7) === 5) peer.byte(highByte);
             highByte = null;
           }
           peer.byte(byte);
@@ -191,31 +204,61 @@ export const ili9486 = {
 
     const flipX = mount === 'flip-x' || mount === 'flip-xy';
     const flipY = mount === 'flip-y' || mount === 'flip-xy';
+    const rowBytes = width << 1;
+    const gramStride = WIDTH << 1;
+    const xOffBytes = xOffset << 1;
+    const revXOffBytes = (WIDTH - 1 - xOffset) << 1;
+    const directWhenActive = width === WIDTH && height === HEIGHT && !flipX && !flipY;
+    let frameOut = null;
     function buildFrame() {
       if (!cachedFrame) {
         let bytes = gram;
-        if (width !== WIDTH || height !== HEIGHT || flipX || flipY || r.idle) {
-          const rowBytes = width << 1;
-          bytes = new Uint8Array(height * rowBytes);
-          if (!flipX && !flipY && !r.idle) {
-            const xOffBytes = xOffset << 1;
-            const gramStride = WIDTH << 1;
+        if (!directWhenActive || r.idle) {
+          frameOut ??= new Uint8Array(height * rowBytes);
+          bytes = frameOut;
+          if (!r.idle && !flipX) {
             for (let y = 0; y < height; y++) {
-              const src = (yOffset + y) * gramStride + xOffBytes;
+              const srcY = flipY ? HEIGHT - 1 - yOffset - y : yOffset + y;
+              const src = srcY * gramStride + xOffBytes;
               bytes.set(gram.subarray(src, src + rowBytes), y * rowBytes);
+            }
+          } else if (!r.idle) {
+            for (let y = 0; y < height; y++) {
+              const srcY = flipY ? HEIGHT - 1 - yOffset - y : yOffset + y;
+              let src = srcY * gramStride + revXOffBytes;
+              let dest = y * rowBytes;
+              for (let x = 0; x < width; x++) {
+                bytes[dest++] = gram[src];
+                bytes[dest++] = gram[src + 1];
+                src -= 2;
+              }
+            }
+          } else if (!flipX) {
+            for (let y = 0; y < height; y++) {
+              const srcY = flipY ? HEIGHT - 1 - yOffset - y : yOffset + y;
+              let src = srcY * gramStride + xOffBytes;
+              let dest = y * rowBytes;
+              for (let x = 0; x < width; x++) {
+                const hi = gram[src];
+                const lo = gram[src + 1];
+                const bits = ((hi >> 5) & 4) | ((hi >> 1) & 2) | ((lo >> 4) & 1);
+                bytes[dest++] = RGB111_HI[bits];
+                bytes[dest++] = RGB111_LO[bits];
+                src += 2;
+              }
             }
           } else {
             for (let y = 0; y < height; y++) {
-              const rowBase = (flipY ? HEIGHT - 1 - yOffset - y : yOffset + y) * WIDTH;
-              const destBase = y * rowBytes;
+              const srcY = flipY ? HEIGHT - 1 - yOffset - y : yOffset + y;
+              let src = srcY * gramStride + revXOffBytes;
+              let dest = y * rowBytes;
               for (let x = 0; x < width; x++) {
-                const col = flipX ? WIDTH - 1 - xOffset - x : xOffset + x;
-                const src = (rowBase + col) << 1;
-                let word = (gram[src] << 8) | gram[src + 1];
-                if (r.idle) word = rgb111(((word >> 13) & 4) | ((word >> 9) & 2) | ((word >> 4) & 1));
-                const dest = destBase + (x << 1);
-                bytes[dest] = word >> 8;
-                bytes[dest + 1] = word & 255;
+                const hi = gram[src];
+                const lo = gram[src + 1];
+                const bits = ((hi >> 5) & 4) | ((hi >> 1) & 2) | ((lo >> 4) & 1);
+                bytes[dest++] = RGB111_HI[bits];
+                bytes[dest++] = RGB111_LO[bits];
+                src -= 2;
               }
             }
           }

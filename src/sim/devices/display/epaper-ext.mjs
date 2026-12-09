@@ -58,7 +58,7 @@ export const uc8151 = {
     let busy = false;
     let refreshes = 0;
     let cmd = null;
-    let args = [];
+    const args = [];
     let ptr = 0;
     let partial = false;
     let ptl = { x0: 0, x1: xBytes - 1, y0: 0, y1: height - 1 };
@@ -67,6 +67,8 @@ export const uc8151 = {
     let cancelBusy = null;
     let cachedFrame = null;
     const frameBuf = new Uint8Array(width * height * 2);
+    const fullBytes = width >> 3;
+    const tailBits = width & 7;
 
     /* UC8151 BUSY_N 为低电平有效：0 = 忙，1 = 空闲 */
     const setBusy = (on) => {
@@ -79,42 +81,68 @@ export const uc8151 = {
         const out = frameBuf;
         let to = 0;
         if (panelBwOnly) {
-          const whiteBit = panelDdx0 ? 1 : 0;
+          const hi = panelDdx0 ? 0xff : 0x00;
+          const lo = panelDdx0 ? 0x00 : 0xff;
           for (let y = 0; y < height; y++) {
             const rowOff = y * xBytes;
-            for (let bx = 0; bx < xBytes; bx++) {
+            for (let bx = 0; bx < fullBytes; bx++) {
               const b2 = panelRed[rowOff + bx];
-              const rem = width - (bx << 3);
-              const n = rem < 8 ? rem : 8;
-              for (let k = 0; k < n; k++) {
-                const v = ((b2 >> (7 - k)) & 1) === whiteBit ? 0xff : 0x00;
+              let v = (b2 & 0x80) ? hi : lo; out[to] = v; out[to + 1] = v;
+              v = (b2 & 0x40) ? hi : lo; out[to + 2] = v; out[to + 3] = v;
+              v = (b2 & 0x20) ? hi : lo; out[to + 4] = v; out[to + 5] = v;
+              v = (b2 & 0x10) ? hi : lo; out[to + 6] = v; out[to + 7] = v;
+              v = (b2 & 0x08) ? hi : lo; out[to + 8] = v; out[to + 9] = v;
+              v = (b2 & 0x04) ? hi : lo; out[to + 10] = v; out[to + 11] = v;
+              v = (b2 & 0x02) ? hi : lo; out[to + 12] = v; out[to + 13] = v;
+              v = (b2 & 0x01) ? hi : lo; out[to + 14] = v; out[to + 15] = v;
+              to += 16;
+            }
+            if (tailBits) {
+              const b2 = panelRed[rowOff + fullBytes];
+              for (let k = 0; k < tailBits; k++) {
+                const v = (b2 & (0x80 >> k)) ? hi : lo;
                 out[to++] = v;
                 out[to++] = v;
               }
             }
           }
         } else {
-          const redBit = panelDdx0 ? 0 : 1;
+          const invertRed = panelDdx0;
           for (let y = 0; y < height; y++) {
             const rowOff = y * xBytes;
-            for (let bx = 0; bx < xBytes; bx++) {
+            for (let bx = 0; bx < fullBytes; bx++) {
               const idx = rowOff + bx;
               const b1 = panelBw[idx];
               const b2 = panelRed[idx];
-              const rem = width - (bx << 3);
-              const n = rem < 8 ? rem : 8;
-              for (let k = 0; k < n; k++) {
-                const bit = 7 - k;
-                if (((b2 >> bit) & 1) === redBit) {
-                  out[to++] = 0xf8;
-                  out[to++] = 0x00;
-                } else if (((b1 >> bit) & 1) === 0) {
-                  out[to++] = 0x00;
-                  out[to++] = 0x00;
-                } else {
-                  out[to++] = 0xff;
-                  out[to++] = 0xff;
-                }
+              const redMask = invertRed ? (~b2 & 0xff) : b2;
+              if (redMask === 0) {
+                let v = (b1 & 0x80) ? 0xff : 0x00; out[to] = v; out[to + 1] = v;
+                v = (b1 & 0x40) ? 0xff : 0x00; out[to + 2] = v; out[to + 3] = v;
+                v = (b1 & 0x20) ? 0xff : 0x00; out[to + 4] = v; out[to + 5] = v;
+                v = (b1 & 0x10) ? 0xff : 0x00; out[to + 6] = v; out[to + 7] = v;
+                v = (b1 & 0x08) ? 0xff : 0x00; out[to + 8] = v; out[to + 9] = v;
+                v = (b1 & 0x04) ? 0xff : 0x00; out[to + 10] = v; out[to + 11] = v;
+                v = (b1 & 0x02) ? 0xff : 0x00; out[to + 12] = v; out[to + 13] = v;
+                v = (b1 & 0x01) ? 0xff : 0x00; out[to + 14] = v; out[to + 15] = v;
+                to += 16;
+                continue;
+              }
+              for (let m = 0x80; m > 0; m >>= 1) {
+                if (redMask & m) { out[to++] = 0xf8; out[to++] = 0x00; }
+                else if (b1 & m) { out[to++] = 0xff; out[to++] = 0xff; }
+                else { out[to++] = 0x00; out[to++] = 0x00; }
+              }
+            }
+            if (tailBits) {
+              const idx = rowOff + fullBytes;
+              const b1 = panelBw[idx];
+              const b2 = panelRed[idx];
+              const redMask = invertRed ? (~b2 & 0xff) : b2;
+              for (let k = 0; k < tailBits; k++) {
+                const m = 0x80 >> k;
+                if (redMask & m) { out[to++] = 0xf8; out[to++] = 0x00; }
+                else if (b1 & m) { out[to++] = 0xff; out[to++] = 0xff; }
+                else { out[to++] = 0x00; out[to++] = 0x00; }
               }
             }
           }
@@ -169,7 +197,7 @@ export const uc8151 = {
       partial = false;
       ptl = { x0: 0, x1: xBytes - 1, y0: 0, y1: height - 1 };
       cmd = null;
-      args = [];
+      args.length = 0;
       ptr = 0;
       setBusy(false);
       io.mark();
@@ -178,7 +206,7 @@ export const uc8151 = {
     const command = (b) => {
       if (sleeping) return;
       cmd = b;
-      args = [];
+      args.length = 0;
       switch (b) {
         case 0x02: powerOn = false; io.mark(); break;
         case 0x04: powerOn = true; io.mark(); break;
@@ -226,7 +254,7 @@ export const uc8151 = {
           const y0 = Math.min(height - 1, ((args[2] & 1) << 8) | args[3]);
           const y1 = Math.min(height - 1, ((args[4] & 1) << 8) | args[5]);
           ptl = { x0: Math.min(x0, x1), x1: Math.max(x0, x1), y0: Math.min(y0, y1), y1: Math.max(y0, y1) };
-          args = [];
+          args.length = 0;
         }
       }
     };
@@ -263,6 +291,8 @@ export const uc8151 = {
  *  2. JD79667 — 黑/白/黄/红四色 2-bit/pixel SPI 电子纸
  * ================================================================ */
 const PALETTE_4 = Uint16Array.from([COLOR.BLACK, COLOR.WHITE, COLOR.YELLOW, COLOR.RED]);
+const PALETTE_4_HI = Uint8Array.from(PALETTE_4, (w) => w >> 8);
+const PALETTE_4_LO = Uint8Array.from(PALETTE_4, (w) => w & 0xff);
 
 export const jd79667 = {
   type: 'jd79667',
@@ -298,6 +328,8 @@ export const jd79667 = {
     let cancelBusy = null;
     let cachedFrame = null;
     const frameBuf = new Uint8Array(width * height * 2);
+    const fullBytes = width >> 2;
+    const tailPixels = width & 3;
 
     /* JD79667 BUSY_N 低电平有效：0 = 忙，1 = 空闲 */
     const setBusy = (on) => {
@@ -311,14 +343,24 @@ export const jd79667 = {
         let to = 0;
         for (let y = 0; y < height; y++) {
           const rowOff = y * xBytes;
-          for (let bx = 0; bx < xBytes; bx++) {
+          for (let bx = 0; bx < fullBytes; bx++) {
             const packed = panel[rowOff + bx];
-            const rem = width - (bx << 2);
-            const n = rem < 4 ? rem : 4;
-            for (let k = 0; k < n; k++) {
-              const word = PALETTE_4[(packed >> (6 - (k << 1))) & 3];
-              out[to++] = word >> 8;
-              out[to++] = word & 0xff;
+            const p0 = packed >> 6;
+            const p1 = (packed >> 4) & 3;
+            const p2 = (packed >> 2) & 3;
+            const p3 = packed & 3;
+            out[to] = PALETTE_4_HI[p0]; out[to + 1] = PALETTE_4_LO[p0];
+            out[to + 2] = PALETTE_4_HI[p1]; out[to + 3] = PALETTE_4_LO[p1];
+            out[to + 4] = PALETTE_4_HI[p2]; out[to + 5] = PALETTE_4_LO[p2];
+            out[to + 6] = PALETTE_4_HI[p3]; out[to + 7] = PALETTE_4_LO[p3];
+            to += 8;
+          }
+          if (tailPixels) {
+            const packed = panel[rowOff + fullBytes];
+            for (let k = 0; k < tailPixels; k++) {
+              const p = (packed >> (6 - (k << 1))) & 3;
+              out[to++] = PALETTE_4_HI[p];
+              out[to++] = PALETTE_4_LO[p];
             }
           }
         }

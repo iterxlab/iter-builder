@@ -42,30 +42,6 @@ const freshRegs = () => ({
   acY: 0,
 });
 
-function advanceCursor(r) {
-  const hMin = r.hsa < r.hea ? r.hsa : r.hea;
-  const hMax = r.hsa > r.hea ? r.hsa : r.hea;
-  const vMin = r.vsa < r.vea ? r.vsa : r.vea;
-  const vMax = r.vsa > r.vea ? r.vsa : r.vea;
-  const hUp = (r.entryMode & 0x10) !== 0;
-  const vUp = (r.entryMode & 0x20) !== 0;
-  if (r.entryMode & 0x08) {
-    r.acY += vUp ? 1 : -1;
-    if (r.acY < vMin || r.acY > vMax) {
-      r.acY = vUp ? vMin : vMax;
-      r.acX += hUp ? 1 : -1;
-      if (r.acX < hMin || r.acX > hMax) r.acX = hUp ? hMin : hMax;
-    }
-  } else {
-    r.acX += hUp ? 1 : -1;
-    if (r.acX < hMin || r.acX > hMax) {
-      r.acX = hUp ? hMin : hMax;
-      r.acY += vUp ? 1 : -1;
-      if (r.acY < vMin || r.acY > vMax) r.acY = vUp ? vMin : vMax;
-    }
-  }
-}
-
 export const ili9225 = {
   type: 'ili9225',
   chips: ['ILI9225', 'ILI9225B', 'ILI9225G'],
@@ -96,89 +72,123 @@ export const ili9225 = {
     const ram = new Uint8Array(RAM_W * RAM_H * 2);
     let r = freshRegs();
     let index = 0;
-    let hiByte = null;
+    let hiByte = -1;
     let pixelBytes = 0;
     let cachedFrame = null;
+    let hMin = 0; let hMax = RAM_W - 1;
+    let vMin = 0; let vMax = RAM_H - 1;
+    let hStep = 1; let vStep = 1; let am = false;
+
+    const syncCursorParams = () => {
+      hMin = r.hsa < r.hea ? r.hsa : r.hea;
+      hMax = r.hsa > r.hea ? r.hsa : r.hea;
+      vMin = r.vsa < r.vea ? r.vsa : r.vea;
+      vMax = r.vsa > r.vea ? r.vsa : r.vea;
+      hStep = (r.entryMode & 0x10) !== 0 ? 1 : -1;
+      vStep = (r.entryMode & 0x20) !== 0 ? 1 : -1;
+      am = (r.entryMode & 0x08) !== 0;
+    };
 
     const resetRegs = () => {
       r = freshRegs();
+      syncCursorParams();
       index = 0;
-      hiByte = null;
+      hiByte = -1;
       io.mark();
     };
 
     const writeReg = (reg, word) => {
       switch (reg) {
         case REG.DRIVER_OUTPUT: r.driverOutput = word; break;
-        case REG.ENTRY_MODE: r.entryMode = word; break;
+        case REG.ENTRY_MODE: r.entryMode = word; syncCursorParams(); break;
         case REG.DISP_CTRL1: r.displayControl = word; break;
         case REG.POWER_CTRL1: r.sleep = Boolean(word & 1); break;
         case REG.GRAM_ADDR_X: r.acX = word & 0xff; break;
         case REG.GRAM_ADDR_Y: r.acY = word & 0xff; break;
         case REG.SW_RESET: if (word === 0x00ce) resetRegs(); return;
-        case REG.WIN_H_END: r.hea = word & 0xff; break;
-        case REG.WIN_H_START: r.hsa = word & 0xff; break;
-        case REG.WIN_V_END: r.vea = word & 0xff; break;
-        case REG.WIN_V_START: r.vsa = word & 0xff; break;
+        case REG.WIN_H_END: r.hea = word & 0xff; syncCursorParams(); break;
+        case REG.WIN_H_START: r.hsa = word & 0xff; syncCursorParams(); break;
+        case REG.WIN_V_END: r.vea = word & 0xff; syncCursorParams(); break;
+        case REG.WIN_V_START: r.vsa = word & 0xff; syncCursorParams(); break;
         default: break;
       }
       io.mark();
     };
 
-    const writePixel = (word) => {
+    const writePixelBytes = (hi, lo) => {
       if (r.acX >= 0 && r.acX < RAM_W && r.acY >= 0 && r.acY < RAM_H) {
-        const at = (r.acY * RAM_W + r.acX) * 2;
-        const hi = word >> 8;
-        const lo = word & 0xff;
+        const at = (r.acY * RAM_W + r.acX) << 1;
         if (ram[at] !== hi || ram[at + 1] !== lo) {
           ram[at] = hi;
           ram[at + 1] = lo;
           cachedFrame = null;
         }
       }
-      advanceCursor(r);
+      if (am) {
+        r.acY += vStep;
+        if (r.acY < vMin || r.acY > vMax) {
+          r.acY = vStep > 0 ? vMin : vMax;
+          r.acX += hStep;
+          if (r.acX < hMin || r.acX > hMax) r.acX = hStep > 0 ? hMin : hMax;
+        }
+      } else {
+        r.acX += hStep;
+        if (r.acX < hMin || r.acX > hMax) {
+          r.acX = hStep > 0 ? hMin : hMax;
+          r.acY += vStep;
+          if (r.acY < vMin || r.acY > vMax) r.acY = vStep > 0 ? vMin : vMax;
+        }
+      }
       pixelBytes += 2;
       io.mark();
     };
 
     const command = (b) => {
       index = b & 0xff;
-      hiByte = null;
+      hiByte = -1;
     };
 
     const data = (b) => {
-      if (hiByte === null) {
+      if (hiByte < 0) {
         hiByte = b;
         return;
       }
-      const word = (hiByte << 8) | b;
-      hiByte = null;
-      if (index === REG.GRAM_WRITE) writePixel(word);
-      else writeReg(index, word);
+      const hi = hiByte;
+      hiByte = -1;
+      if (index === REG.GRAM_WRITE) writePixelBytes(hi, b);
+      else writeReg(index, (hi << 8) | b);
     };
 
     dcSpi(io, { command, data, reset: resetRegs });
 
     const flipX = mount === 'flip-x' || mount === 'flip-xy';
     const flipY = mount === 'flip-y' || mount === 'flip-xy';
+    const needsCopy = width !== RAM_W || height !== RAM_H || xOffset !== 0 || yOffset !== 0 || flipX || flipY;
+    const frameOut = needsCopy ? new Uint8Array(width * height * 2) : null;
+    const rowBytes = width << 1;
+    const ramStride = RAM_W << 1;
+    const xOffBytes = xOffset << 1;
+    const revXOffBytes = (RAM_W - 1 - xOffset) << 1;
     const buildFrame = () => {
       if (cachedFrame === null) {
         let bytes = ram;
-        if (width !== RAM_W || height !== RAM_H || xOffset !== 0 || yOffset !== 0 || flipX || flipY) {
-          bytes = new Uint8Array(width * height * 2);
-          for (let y = 0; y < height; y++) {
-            const srcY = flipY ? RAM_H - 1 - (y + yOffset) : y + yOffset;
-            const toRow = y * width * 2;
-            if (!flipX) {
-              const fromRow = (srcY * RAM_W + xOffset) * 2;
-              bytes.set(ram.subarray(fromRow, fromRow + width * 2), toRow);
-            } else {
+        if (needsCopy) {
+          bytes = frameOut;
+          if (!flipX) {
+            for (let y = 0; y < height; y++) {
+              const srcY = flipY ? RAM_H - 1 - (y + yOffset) : y + yOffset;
+              const fromRow = srcY * ramStride + xOffBytes;
+              bytes.set(ram.subarray(fromRow, fromRow + rowBytes), y * rowBytes);
+            }
+          } else {
+            for (let y = 0; y < height; y++) {
+              const srcY = flipY ? RAM_H - 1 - (y + yOffset) : y + yOffset;
+              let from = srcY * ramStride + revXOffBytes;
+              let to = y * rowBytes;
               for (let x = 0; x < width; x++) {
-                const srcX = RAM_W - 1 - (x + xOffset);
-                const from = (srcY * RAM_W + srcX) * 2;
-                const to = toRow + x * 2;
-                bytes[to] = ram[from];
-                bytes[to + 1] = ram[from + 1];
+                bytes[to++] = ram[from];
+                bytes[to++] = ram[from + 1];
+                from -= 2;
               }
             }
           }
