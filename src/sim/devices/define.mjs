@@ -112,19 +112,55 @@ export const observe = (paths, units = {}) => Object.entries(paths).flatMap(([ty
 /* 发布事件带的状态字段：宿主画布逐事件跟得上，可直接作为输出断言。fields = { path: [type, description, unit?] }；
    description 写给宿主（它据此公布输出，不再手抄词表），publish() 用 publishedData 从同一份声明取值，所以事件字段与描述不会漂移 */
 export const publishes = (kind, fields) => Object.entries(fields).map(([path, [type, description, unit = null]]) => ({ path, type, unit, description, published: kind }));
-export const publishedData = (observations, state) => Object.fromEntries(observations.map(({ path }) => [path, state[path]]));
+export function publishedData(observations, state) {
+  const out = {};
+  for (let i = 0; i < observations.length; i++) {
+    const path = observations[i].path;
+    out[path] = state[path];
+  }
+  return out;
+}
 /* 设备的 publish()：事件数据正好是声明的路径在 state 里的当前值；与上次发布相同就不发（同样的事实不重复），
    所以设备只需在可能改动这些路径的地方 io.mark()，不必逐项判断是否真的变了 */
 export function publisher(outputs, state) {
   const kinds = new Set(outputs.map((o) => o.published));
   if (kinds.size !== 1) throw new Error(`a device publishes exactly one event kind, got ${[...kinds].join(', ') || 'none'}`);
   const [kind] = kinds;
-  let last = null;
+  const paths = outputs.map((o) => o.path);
+  const n = paths.length;
+  let hasLast = false;
+  const lastVals = new Array(n);
+  const lastJson = new Array(n);
   return () => {
-    const data = publishedData(outputs, state());
-    const key = JSON.stringify(data);
-    if (key === last) return null;
-    last = key;
+    const s = state();
+    let changed = !hasLast;
+    if (!changed) {
+      for (let i = 0; i < n; i++) {
+        const v = s[paths[i]];
+        if (v !== null && typeof v === 'object') {
+          const j = JSON.stringify(v);
+          if (lastJson[i] !== j) { changed = true; break; }
+        } else {
+          const prev = lastVals[i];
+          if (lastJson[i] !== undefined || (v !== prev && (v === v || prev === prev))) { changed = true; break; }
+        }
+      }
+    }
+    if (!changed) return null;
+    const data = {};
+    for (let i = 0; i < n; i++) {
+      const path = paths[i];
+      const v = s[path];
+      data[path] = v;
+      if (v !== null && typeof v === 'object') {
+        lastVals[i] = undefined;
+        lastJson[i] = JSON.stringify(v);
+      } else {
+        lastVals[i] = v;
+        lastJson[i] = undefined;
+      }
+    }
+    hasLast = true;
     return { kind, data };
   };
 }

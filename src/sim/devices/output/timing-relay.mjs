@@ -8,7 +8,7 @@
  *        悬空的触发脚不算触发。上电延时/上电断开板没有 MCU 引脚，固件看不到它们的行为，不在这里建模。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { ACTIVE_TIME_OBSERVATIONS, DurationMeter, withoutIntervals } from '../../world/duration.mjs';
+import { ACTIVE_TIME_OBSERVATIONS, DurationMeter } from '../../world/duration.mjs';
 import { num, oneOf } from '../define.mjs';
 
 const MAX_DELAY_MS = 24 * 3600 * 1000;
@@ -28,7 +28,8 @@ export const timingRelay = {
     let timing = false; let timer = null; let reported = false;
     const triggerActive = () => io.level('trigger') === active;
     const state = () => ({ triggered: triggerActive(), ...meter.state(io.nowUs(), io.timing) });
-    const report = () => { reported = true; io.emit('timing-relay', withoutIntervals(state())); };
+    const summary = () => ({ triggered: triggerActive(), ...meter.summary(io.nowUs(), io.timing) });
+    const report = () => { reported = true; io.emit('timing-relay', summary()); };
     const setOutput = (on, us) => { if (meter.set(on, us)) report(); };
 
     const start = (us) => {
@@ -51,7 +52,7 @@ export const timingRelay = {
       publish() {
         if (reported) return null;
         reported = true;
-        return { kind: 'timing-relay', data: withoutIntervals(state()) };
+        return { kind: 'timing-relay', data: summary() };
       },
       power(on) {
         timer?.(); timer = null; timing = false;

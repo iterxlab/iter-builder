@@ -87,6 +87,22 @@ export class DurationMeter {
     return out;
   }
 
+  /** 逐边沿事件用的摘要：与 state 相同但不构造 intervals 数组 */
+  summary(untilUs, timing) {
+    const current = this.currentUs(untilUs);
+    return {
+      on: this.on,
+      onCount: this.count,
+      onMs: ms(current),
+      lastOnMs: this.lastMs(),
+      longestOnMs: ms(Math.max(this.longestUs, current)),
+      totalOnMs: this.totalMs(untilUs),
+      lastOnAtMs: ms(this.lastStartUs),
+      lastOffAtMs: ms(this.lastEndUs),
+      timing,
+    };
+  }
+
   /** untilUs：正在进行的区间算到哪一刻（电平区间是读取时刻；扬声器的一段声音是它最近的边沿） */
   state(untilUs, timing) {
     const current = this.currentUs(untilUs);

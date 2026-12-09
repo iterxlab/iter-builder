@@ -4,7 +4,7 @@
  * [POS]: 只建模有源蜂鸣器、继电器、振动马达、MOS 开关负载、风扇的开关行为；浮空和掉电均不工作。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { ACTIVE_TIME_OBSERVATIONS, DurationMeter, withoutIntervals } from '../../world/duration.mjs';
+import { ACTIVE_TIME_OBSERVATIONS, DurationMeter } from '../../world/duration.mjs';
 import { TIME_EPSILON_US } from '../../world/port.mjs';
 import { num, oneOf } from '../define.mjs';
 
@@ -23,7 +23,8 @@ export const switchActuator = {
     let pending = null;
     let reported = false;
     const state = () => meter.state(io.nowUs(), io.timing);
-    const report = () => { reported = true; io.emit('switch-actuator', withoutIntervals(state())); };
+    const summary = () => meter.summary(io.nowUs(), io.timing);
+    const report = () => { reported = true; io.emit('switch-actuator', summary()); };
 
     function begin(us, emit) {
       if (minPulseUs === 0) {
@@ -54,7 +55,7 @@ export const switchActuator = {
       publish() {
         if (reported) return null;
         reported = true;
-        return { kind: 'switch-actuator', data: withoutIntervals(state()) };
+        return { kind: 'switch-actuator', data: summary() };
       },
       power(on) {
         if (!on) end(io.nowUs());
