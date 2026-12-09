@@ -111,11 +111,14 @@ const word = (value) => {
   const lo = value & 0xff;
   return [hi, lo, CRC8_31[CRC8_31[0xff ^ hi] ^ lo]];
 };
+const DATA_READY_BYTES = word(DATA_READY);
+const DATA_NOT_READY_BYTES = word(DATA_NOT_READY);
+const FRC_FAILED_BYTES = word(FRC_FAILED);
+const SELF_TEST_OK_BYTES = word(SELF_TEST_OK);
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const encode = (value, low, span) => clamp(Math.round(((value - low) / span) * 0xffff), 0, 0xffff);
 const hex = (code) => `0x${code.toString(16).padStart(4, '0')}`;
 const round3 = (v) => Math.round(v * 1000) / 1000;
-const MEASURING = new Set(['periodic', 'low-power']);
 
 function scd4x(type, chip) {
   return {
@@ -125,12 +128,15 @@ function scd4x(type, chip) {
     params: { ...SCENE, serial: int(0, 2 ** 48 - 1, 273325796834238) },
     setParams: inputs(SCENE, { co2: ['ppm', 'Ambient carbon dioxide concentration.'], temperature: ['°C', 'Ambient air temperature.'], humidity: ['%RH', 'Ambient relative humidity.'], selfHeating: ['°C', 'Temperature rise from sensor self-heating before compensation.'] }),
     create(io) {
+      const hasSingleShot = chip.groups.includes('single-shot');
+      const variantBytes = word(chip.variant);
       const scene = Object.fromEntries(Object.keys(SCENE).map((k) => [k, io.params[k]]));
       const serialWords = [Math.floor(io.params.serial / 2 ** 32), Math.floor(io.params.serial / 2 ** 16) % 2 ** 16, io.params.serial % 2 ** 16];
+      const serialBytes = serialWords.flatMap(word);
       let eeprom = { ...FACTORY }; let settings = { ...FACTORY }; let pressure = PRESSURE_DEFAULT; let frcPpm = 0;
       let mode = 'idle'; let busyUntil = 0; let exec = null; let periodic = null; let single = null; let completeSingle = null;
       let data = null; let answer = null; let operated = false; let measuredCo2 = 0;
-      let rx = []; let cmd = null; let refused = false; let out = []; let sent = 0;
+      const rx = []; let cmd = null; let refused = false; let out = []; let sent = 0;
       let measurements = 0; let reads = 0; let rejected = 0; let unmodeled = 0; let persists = 0; let last = null;
 
       const offsetC = () => (settings.temperatureOffset * 175) / 0xffff;
@@ -156,7 +162,21 @@ function scd4x(type, chip) {
         stopTimers();
         settings = { ...eeprom }; pressure = PRESSURE_DEFAULT; data = null; answer = null; operated = false; mode = 'idle';
       };
-      const reply = (words, consumes = null) => { answer = { bytes: words.flatMap(word), readyAt: busyUntil, consumes }; };
+      const replyBytes = (bytes, consumes = null) => { answer = { bytes, readyAt: busyUntil, consumes }; };
+      const reply = (words, consumes = null) => {
+        const n = words.length;
+        const bytes = new Array(n * 3);
+        for (let i = 0; i < n; i++) {
+          const v = words[i];
+          const hi = (v >> 8) & 0xff;
+          const lo = v & 0xff;
+          const base = i * 3;
+          bytes[base] = hi;
+          bytes[base + 1] = lo;
+          bytes[base + 2] = CRC8_31[CRC8_31[0xff ^ hi] ^ lo];
+        }
+        answer = { bytes, readyAt: busyUntil, consumes };
+      };
 
       const OPS = {
         start: (c) => startPeriodic(c.mode),
@@ -167,18 +187,18 @@ function scd4x(type, chip) {
         getPressure: () => reply([pressure]),
         setPressure: (c, value) => { pressure = value; },
         forcedRecalibration: (c, target) => {
-          if (!operated) { reply([FRC_FAILED]); return; }
+          if (!operated) { replyBytes(FRC_FAILED_BYTES); return; }
           const correction = clamp(Math.round(target - measuredCo2 - frcPpm), -FRC_ZERO, FRC_FAILED - FRC_ZERO - 1);
           frcPpm += correction;
           reply([correction + FRC_ZERO]);
         },
-        dataReady: () => reply([data ? DATA_READY : DATA_NOT_READY]),
+        dataReady: () => replyBytes(data ? DATA_READY_BYTES : DATA_NOT_READY_BYTES),
         persist: () => { eeprom = { ...settings }; persists++; },
-        serial: () => reply(serialWords),
-        selfTest: () => reply([SELF_TEST_OK]),
+        serial: () => replyBytes(serialBytes),
+        selfTest: () => replyBytes(SELF_TEST_OK_BYTES),
         factoryReset: () => { eeprom = { ...FACTORY }; frcPpm = 0; reload(); },
         reinit: () => reload(),
-        variant: () => reply([chip.variant]),
+        variant: () => replyBytes(variantBytes),
         single: (c) => {
           completeSingle = () => { single?.(); single = null; completeSingle = null; data = sample(c.co2); };
           single = io.after(c.ms * 1000, () => { single = null; completeSingle(); });
@@ -206,12 +226,12 @@ function scd4x(type, chip) {
         const c = COMMANDS[code];
         /* 表 9 没有的命令、本型号没有的命令（如 SCD40 上的单次测量）：手册没写真片的反应，照本模型规则 NACK，另计 unmodeled（HOST_CONTRACT §9.1） */
         if (!c) return unknown(code, 'command not in Table 9');
-        if (!chip.groups.includes(c.group ?? 'core')) return unknown(code, `command not available on ${type}`);
+        if (c.group === 'single-shot' && !hasSingleShot) return unknown(code, `command not available on ${type}`);
         if (io.nowUs() < busyUntil) {
           if (exec.holds) return refuse(code, 'busy');
           settle('command before the Table 9 maximum execution time of the previous command elapsed', code);
         }
-        if (MEASURING.has(mode) && !c.during) return refuse(code, 'periodic');
+        if ((mode === 'periodic' || mode === 'low-power') && !c.during) return refuse(code, 'periodic');
         if (c.ack === false) { refused = true; return false; }
         cmd = c;
         if (!c.in) run(code, c.op, c);
@@ -221,9 +241,9 @@ function scd4x(type, chip) {
       };
       /* 数据字 + CRC 收齐才执行；CRC 不符回 NACK、不生效 */
       const parameter = () => {
-        const value = (rx[2] << 8) | rx[3];
-        if (crc8([rx[2], rx[3]]) !== rx[4]) return refuse((rx[0] << 8) | rx[1], 'crc');
-        run((rx[0] << 8) | rx[1], cmd.op, cmd, value); cmd = null;
+        const b0 = rx[2]; const b1 = rx[3];
+        if (CRC8_31[CRC8_31[0xff ^ b0] ^ b1] !== rx[4]) return refuse((rx[0] << 8) | rx[1], 'crc');
+        run((rx[0] << 8) | rx[1], cmd.op, cmd, (b0 << 8) | b1); cmd = null;
         return true;
       };
 
@@ -239,7 +259,7 @@ function scd4x(type, chip) {
           return true;
         },
         begin(write) {
-          if (write) { rx = []; cmd = null; refused = false; return; }
+          if (write) { rx.length = 0; cmd = null; refused = false; return; }
           out = answer.bytes; sent = 0;
           if (answer.consumes) {
             const m = answer.consumes;

@@ -71,6 +71,15 @@ const CHIPS = {
   },
 };
 
+for (const c of Object.values(CHIPS)) {
+  const wm = new Uint8Array(0x80);
+  for (const reg of Object.keys(c.defaults)) wm[Number(reg)] = 1;
+  c.writableMask = wm;
+  const fm = new Int16Array(0x80).fill(-1);
+  for (const [reg, val] of Object.entries(c.fixed)) fm[Number(reg)] = val;
+  c.fixedRegs = fm;
+}
+
 const toCode = (g, so, bits) => {
   const max = 2 ** (bits - 1);
   return Math.min(max - 1, Math.max(-max, Math.round((g * 1000) / so)));
@@ -83,9 +92,12 @@ const AXES_SET_PARAMS = inputs(AXES_PARAMS, Object.fromEntries(AXES.map((axis) =
 function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
   const accel = { x: io.params.x, y: io.params.y, z: io.params.z };
   const regs = new Uint8Array(0x80);
+  const writableMask = chip.writableMask;
+  const fixedRegs = chip.fixedRegs;
   const out = [0, 0, 0]; const latest = [0, 0, 0]; const half = [null, null, null];
   let status = 0; let current = null; let timer = null; let bootTimer = null; let anchorUs = 0; let ticks = 0;
   let samples = 0; let reads = 0; let unmodeled = 0;
+  let sampleDirty = true; let cachedX = 0; let cachedY = 0; let cachedZ = 0; let cachedModeSpec = null;
 
   const settings = () => {
     const ctrl1 = regs[CTRL_REG1]; const ctrl4 = regs[CTRL_REG4];
@@ -98,28 +110,30 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
   };
   let cfg = settings();
 
-  /* 一组转换：未使能轴为 0；BDU 冻结中的一对只更新 latest */
+  /* 一组转换：未使能轴为 0；BDU 冻结中的一对只更新 latest；加速度与配置未变时复用缓存码 */
   const convert = () => {
     const s = cfg;
-    const modeSpec = chip.modes[s.mode];
-    if (!s.axes || !modeSpec) return;
-    const { bits, so } = modeSpec;
-    const shift = 16 - bits;
-    const scale = so[s.fs];
     const axes = s.axes;
+    if (!axes || !cachedModeSpec) return;
+    if (sampleDirty) {
+      const { bits, so } = cachedModeSpec;
+      const shift = 16 - bits;
+      const scale = so[s.fs];
+      cachedX = (axes & 1) ? (toCode(accel.x, scale, bits) << shift) & 0xffff : 0;
+      cachedY = (axes & 2) ? (toCode(accel.y, scale, bits) << shift) & 0xffff : 0;
+      cachedZ = (axes & 4) ? (toCode(accel.z, scale, bits) << shift) & 0xffff : 0;
+      sampleDirty = false;
+    }
     const bdu = s.bdu;
-    const on0 = axes & 1;
-    latest[0] = on0 ? (toCode(accel.x, scale, bits) << shift) & 0xffff : 0;
-    if (!(bdu && half[0] !== null)) out[0] = latest[0];
-    if (on0) { if (status & 1) status |= 0x10; status |= 1; }
-    const on1 = (axes >> 1) & 1;
-    latest[1] = on1 ? (toCode(accel.y, scale, bits) << shift) & 0xffff : 0;
-    if (!(bdu && half[1] !== null)) out[1] = latest[1];
-    if (on1) { if (status & 2) status |= 0x20; status |= 2; }
-    const on2 = (axes >> 2) & 1;
-    latest[2] = on2 ? (toCode(accel.z, scale, bits) << shift) & 0xffff : 0;
-    if (!(bdu && half[2] !== null)) out[2] = latest[2];
-    if (on2) { if (status & 4) status |= 0x40; status |= 4; }
+    latest[0] = cachedX;
+    if (!(bdu && half[0] !== null)) out[0] = cachedX;
+    if (axes & 1) { if (status & 1) status |= 0x10; status |= 1; }
+    latest[1] = cachedY;
+    if (!(bdu && half[1] !== null)) out[1] = cachedY;
+    if (axes & 2) { if (status & 2) status |= 0x20; status |= 2; }
+    latest[2] = cachedZ;
+    if (!(bdu && half[2] !== null)) out[2] = cachedZ;
+    if (axes & 4) { if (status & 4) status |= 0x40; status |= 4; }
     if (status & 0x08) status |= 0x80;
     status |= 0x08;
     samples++;
@@ -133,6 +147,8 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
   };
   const retime = () => {
     const s = cfg = settings();
+    cachedModeSpec = chip.modes[s.mode] ?? null;
+    sampleDirty = true;
     const key = { mode: s.mode, odr: s.odr, range: FULL_SCALE[s.fs] };
     const rateChanged = s.odr !== current?.odr;
     if (current && (key.mode !== current.mode || key.range !== current.range || rateChanged)) io.emit('config', key);
@@ -154,7 +170,7 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
   };
 
   const store = (reg, value) => {
-    if (!(reg in chip.defaults)) return;
+    if (!writableMask[reg]) return;
     regs[reg] = value;
     if (reg === CTRL_REG5 && value & 0x80 && chip.bootUs !== null && !bootTimer) bootTimer = io.after(chip.bootUs, () => { bootTimer = null; regs[CTRL_REG5] &= 0x7f; });
     if (reg === CTRL_REG4 && !(value & 0x80)) for (let i = 0; i < 3; i++) { half[i] = null; out[i] = latest[i]; }
@@ -184,11 +200,17 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
     }
     return byte;
   };
-  const peekRegister = (reg) => (reg === STATUS_REG ? status : reg >= OUT_X_L && reg <= OUT_Z_H ? peekOut(reg) : chip.fixed[reg] ?? regs[reg]);
+  const peekRegister = (reg) => {
+    if (reg === STATUS_REG) return status;
+    if (reg >= OUT_X_L && reg <= OUT_Z_H) return peekOut(reg);
+    const fx = fixedRegs[reg];
+    return fx >= 0 ? fx : regs[reg];
+  };
   const readRegister = (reg) => {
     if (reg === STATUS_REG) return status;
     if (reg >= OUT_X_L && reg <= OUT_Z_H) return readOut(reg);
-    return chip.fixed[reg] ?? regs[reg];
+    const fx = fixedRegs[reg];
+    return fx >= 0 ? fx : regs[reg];
   };
   const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
 
@@ -206,7 +228,7 @@ function createAccelCore(io, type, chip, { trackUnmodeled = false } = {}) {
     device: {
       state: () => ({ ...accel, mode: current.mode, odr: current.odr, range: current.range, raw: rawOut(), status, samples, reads, ...(trackUnmodeled ? { unmodeled } : {}) }),
       power: (on) => { if (on) reset(); else cancel(); },
-      actions: { set: (a) => Object.assign(accel, Object.fromEntries(AXES.filter((axis) => a[axis] !== undefined).map((axis) => [axis, acceleration(axis, a[axis])]))) },
+      actions: { set: (a) => { Object.assign(accel, Object.fromEntries(AXES.filter((axis) => a[axis] !== undefined).map((axis) => [axis, acceleration(axis, a[axis])]))); sampleDirty = true; } },
     },
   };
 }

@@ -172,6 +172,8 @@ function ms5611Inverse(temperature, pressure) {
 
 const MS5611_SPI_SCENE = { temperature: num(-40, 85, 25), pressure: num(10, 1200, 1013.25) };
 const MS5611_SPI_WORDS = promWords(MS5611_PROM, 'word7');
+const MS5611_SPI_PROM_BYTES = MS5611_SPI_WORDS.map((w) => [(w >> 8) & 0xff, w & 0xff]);
+const ZERO_3 = [0, 0, 0];
 
 export const ms5611Spi = {
   type: 'ms5611-spi',
@@ -195,6 +197,8 @@ export const ms5611Spi = {
     let readyAt = 0; let timer = null;
     let measurements = 0; let ignored = 0; let unmodeled = 0;
     let selected = false; let gotCmd = false; let reply = null; let offset = 0; let lost = false;
+    const adcReply = [0, 0, 0];
+    let memoT = NaN; let memoP = NaN; let memoCodes = null;
 
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
     const stopConv = () => { timer?.(); timer = null; };
@@ -205,8 +209,12 @@ export const ms5611Spi = {
       ready = false;
       timer = io.after(OSR5[osr], () => {
         timer = null;
-        const codes = ms5611Inverse(scene.temperature, scene.pressure);
-        const code = kind === 'd2' ? codes.d2 : codes.d1;
+        if (scene.temperature !== memoT || scene.pressure !== memoP) {
+          memoT = scene.temperature;
+          memoP = scene.pressure;
+          memoCodes = ms5611Inverse(memoT, memoP);
+        }
+        const code = kind === 'd2' ? memoCodes.d2 : memoCodes.d1;
         adc = code;
         if (kind === 'd2') d2 = code; else d1 = code;
         ready = true;
@@ -221,15 +229,14 @@ export const ms5611Spi = {
       if (cmd >= 0x40 && cmd <= 0x48 && (cmd & 1) === 0) { startConv('d1', (cmd - 0x40) >> 1); return; }
       if (cmd >= 0x50 && cmd <= 0x58 && (cmd & 1) === 0) { startConv('d2', (cmd - 0x50) >> 1); return; }
       if (cmd === 0x00) {
-        if (timer) { report('ADC read during a conversion (datasheet: reads 0 and the running result will be wrong)'); reply = [0, 0, 0]; return; }
-        if (ready) { reply = [(adc >> 16) & 0xff, (adc >> 8) & 0xff, adc & 0xff]; ready = false; return; }
-        reply = [0, 0, 0];
+        if (timer) { report('ADC read during a conversion (datasheet: reads 0 and the running result will be wrong)'); reply = ZERO_3; return; }
+        if (ready) { adcReply[0] = (adc >> 16) & 0xff; adcReply[1] = (adc >> 8) & 0xff; adcReply[2] = adc & 0xff; reply = adcReply; ready = false; return; }
+        reply = ZERO_3;
         return;
       }
       if (cmd >= 0xa0 && cmd <= 0xae && (cmd & 1) === 0) {
         if (!loaded) report('PROM read before the reset that loads it');
-        const w = MS5611_SPI_WORDS[(cmd - 0xa0) >> 1];
-        reply = [(w >> 8) & 0xff, w & 0xff];
+        reply = MS5611_SPI_PROM_BYTES[(cmd - 0xa0) >> 1];
         return;
       }
       report('command not in the datasheet command table', { command: cmd });
