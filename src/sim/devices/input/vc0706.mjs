@@ -12,9 +12,10 @@ const CMD = { VERSION: 0x11, RESET: 0x26, READ_DATA: 0x30, WRITE_DATA: 0x31, REA
 const be32 = (a, i) => ((a[i] << 24) | (a[i + 1] << 16) | (a[i + 2] << 8) | a[i + 3]) >>> 0;
 const IMAGE_SIZE_REG = 0x0019;
 
+const VERSION_BYTES = [...Buffer.from(VERSION)];
+const INIT_END_BYTES = [...Buffer.from('Init end\r\n')];
 /* 版本与复位没有载荷：常见驱动（Adafruit）发 56 00 11 01 却不跟任何字节，模组照样应答，所以这两条不信长度字节 */
-const NO_PAYLOAD = new Set([CMD.VERSION, CMD.RESET]);
-const payloadLength = (rx) => (NO_PAYLOAD.has(rx[2]) ? 0 : rx[3]);
+const payloadLength = (rx) => (rx[2] === CMD.VERSION || rx[2] === CMD.RESET ? 0 : rx[3]);
 
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?$/;
 function frameProblem(args) {
@@ -33,13 +34,13 @@ export const vc0706 = {
   observations: observe({boolean: 'frozen', number: 'frameBytes captures reads imageSize'}, {frameBytes: 'bytes'}),
   create(io) {
     const sn = io.params.serial;
-    let rx = []; let live = Buffer.alloc(0); let frozen = Buffer.alloc(0); let isFrozen = false; let reads = 0; let captures = 0; let size = 0x11;
+    const rx = []; let live = Buffer.alloc(0); let frozen = Buffer.alloc(0); let isFrozen = false; let reads = 0; let captures = 0; let size = 0x11;
     const reply = (cmd, status = 0, data = []) => send([0x76, sn, cmd, status, data.length, ...data]);
     const wire = replyPort(io, io.params.baud, (byte) => receive(byte), (us, fn) => io.after(us, fn));
     const send = (bytes) => wire.afterSent(bytes);
     const handlers = {
-      [CMD.VERSION]: () => reply(CMD.VERSION, 0, [...Buffer.from(VERSION)]),
-      [CMD.RESET]: () => { isFrozen = false; reply(CMD.RESET); send([...Buffer.from('Init end\r\n')]); },
+      [CMD.VERSION]: () => reply(CMD.VERSION, 0, VERSION_BYTES),
+      [CMD.RESET]: () => { isFrozen = false; reply(CMD.RESET); send(INIT_END_BYTES); },
       [CMD.FBUF_CTRL]: ([mode]) => {
         if (mode === 0 || mode === 1) { frozen = live; isFrozen = true; captures++; io.emit('capture', { bytes: frozen.length, captures }); }
         if (mode === 2) isFrozen = false;
@@ -54,25 +55,27 @@ export const vc0706 = {
       const source = isFrozen ? frozen : live;
       reads++;
       const data = source.subarray(at, at + length);
-      const out = Buffer.alloc(data.length + 10);
-      out[0] = out[data.length + 5] = 0x76;
-      out[1] = out[data.length + 6] = sn;
-      out[2] = out[data.length + 7] = CMD.READ_FBUF;
+      const len = data.length;
+      const out = Buffer.allocUnsafe(len + 10);
+      out[0] = 0x76; out[1] = sn; out[2] = CMD.READ_FBUF; out[3] = 0; out[4] = 0;
       data.copy(out, 5);
+      out[len + 5] = 0x76; out[len + 6] = sn; out[len + 7] = CMD.READ_FBUF; out[len + 8] = 0; out[len + 9] = 0;
       send(out);
     };
     const receive = (byte) => {
       rx.push(byte);
-      if (rx[0] !== 0x56) { rx = []; return; }
-      if (rx.length < 4 || rx.length < 4 + payloadLength(rx)) return;
-      const [, , cmd] = rx; const args = rx.slice(4, 4 + payloadLength(rx)); rx = [];
+      if (rx[0] !== 0x56) { rx.length = 0; return; }
+      if (rx.length < 4) return;
+      const pLen = payloadLength(rx);
+      if (rx.length < 4 + pLen) return;
+      const cmd = rx[2]; const args = rx.slice(4, 4 + pLen); rx.length = 0;
       io.emit('command', { command: cmd, args });
       const run = handlers[cmd];
       if (run) run(args); else reply(cmd);
     };
     return {
       state: () => ({ frozen: isFrozen, frameBytes: (isFrozen ? frozen : live).length, captures, reads, imageSize: size }),
-      power: (on) => { if (!on) { rx = []; isFrozen = false; wire.cancel(); } },
+      power: (on) => { if (!on) { rx.length = 0; isFrozen = false; wire.cancel(); } },
       actions: { frame: (args, files) => { live = jpegOf(args, files); } },
     };
   },

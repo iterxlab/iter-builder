@@ -107,51 +107,132 @@ function compileNode(node) {
   return compileArray(node);
 }
 
+/* 针对高频算子生成单态内联闭包，消除共享工厂里 op(...) 的多态间接调用；常量前置时直接折叠 */
+function compileUnary(opName, prev) {
+  switch (opName) {
+    case 'round': return (r) => Math.round(prev(r));
+    case 'floor': return (r) => Math.floor(prev(r));
+    case 'ceil': return (r) => Math.ceil(prev(r));
+    case 'trunc': return (r) => Math.trunc(prev(r));
+    case 'abs': return (r) => Math.abs(prev(r));
+    case 'sqrt': return (r) => Math.sqrt(prev(r));
+    case 'bool': return (r) => Boolean(prev(r));
+    case 'not': return (r) => !prev(r);
+    default: { const op = OPS[opName]; return (r) => op(prev(r)); }
+  }
+}
+
+function compileBinaryConst(opName, prev, c1) {
+  switch (opName) {
+    case 'add': return (r) => prev(r) + c1;
+    case 'sub': return (r) => prev(r) - c1;
+    case 'mul': return (r) => prev(r) * c1;
+    case 'div': return (r) => prev(r) / c1;
+    case 'and': return (r) => prev(r) & c1;
+    case 'or': return (r) => prev(r) | c1;
+    case 'xor': return (r) => prev(r) ^ c1;
+    case 'andNot': return (r) => prev(r) & ~c1;
+    case 'shl': return (r) => prev(r) << c1;
+    case 'shr': return (r) => prev(r) >>> c1;
+    case 'eq': return (r) => prev(r) === c1;
+    case 'ne': return (r) => prev(r) !== c1;
+    case 'lt': return (r) => prev(r) < c1;
+    case 'le': return (r) => prev(r) <= c1;
+    case 'gt': return (r) => prev(r) > c1;
+    case 'ge': return (r) => prev(r) >= c1;
+    case 'table': return (r) => c1[prev(r)];
+    case 'else': return (r) => prev(r) ?? c1;
+    case 'signed': { const sign = 1 << (c1 - 1); const full = 2 ** c1; return (r) => { const a = prev(r); return (a & sign) ? a - full : a; }; }
+    case 'twos': { const full = 2 ** c1; return (r) => { const a = prev(r); return a < 0 ? a + full : a; }; }
+    default: { const op = OPS[opName]; return (r) => op(prev(r), c1); }
+  }
+}
+
+function compileBinaryDyn(opName, prev, a1) {
+  switch (opName) {
+    case 'add': return (r) => prev(r) + a1(r);
+    case 'sub': return (r) => prev(r) - a1(r);
+    case 'mul': return (r) => prev(r) * a1(r);
+    case 'div': return (r) => prev(r) / a1(r);
+    case 'and': return (r) => prev(r) & a1(r);
+    case 'or': return (r) => prev(r) | a1(r);
+    case 'shl': return (r) => prev(r) << a1(r);
+    case 'shr': return (r) => prev(r) >>> a1(r);
+    case 'eq': return (r) => prev(r) === a1(r);
+    case 'ne': return (r) => prev(r) !== a1(r);
+    default: { const op = OPS[opName]; return (r) => op(prev(r), a1(r)); }
+  }
+}
+
 function compileArray(expr) {
   let fn = COMPILED.get(expr);
   if (fn) return fn;
-  let accFn = compileNode(expr[0]);
+  let accConst = isConstNode(expr[0]);
+  let accVal = accConst ? constValue(expr[0]) : undefined;
+  let accFn = accConst ? null : compileNode(expr[0]);
   for (let i = 1; i < expr.length; i++) {
     const step = expr[i];
     const opName = step[0];
-    const prev = accFn;
-    if (opName === 'if' && step.length === 3) {
+    const n = step.length;
+    if (opName === 'if' && n === 3) {
       const yesConst = isConstNode(step[1]);
       const noConst = isConstNode(step[2]);
+      if (accConst) {
+        const branch = accVal ? step[1] : step[2];
+        accConst = accVal ? yesConst : noConst;
+        accVal = accConst ? constValue(branch) : undefined;
+        accFn = accConst ? null : compileNode(branch);
+        continue;
+      }
+      const prev = accFn;
       const yesVal = yesConst ? constValue(step[1]) : compileNode(step[1]);
       const noVal = noConst ? constValue(step[2]) : compileNode(step[2]);
-      accFn = (resolve) => (prev(resolve) ? (yesConst ? yesVal : yesVal(resolve)) : (noConst ? noVal : noVal(resolve)));
+      if (yesConst && noConst) accFn = (r) => (prev(r) ? yesVal : noVal);
+      else if (yesConst) accFn = (r) => (prev(r) ? yesVal : noVal(r));
+      else if (noConst) accFn = (r) => (prev(r) ? yesVal(r) : noVal);
+      else accFn = (r) => (prev(r) ? yesVal(r) : noVal(r));
       continue;
     }
-    const op = OPS[opName];
-    const n = step.length;
     if (n === 1) {
-      accFn = (resolve) => op(prev(resolve));
+      if (accConst) { accVal = OPS[opName](accVal); continue; }
+      accFn = compileUnary(opName, accFn);
     } else if (n === 2) {
       if (isConstNode(step[1])) {
         const c1 = constValue(step[1]);
-        accFn = (resolve) => op(prev(resolve), c1);
+        if (accConst) { accVal = OPS[opName](accVal, c1); continue; }
+        accFn = compileBinaryConst(opName, accFn, c1);
       } else {
-        const a1 = compileNode(step[1]);
-        accFn = (resolve) => op(prev(resolve), a1(resolve));
+        const prev = accConst ? () => accVal : accFn;
+        accConst = false;
+        accFn = compileBinaryDyn(opName, prev, compileNode(step[1]));
       }
     } else if (n === 3) {
       const c1Flag = isConstNode(step[1]);
       const c2Flag = isConstNode(step[2]);
       if (c1Flag && c2Flag) {
         const c1 = constValue(step[1]); const c2 = constValue(step[2]);
-        accFn = (resolve) => op(prev(resolve), c1, c2);
+        if (accConst) { accVal = OPS[opName](accVal, c1, c2); continue; }
+        const prev = accFn;
+        if (opName === 'clamp') accFn = (r) => Math.min(c2, Math.max(c1, prev(r)));
+        else { const op = OPS[opName]; accFn = (r) => op(prev(r), c1, c2); }
       } else {
+        const prev = accConst ? () => accVal : accFn;
+        accConst = false;
         const a1 = compileNode(step[1]); const a2 = compileNode(step[2]);
-        accFn = (resolve) => op(prev(resolve), a1(resolve), a2(resolve));
+        if (opName === 'clamp') accFn = (r) => Math.min(a2(r), Math.max(a1(r), prev(r)));
+        else { const op = OPS[opName]; accFn = (r) => op(prev(r), a1(r), a2(r)); }
       }
     } else {
+      const prev = accConst ? () => accVal : accFn;
+      accConst = false;
+      const op = OPS[opName];
       const argFns = step.slice(1).map(compileNode);
-      accFn = (resolve) => op(prev(resolve), ...argFns.map((f) => f(resolve)));
+      accFn = (r) => op(prev(r), ...argFns.map((f) => f(r)));
     }
   }
-  COMPILED.set(expr, accFn);
-  return accFn;
+  const compiled = accConst ? () => accVal : accFn;
+  COMPILED.set(expr, compiled);
+  return compiled;
 }
 
 /** 求值：resolve(name) 给出引用的值。 */
