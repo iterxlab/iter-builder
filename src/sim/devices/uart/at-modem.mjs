@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ../reply 的 replyPort；../define 的 chipsByParam、int、noArgs、oneOf、orModel、text、inputs、observe、observeInputs、publishes、publisher；./at 的 atCommandLine、splitArgs。
+ * [INPUT]: 依赖 ../reply 的 replyPort；../define 的 chipsByParam、int、noArgs、oneOf、orModel、text、inputs、observe、observeInputs、publishes；./at 的 atCommandLine、splitArgs。
  * [OUTPUT]: 对外提供 atModem（AT 指令蜂窝模组：SIM800 系列、SIM868、A7670C、SIM7600CE、Air724UG、Air780E）设备定义与 MODEM_MODELS。
  * [POS]: sim/devices/uart 的 AT 调制解调器：命令行引擎在 ./at（V.250），本文件只写 3GPP TS 27.007 / 27.005 的公共子集、型号差异表与场景（SIM、注册、信号、来短信、来电）。
  *        公共子集（Arduino 库实际发的）：AT、ATE、ATV、ATI、+CGMI/+CGMM/+CGMR/+GMR、+CMEE、+CPIN、+CSQ、+CREG/+CGREG/+CEREG（各型号手册列出的那几条）、+COPS?、+CFUN、
@@ -38,7 +38,7 @@
  *        set 改场景：sim、registration、rssi、operator；动作 sms {from, text}、call {from}、hangup。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { chipsByParam, int, noArgs, oneOf, orModel, text, inputs, observe, observeInputs, publishes, publisher } from '../define.mjs';
+import { chipsByParam, int, noArgs, oneOf, orModel, text, inputs, observe, observeInputs, publishes } from '../define.mjs';
 import { replyPort } from '../reply.mjs';
 import { SILENT, atCommandLine, splitArgs } from './at.mjs';
 
@@ -94,32 +94,61 @@ const CTRL_Z = 0x1a; const ESC = 0x1b;
 /* 3GPP TS 23.038 §6.2.1 GSM 7 bit 缺省字母表（下标 = 码值；0x1B 是扩展表转义，不当字符用）与 §6.2.1.1 扩展表（转义后的码值） */
 const GSM7 = '@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà';
 const GSM7_EXT = { '\f': 0x0a, '^': 0x14, '{': 0x28, '}': 0x29, '\\': 0x2f, '[': 0x3c, '~': 0x3d, ']': 0x3e, '|': 0x40, '€': 0x65 };
+const GSM7_ASCII = new Int16Array(128).fill(-1);
+const GSM7_NON_ASCII = new Map();
+for (let i = 0; i < GSM7.length; i++) {
+  if (i === 0x1b) continue;
+  const code = GSM7.charCodeAt(i);
+  if (code < 128) GSM7_ASCII[code] = i;
+  else GSM7_NON_ASCII.set(code, i);
+}
+const GSM7_EXT_CODE = new Map();
+for (const [k, v] of Object.entries(GSM7_EXT)) GSM7_EXT_CODE.set(k.charCodeAt(0), v);
+const HEX2 = Array.from({ length: 256 }, (_, i) => i.toString(16).toUpperCase().padStart(2, '0'));
+const CRLF_RE = /\r\n?/g;
+
 /** 文本 → GSM 7 bit 码值（扩展字符是 0x1B + 码值两个）；有字母表外的字符时 null（这条短信按 23.038 §4 只能用 UCS2，<dcs> 8） */
 export function gsm7(textBody) {
+  const n = textBody.length;
   const out = [];
-  for (const ch of textBody) {
-    const i = ch === '\x1b' ? -1 : GSM7.indexOf(ch);
-    if (i >= 0) out.push(i);
-    else if (GSM7_EXT[ch] !== undefined) out.push(0x1b, GSM7_EXT[ch]);
-    else return null;
+  for (let idx = 0; idx < n; idx++) {
+    const ch = textBody.charCodeAt(idx);
+    const hit = ch < 128 ? GSM7_ASCII[ch] : GSM7_NON_ASCII.get(ch);
+    if (hit !== undefined && hit >= 0) out.push(hit);
+    else {
+      const ext = GSM7_EXT_CODE.get(ch);
+      if (ext !== undefined) out.push(0x1b, ext);
+      else return null;
+    }
   }
   return out;
 }
-const hex2 = (n) => n.toString(16).toUpperCase().padStart(2, '0');
 /* UCS2 每个 16 位码元四位十六进制（27.007 §5.5 +CSCS "UCS2"） */
-const ucs2Hex = (s) => [...Buffer.from(s, 'utf16le').swap16()].map(hex2).join('');
+function ucs2Hex(s) {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const u = s.charCodeAt(i);
+    out += HEX2[(u >>> 8) & 0xff] + HEX2[u & 0xff];
+  }
+  return out;
+}
 /**
  * GSM 7 bit 字母表里的字符串（号码、正文）换成 TE 字符集（27.005 §3.1 <oa>/<data>，27.007 §5.5 +CSCS）：HEX 每个 7 bit 码两位十六进制、UCS2 每个字符四位十六进制、
  * GSM 原样输出码值字节、IRA（T.50 即 ASCII）/ 8859-1 / PCCP936 输出该字符集里同一个字符。目标字符集里没有这个字符时 Annex A 的替代不建模，返回 null。
  */
-function toTe(s, cscs) {
-  const codes = gsm7(s);
+function toTe(s, cscs, precomputed = undefined) {
+  const codes = precomputed !== undefined ? precomputed : gsm7(s);
   if (codes === null) return null;
-  if (cscs === 'HEX') return codes.map(hex2).join('');
+  if (cscs === 'HEX') {
+    let out = '';
+    for (let i = 0; i < codes.length; i++) out += HEX2[codes[i]];
+    return out;
+  }
   if (cscs === 'UCS2') return ucs2Hex(s);
   if (cscs === 'GSM') return String.fromCharCode(...codes);
   const max = cscs === '8859-1' ? 0xff : 0x7f;
-  return [...s].every((c) => c.charCodeAt(0) <= max) ? s : null;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > max) return null;
+  return s;
 }
 
 const SCENE = {
@@ -236,9 +265,10 @@ export const atModem = {
       for (const r of chip.registers) if (settings.reg[r] >= 1) line.urc(`${r}: ${now}`);
       io.mark();
     };
-    const pad = (n) => String(n).padStart(2, '0');
+    const pad = (n) => (n < 10 ? `0${n}` : `${n}`);
+    const networkTimeBaseMs = Date.parse(io.params.networkTime);
     const scts = () => {
-      const t = new Date(Date.parse(io.params.networkTime) + io.nowUs() / 1000);
+      const t = new Date(networkTimeBaseMs + io.nowUs() / 1000);
       return `${pad(t.getUTCFullYear() % 100)}/${pad(t.getUTCMonth() + 1)}/${pad(t.getUTCDate())},${pad(t.getUTCHours())}:${pad(t.getUTCMinutes())}:${pad(t.getUTCSeconds())}+00`;
     };
     const idText = (key, prefix) => (chip.id.format === 'prefixed' ? `${prefix}: "${id[key]}"` : `${chip.id.gmrPrefix && key === 'cgmr' ? chip.id.gmrPrefix : ''}${id[key]}`);
@@ -254,7 +284,7 @@ export const atModem = {
     const deliverText = (m, command) => {
       const no = (reason) => { gap(reason, { command, from: m.from }); return null; };
       const codes = gsm7(m.text); const dcs = codes === null ? 8 : 0;
-      const data = dcs === 0 ? toTe(m.text, settings.cscs) : ucs2Hex(m.text);
+      const data = dcs === 0 ? toTe(m.text, settings.cscs, codes) : ucs2Hex(m.text);
       const oa = toTe(m.from, settings.cscs);
       if (data === null || oa === null) return no(`text-mode conversion of the message to the TE character set ${settings.cscs} is not modeled`);
       const head = `"${oa}",${chip.sms.alpha},"${m.scts}"`;
@@ -280,7 +310,7 @@ export const atModem = {
         if (line.settings.echo) wire([byte]);
         if (byte === ESC) { line.final('OK'); io.emit('sms-cancelled', { to }); return false; }
         if (byte !== CTRL_Z) { if (byte === 0x08) body.pop(); else body.push(byte); return true; }
-        const textBody = Buffer.from(body).toString('latin1').replace(/\r\n?/g, '\n');
+        const textBody = Buffer.from(body).toString('latin1').replace(CRLF_RE, '\n');
         later(io.params.submitMs * 1000, () => {
           if (!registered()) { const r = cms(331); if (r === SILENT) line.idle(); else line.final(r.result); return; }
           mr = (mr + 1) % 256;
@@ -491,12 +521,7 @@ export const atModem = {
     };
     powerUp();
 
-    const pubState = () => ({
-      registered: registered(),
-      smsSent: sent.length,
-      lastSms: sent.length ? { to: sent[sent.length - 1].to, text: sent[sent.length - 1].text } : null,
-      call: call.state,
-    });
+    let hasPub = false; let lastPubReg = false; let lastPubSent = -1; let lastPubCall = '';
     const state = () => ({
       model: io.params.model, baud, ready, ...scene, registered: registered(), commands, unmodeled,
       settings: { echo: line.settings.echo, verbose: line.settings.verbose, cmee: settings.cmee, cmgf: settings.cmgf, cscs: settings.cscs, cnmi: settings.cnmi, csdh: settings.csdh, clip: settings.clip, cfun: settings.cfun, reg: { ...settings.reg }, vendor: { ...settings.vendor } },
@@ -505,7 +530,15 @@ export const atModem = {
     });
     return {
       state,
-      publish: publisher(OUTPUTS, pubState),
+      publish() {
+        const isReg = registered();
+        const smsSent = sent.length;
+        const callState = call.state;
+        if (hasPub && isReg === lastPubReg && smsSent === lastPubSent && callState === lastPubCall) return null;
+        hasPub = true; lastPubReg = isReg; lastPubSent = smsSent; lastPubCall = callState;
+        const lastSms = smsSent ? { to: sent[smsSent - 1].to, text: sent[smsSent - 1].text } : null;
+        return { kind: 'modem', data: { registered: isReg, smsSent, lastSms, call: callState } };
+      },
       power: (on) => {
         for (const cancel of [...timers]) cancel();
         wire.cancel();

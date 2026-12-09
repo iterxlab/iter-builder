@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ../reply 的 replyPort；../define 的 flag、int、any、orModel、text、observe、publishes、publisher；./at 的 atCommandLine、SILENT；
+ * [INPUT]: 依赖 ../reply 的 replyPort；../define 的 flag、int、orModel、text、observe、publishes；./at 的 atCommandLine、SILENT；
  *          ../net/station 的模组协议栈；io.wifiStation（../../world/wifi-air：电路里的 wifi-ap 是热点）。
  * [OUTPUT]: 对外提供 espAt（ESP8266 Non-OS AT 固件 Wi-Fi 模组：ESP-01 / ESP-01S 一类）设备定义、atArgs（带转义的参数切分）。
  * [POS]: sim/devices/uart 的 Wi-Fi AT 模组：命令行引擎在 ./at（V.250），TCP/IP 在 ../net/station（真实以太网帧，经空口进 wifi-ap 的虚拟局域网，
@@ -34,7 +34,7 @@
  *          关联与 DHCP 在空口上不占仿真时间（没有可引用的时长）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { flag, int, orModel, text, observe, publishes, publisher } from '../define.mjs';
+import { flag, int, orModel, text, observe, publishes } from '../define.mjs';
 import { createStation } from '../net/station.mjs';
 import { replyPort } from '../reply.mjs';
 import { SILENT, atCommandLine } from './at.mjs';
@@ -51,16 +51,57 @@ const HISTORY = 200;
 
 /** IS §4.2.3 的参数写法：逗号分隔，双引号内 \x 转义（\" \, \\），外层引号去掉；返回 [{value, quoted}] */
 export function atArgs(textArgs) {
-  const out = []; let cur = ''; let quoted = false; let wasQuoted = false; let any = false;
-  for (let i = 0; i < textArgs.length; i++) {
-    const ch = textArgs[i];
-    if (quoted && ch === '\\' && i + 1 < textArgs.length) { cur += textArgs[++i]; continue; }
-    if (ch === '"') { quoted = !quoted; wasQuoted = true; any = true; continue; }
-    if (ch === ',' && !quoted) { out.push({ value: wasQuoted ? cur : cur.trim(), quoted: wasQuoted }); cur = ''; wasQuoted = false; any = true; continue; }
-    cur += ch; any = true;
+  const n = textArgs.length;
+  if (n === 0) return [];
+  const out = [];
+  let i = 0;
+  for (;;) {
+    let quoted = false;
+    let wasQuoted = false;
+    let segStart = i;
+    let cur = null;
+    while (i < n) {
+      const ch = textArgs.charCodeAt(i);
+      if (quoted && ch === 0x5c && i + 1 < n) {
+        cur = (cur === null ? textArgs.slice(segStart, i) : cur + textArgs.slice(segStart, i)) + textArgs[i + 1];
+        i += 2;
+        segStart = i;
+        continue;
+      }
+      if (ch === 0x22) {
+        cur = cur === null ? textArgs.slice(segStart, i) : cur + textArgs.slice(segStart, i);
+        quoted = !quoted;
+        wasQuoted = true;
+        i++;
+        segStart = i;
+        continue;
+      }
+      if (ch === 0x2c && !quoted) break;
+      i++;
+    }
+    const val = cur === null ? textArgs.slice(segStart, i) : (segStart < i ? cur + textArgs.slice(segStart, i) : cur);
+    out.push({ value: wasQuoted ? val : val.trim(), quoted: wasQuoted });
+    if (i >= n) break;
+    i++; // skip comma
   }
-  if (any) out.push({ value: wasQuoted ? cur : cur.trim(), quoted: wasQuoted });
   return out;
+}
+
+function ringLog(cap) {
+  const buf = new Array(cap);
+  let head = 0;
+  let len = 0;
+  return {
+    push(item) {
+      if (len < cap) buf[(head + len++) % cap] = item;
+      else { buf[head] = item; head = (head + 1) % cap; }
+    },
+    snapshot() {
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) out[i] = { ...buf[(head + i) % cap] };
+      return out;
+    },
+  };
 }
 
 const OUTPUTS = publishes('wifi-module', {
@@ -102,12 +143,11 @@ export const espAt = {
     let ready = false; let commands = 0; let unmodeled = 0; let bytesSent = 0; let bytesReceived = 0;
     const links = new Array(LINKS).fill(null); // {id, type, conn | udp, remote, localPort, server, udpMode}
     let hadLinks = false; let server = null; let joined = null; // {ssid, ip, gateway, netmask, mac}
-    const sent = []; const tls = []; const history = [];
+    const sent = ringLog(HISTORY); const tls = ringLog(HISTORY);
     let passthrough = null; let sending = null; let busyNoted = false;
     const timers = new Set();
     const later = (us, fn) => { const cancel = () => { stop(); timers.delete(cancel); }; const stop = io.after(Math.max(0, us), () => { timers.delete(cancel); fn(); }); timers.add(cancel); return cancel; };
     const gap = (reason, extra = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...extra }); io.mark(); };
-    const keep = (list, item) => { list.push(item); if (list.length > HISTORY) list.shift(); };
     /* 命令受理之后的同一时刻：虚拟局域网同步应答，网络结果不能早于命令进入“执行中”；重启、换波特率排在这条命令的应答之后 */
     const soon = (fn) => later(0, fn);
 
@@ -121,7 +161,7 @@ export const espAt = {
     const message = (textLine) => line.raw(`${textLine}\r\n`);
     const done = (info) => ({ info, result: 'OK' });
     const tag = (id) => (cur.mux ? `${id},` : '');
-    const linkCount = () => links.filter(Boolean).length;
+    const linkCount = () => { let n = 0; for (let i = 0; i < LINKS; i++) if (links[i]) n++; return n; };
     const modeKnown = () => cur.mode !== null;
     const hasStation = () => cur.mode === 1 || cur.mode === 3;
     /* ESP-FAQ：模式 2/3 时软 AP 占着 192.168.4.0/24，发往这个网段的包 ESP8266 分不清是给自己软 AP 的还是给路由器的 */
@@ -299,7 +339,7 @@ export const espAt = {
       if (!host || !(Number.isInteger(port) && port > 0 && port < 65536)) return ERROR;
       if (links[id]) return { result: { text: 'ALREADY CONNECTED' } };
       if (!joined) return ERROR;
-      if (type === 'SSL') { keep(tls, { to: `${host}:${port}`, us: Math.round(io.nowUs()) }); gap('SSL: the module does TLS itself and the model has no TLS client (no handshake is faked)', { command: '+CIPSTART', to: `${host}:${port}` }); return SILENT; }
+      if (type === 'SSL') { tls.push({ to: `${host}:${port}`, us: Math.round(io.nowUs()) }); gap('SSL: the module does TLS itself and the model has no TLS client (no handshake is faked)', { command: '+CIPSTART', to: `${host}:${port}` }); return SILENT; }
       if (type === 'TCP') {
         const r = resolveThen(host, '+CIPSTART', (ip) => { openTcp(id, ip, port, host); });
         return r ?? { result: null };
@@ -318,8 +358,10 @@ export const espAt = {
     };
 
     const transmit = (l, bytes, to, onSent, onFail) => {
-      bytesSent += bytes.length; keep(sent, { link: l.id, bytes: bytes.length, text: bytes.toString('latin1'), us: Math.round(io.nowUs()) });
-      io.emit('send', { link: l.id, bytes: bytes.length, text: bytes.toString('latin1') }); io.mark();
+      const text = bytes.toString('latin1');
+      bytesSent += bytes.length;
+      sent.push({ link: l.id, bytes: bytes.length, text, us: Math.round(io.nowUs()) });
+      io.emit('send', { link: l.id, bytes: bytes.length, text }); io.mark();
       if (l.udp) { const dst = to ?? l.remote; l.udp.send(bytes, dst.ip, dst.port); onSent?.(); return; }
       if (!l.conn.write(bytes, onSent)) onFail?.();
     };
@@ -344,14 +386,15 @@ export const espAt = {
       let to = null;
       if (ip !== undefined) { const port = Number(portText); if (!l.udp || !IPV4.test(ip) || !(port > 0 && port < 65536)) return ERROR; to = { ip, port }; }
       line.raw('\r\nOK\r\n>');
-      const body = [];
+      const body = Buffer.allocUnsafe(len);
+      let bodyPos = 0;
       line.enterRaw((byte) => {
-        body.push(byte);
-        if (body.length < len) return true;
+        body[bodyPos++] = byte;
+        if (bodyPos < len) return true;
         const finish = (result) => { if (sending?.token === token) { sending = null; busyNoted = false; line.final(result); } };
         const token = {};
         sending = { id, token, fail: () => { busyNoted = false; line.final('ERROR'); } };
-        transmit(l, Buffer.from(body), to, () => finish({ text: 'SEND OK' }), () => finish('ERROR'));
+        transmit(l, body, to, () => finish({ text: 'SEND OK' }), () => finish('ERROR'));
         return false;
       });
       return { result: null };
@@ -535,13 +578,7 @@ export const espAt = {
     const restart = () => { halt(); io.emit('restart', {}); boot(); io.mark(); };
     boot();
 
-    const pubState = () => ({
-      connected: Boolean(joined),
-      ip: joined?.ip ?? null,
-      links: linkCount(),
-      bytesSent,
-      bytesReceived,
-    });
+    let hasPub = false; let lastPubConn = false; let lastPubIp = null; let lastPubLinks = -1; let lastPubSent = -1; let lastPubRecv = -1;
     const state = () => ({
       baud: wireBaud, ready, mode: cur.mode, connected: Boolean(joined), ip: joined?.ip ?? null,
       wifi: joined ? { ssid: joined.ssid, ip: joined.ip, gateway: joined.gateway, netmask: joined.netmask, mac: joined.mac } : null,
@@ -550,11 +587,18 @@ export const espAt = {
       server: server ? { port: server.port } : null,
       settings: { echo: line.settings.echo, mux: cur.mux, cipmode: cur.cipmode, dinfo: cur.dinfo, dhcp: cur.dhcp, staticIp: cur.staticIp, cipsto: cur.cipsto, passthrough: Boolean(passthrough) },
       flash: { baud: flash.baud, mode: flash.mode, saved: flash.saved ? { ssid: flash.saved.ssid } : null, autoconnect: flash.autoconnect, mac: flash.mac },
-      bytesSent, bytesReceived, sent: sent.map((s) => ({ ...s })), tls: tls.map((t) => ({ ...t })), commands, unmodeled,
+      bytesSent, bytesReceived, sent: sent.snapshot(), tls: tls.snapshot(), commands, unmodeled,
     });
     return {
       state,
-      publish: publisher(OUTPUTS, pubState),
+      publish() {
+        const connected = Boolean(joined);
+        const ip = joined ? joined.ip : null;
+        const openLinks = linkCount();
+        if (hasPub && connected === lastPubConn && ip === lastPubIp && openLinks === lastPubLinks && bytesSent === lastPubSent && bytesReceived === lastPubRecv) return null;
+        hasPub = true; lastPubConn = connected; lastPubIp = ip; lastPubLinks = openLinks; lastPubSent = bytesSent; lastPubRecv = bytesReceived;
+        return { kind: 'wifi-module', data: { connected, ip, links: openLinks, bytesSent, bytesReceived } };
+      },
       power: (on) => { halt(); if (on) boot(); io.mark(); },
     };
   },

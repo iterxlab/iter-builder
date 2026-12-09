@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 core/errors 的 fail/EXIT，../define 的 chipsByParam、flag、int、oneOf、observe、publishes、publisher、tiedAndWired、tiedParam、tiedProblem；../input/uart-peer 的 uartPeer、peerBytes、serialEvent；./modbus 的从站。
+ * [INPUT]: 依赖 core/errors 的 fail/EXIT，../define 的 chipsByParam、flag、int、oneOf、observe、publishes、tiedAndWired、tiedParam、tiedProblem；../input/uart-peer 的 uartPeer、peerBytes、serialEvent；./modbus 的从站。
  * [OUTPUT]: 对外提供 rs485（半双工 RS-485 收发器：MAX485/MAX485ESA、MAX3485/MAX3485E、SP3485/SP3485E、SP485E、TP8485E，支持手动 DE/RE 与 autoDirection 自动流控模式）与 rs232（RS-232 电平转换：MAX232、MAX3232/MAX3232E、SP3232E/SP3232/SP3232EEN）设备定义、TRANSCEIVERS。
  * [POS]: sim/devices/uart 的线路收发器：MCU 的 UART 经它到场景可见的总线 / 线路一侧。逻辑层建模，不建模差分电压、终端电阻与线长。
  *        RS-485（MAX481/483/485/487–491 与 MAX3483/3485/3486/3488/3490/3491 数据手册的功能表，SP3485/SP3485E/SP485E 数据手册，TP8485E 数据手册）：
@@ -17,7 +17,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { EXIT, fail } from '../../../core/errors.mjs';
-import { chipsByParam, flag, int, oneOf, observe, publishes, publisher, tiedAndWired, tiedParam, tiedProblem } from '../define.mjs';
+import { chipsByParam, flag, int, oneOf, observe, publishes, tiedAndWired, tiedParam, tiedProblem } from '../define.mjs';
 import { peerBytes, serialEvent, uartPeer } from '../input/uart-peer.mjs';
 import { createModbusSlave, modbusParam } from './modbus.mjs';
 
@@ -86,7 +86,8 @@ export const rs485 = {
     const hasRe = io.has('re');
     const level = (pin) => (pin === 'de' ? (hasDe ? io.level('de') : tied.de ?? null) : (hasRe ? io.level('re') : tied.re ?? null));
     let sent = 0; let dropped = 0; let truncated = 0; let blocked = 0; let delivered = 0; let echoed = 0; let collisions = 0; let unmodeled = 0; let busBytes = 0;
-    const bus = []; const collisionsAt = [];
+    const busRing = new Array(KEEP); let busHead = 0; let busLen = 0; let busLast = null;
+    const collRing = new Array(KEEP); let collHead = 0; let collLen = 0;
     const gap = (reason, extra = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...extra }); io.mark(); };
     if (baud > TRANSCEIVERS.rs485[chip].maxBaud) gap(`baud ${baud} is above the ${chip.toUpperCase()} data-rate rating; signal integrity is not modeled`);
     /* DE 最近一次变化的时刻：判断一个字节发送期间 DE 是否变过 */
@@ -96,17 +97,27 @@ export const rs485 = {
     const later = (us, fn) => { const cancel = () => { stop(); timers.delete(cancel); }; const stop = io.after(Math.max(0, us), () => { timers.delete(cancel); fn(); }); timers.add(cancel); return cancel; };
 
     /* 总线记录：按来源与间隔（超过两个字符时间算新的一段）合并 */
+    const twoCharUs = 2 * charUs;
     const onBus = (from, b) => {
       busBytes++;
-      const now = io.nowUs(); const last = bus.at(-1);
-      if (last && last.from === from && now - last.endUs <= 2 * charUs) { last.bytes.push(b); last.endUs = now; } else { bus.push({ from, atUs: Math.round(now), endUs: now, bytes: [b] }); if (bus.length > KEEP) bus.shift(); }
+      const now = io.nowUs();
+      if (busLast && busLast.from === from && now - busLast.endUs <= twoCharUs) {
+        busLast.bytes.push(b);
+        busLast.endUs = now;
+      } else {
+        const entry = { from, atUs: Math.round(now), endUs: now, bytes: [b] };
+        busLast = entry;
+        if (busLen < KEEP) busRing[(busHead + busLen++) % KEEP] = entry;
+        else { busRing[busHead] = entry; busHead = (busHead + 1) % KEEP; }
+      }
       io.mark();
     };
     const ro = io.uart(baud, (b, startUs) => fromMcu(b, startUs));
     const recordCollision = (from, b, now) => {
       collisions++;
-      collisionsAt.push(Math.round(now));
-      if (collisionsAt.length > KEEP) collisionsAt.shift();
+      const at = Math.round(now);
+      if (collLen < KEEP) collRing[(collHead + collLen++) % KEEP] = at;
+      else { collRing[collHead] = at; collHead = (collHead + 1) % KEEP; }
       io.emit('collision', { from, byte: b });
     };
     /* 场景或从站发的一个字节：开始的时刻按 DE / RE（或自动流控驱动态）决定它的去向 */
@@ -134,10 +145,26 @@ export const rs485 = {
       if (re === 1) { blocked++; io.mark(); return; }
       delivered++; ro([b]); io.mark();
     };
+    const seqQueue = []; let seqHead = 0; let seqTimer = null;
+    const pumpSeq = () => {
+      seqTimer = null;
+      if (seqHead >= seqQueue.length) return;
+      const item = seqQueue[seqHead++];
+      if (seqHead === seqQueue.length) { seqQueue.length = 0; seqHead = 0; }
+      else if (seqHead > 64) { seqQueue.splice(0, seqHead); seqHead = 0; }
+      otherByte(item.from, item.byte);
+      if (!seqTimer && seqHead < seqQueue.length) {
+        seqTimer = later(seqQueue[seqHead].due - io.nowUs(), pumpSeq);
+      }
+    };
     const sendSequence = (from, bytes) => {
-      const start = Math.max(io.nowUs(), queueEnd);
-      queueEnd = start + bytes.length * charUs;
-      bytes.forEach((b, i) => later(start + i * charUs - io.nowUs(), () => otherByte(from, b)));
+      const n = bytes.length;
+      if (!n) return;
+      const now = io.nowUs();
+      const start = Math.max(now, queueEnd);
+      queueEnd = start + n * charUs;
+      for (let i = 0; i < n; i++) seqQueue.push({ from, byte: bytes[i], due: start + i * charUs });
+      if (!seqTimer) seqTimer = later(seqQueue[seqHead].due - now, pumpSeq);
     };
     const slave = io.params.modbus ? createModbusSlave({ config: io.params.modbus, send: (bytes) => sendSequence('modbus', bytes), after: later, charUs: () => charUs, baud: () => baud, emit: io.emit }) : null;
 
@@ -165,34 +192,53 @@ export const rs485 = {
       io.emit('bus', { from: 'mcu', byte: b });
     }
 
-    const pubState = () => {
-      const autoDriving = autoDirection ? Boolean(ro.hostSending?.()) : false;
-      const de = autoDirection ? null : level('de');
-      const re = autoDirection ? null : level('re');
-      return {
-        driver: autoDirection ? autoDriving : (de === null ? null : de === 1),
-        receiver: autoDirection ? !autoDriving : (re === null ? null : re === 0),
-        busBytes,
-        collisions,
-      };
+    let hasPub = false; let lastPubDrv = undefined; let lastPubRcv = undefined; let lastPubBytes = -1; let lastPubColl = -1;
+    const readDir = () => {
+      if (autoDirection) {
+        const autoDriving = Boolean(ro.hostSending?.());
+        return { driver: autoDriving, receiver: !autoDriving };
+      }
+      const de = level('de');
+      const re = level('re');
+      return { driver: de === null ? null : de === 1, receiver: re === null ? null : re === 0 };
     };
     const state = () => {
-      const pub = pubState();
+      const dir = readDir();
+      const busOut = new Array(busLen);
+      for (let i = 0; i < busLen; i++) {
+        const seg = busRing[(busHead + i) % KEEP];
+        busOut[i] = { from: seg.from, atUs: seg.atUs, hex: Buffer.from(seg.bytes).toString('hex'), bytes: seg.bytes.length };
+      }
+      const collOut = new Array(collLen);
+      for (let i = 0; i < collLen; i++) collOut[i] = collRing[(collHead + i) % KEEP];
       return {
         chip, baud, autoDirection,
-        driver: pub.driver,
-        receiver: pub.receiver,
-        busBytes, sent, dropped, truncated, blocked, delivered, echoed, collisions, collisionsAt: [...collisionsAt], unmodeled,
-        bus: bus.map(({ from, atUs, bytes }) => ({ from, atUs, hex: Buffer.from(bytes).toString('hex'), bytes: bytes.length })),
+        driver: dir.driver,
+        receiver: dir.receiver,
+        busBytes, sent, dropped, truncated, blocked, delivered, echoed, collisions, collisionsAt: collOut, unmodeled,
+        bus: busOut,
         modbus: slave ? slave.state() : null,
       };
     };
     return {
       state,
-      publish: publisher(OUTPUTS, pubState),
-      power: (on) => { if (!on) { for (const cancel of [...timers]) cancel(); slave?.cancel(); otherBusyUntil = -Infinity; queueEnd = -Infinity; } },
+      publish() {
+        let driver; let receiver;
+        if (autoDirection) {
+          const autoDriving = Boolean(ro.hostSending?.());
+          driver = autoDriving; receiver = !autoDriving;
+        } else {
+          const de = level('de'); const re = level('re');
+          driver = de === null ? null : de === 1;
+          receiver = re === null ? null : re === 0;
+        }
+        if (hasPub && driver === lastPubDrv && receiver === lastPubRcv && busBytes === lastPubBytes && collisions === lastPubColl) return null;
+        hasPub = true; lastPubDrv = driver; lastPubRcv = receiver; lastPubBytes = busBytes; lastPubColl = collisions;
+        return { kind: 'rs485', data: { driver, receiver, busBytes, collisions } };
+      },
+      power: (on) => { if (!on) { for (const cancel of [...timers]) cancel(); seqQueue.length = 0; seqHead = 0; seqTimer = null; slave?.cancel(); otherBusyUntil = -Infinity; queueEnd = -Infinity; } },
       actions: {
-        send(args) { const bytes = peerBytes(args); io.emit('serial', serialEvent('tx', bytes)); sendSequence('scene', [...bytes]); },
+        send(args) { const bytes = peerBytes(args); io.emit('serial', serialEvent('tx', bytes)); sendSequence('scene', bytes); },
       },
     };
   },
