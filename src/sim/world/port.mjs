@@ -98,6 +98,7 @@ export class McuPort {
     this.spi = Array.from({ length: buses.spi ?? 0 }, () => new SpiBus());
     this.uart = Array.from({ length: buses.uart ?? 0 }, () => new UartLink((us, fn) => this.after(us, fn), this));
     this.activity = new Map();
+    this._retarget = hw.retarget ? (due, phase) => hw.retarget(due, phase) : null;
   }
 
   /* ---------------- 总线活动：哪些设备在一段时间里收到了总线事务（I2C 地址头被应答、SPI 片选中的字节）；
@@ -110,7 +111,10 @@ export class McuPort {
     return seen ? [...seen] : [];
   }
 
-  touch(id) { for (const seen of this.activity.values()) seen.add(id); }
+  touch(id) {
+    if (this.activity.size === 0) return;
+    for (const seen of this.activity.values()) seen.add(id);
+  }
 
   /* 补读观测时（observeBefore）当前时刻是那个观测自己的时刻，CPU 已经走到更后面 */
   nowUs() { return this.observingAt ?? this.hw.nowUs(); }
@@ -289,7 +293,7 @@ export class McuPort {
     heapPush(this.timers, timer);
     if (phase === PHASE.input && this.hasInputHeap) heapPush(this.inputTimers, timer);
     /* 固件运行途中排进来的定时器：立刻收紧引擎这一步的终点，否则会迟到一整个时间片（带阶段：observeAcross 的引擎只让输入阶段收紧） */
-    this.hw.retarget?.(timer.due, timer.phase);
+    if (this._retarget) this._retarget(timer.due, timer.phase);
     return () => { timer.done = true; timer.fn = null; };
   }
 

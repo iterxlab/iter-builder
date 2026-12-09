@@ -16,10 +16,15 @@
 /* esp-emu 1.0.0 README（WiFi / Networking backends）：内建 DHCP 给站点 192.168.4.2、网关 192.168.4.1，网段 192.168.4.0/24 */
 export const MODULE_LEASE = Object.freeze({ ip: '192.168.4.2', gateway: '192.168.4.1', netmask: '255.255.255.0' });
 
+const hexNibble = (c) => (c <= 57 ? c - 48 : c <= 70 ? c - 55 : c - 87);
 const parseMac = (text) => {
-  const parts = text.split(':');
   const out = new Uint8Array(6);
-  for (let i = 0; i < 6; i++) out[i] = parseInt(parts[i], 16) & 0xff;
+  out[0] = (hexNibble(text.charCodeAt(0)) << 4) | hexNibble(text.charCodeAt(1));
+  out[1] = (hexNibble(text.charCodeAt(3)) << 4) | hexNibble(text.charCodeAt(4));
+  out[2] = (hexNibble(text.charCodeAt(6)) << 4) | hexNibble(text.charCodeAt(7));
+  out[3] = (hexNibble(text.charCodeAt(9)) << 4) | hexNibble(text.charCodeAt(10));
+  out[4] = (hexNibble(text.charCodeAt(12)) << 4) | hexNibble(text.charCodeAt(13));
+  out[5] = (hexNibble(text.charCodeAt(15)) << 4) | hexNibble(text.charCodeAt(16));
   return out;
 };
 const isBroadcast = (b) => (b[0] & b[1] & b[2] & b[3] & b[4] & b[5]) === 0xff;
@@ -31,21 +36,26 @@ export function wifiAir(port) {
   let ap = null; const stations = new Set();
   /* 热点与模组站点之间的帧排队投递（同一仿真时刻、按发出顺序）：两边都是同步应答的模型，直接调用会让一方在“发出”还没返回时就收到应答，
    * 重入它的发送状态（TCP 发送半边在发出一段之后才推进序号）；真实空口上帧也是一帧发完对方才收到 */
-  const queue = []; let qHead = 0; let armed = false;
-  const post = (fn) => {
-    queue.push(fn);
+  const qFn = []; const qArg = []; let qHead = 0; let armed = false;
+  const drain = () => {
+    while (qHead < qFn.length) {
+      const cb = qFn[qHead];
+      const arg = qArg[qHead];
+      qFn[qHead] = undefined;
+      qArg[qHead++] = undefined;
+      cb(arg);
+    }
+    qFn.length = 0;
+    qArg.length = 0;
+    qHead = 0;
+    armed = false;
+  };
+  const post = (fn, arg) => {
+    qFn.push(fn);
+    qArg.push(arg);
     if (armed) return;
     armed = true;
-    port.after(0, () => {
-      while (qHead < queue.length) {
-        const cb = queue[qHead];
-        queue[qHead++] = undefined;
-        cb();
-      }
-      queue.length = 0;
-      qHead = 0;
-      armed = false;
-    });
+    port.after(0, drain);
   };
   const toAp = (frame) => { if (ap?.up) ap.onFrame(frame); };
   const air = {
@@ -56,10 +66,10 @@ export function wifiAir(port) {
         if (!ap.up) return;
         if (stations.size === 0) { ap.engine?.(frame); return; }
         for (const s of stations) {
-          if (s.macBytes && sameMac(frame, s.macBytes)) { post(() => s.onFrame(frame)); return; }
+          if (s.macBytes && sameMac(frame, s.macBytes)) { post(s.onFrame, frame); return; }
         }
         if (isBroadcast(frame)) {
-          for (const s of stations) if (s.macBytes) post(() => s.onFrame(frame));
+          for (const s of stations) if (s.macBytes) post(s.onFrame, frame);
         }
         ap.engine?.(frame);
       };
@@ -86,7 +96,7 @@ export function wifiAir(port) {
           return { ...st.lease };
         },
         leave() { st.lease = null; st.mac = null; st.macBytes = null; },
-        send(frame) { if (st.lease) post(() => toAp(Buffer.from(frame))); },
+        send(frame) { if (st.lease) post(toAp, Buffer.from(frame)); },
         lease: () => (st.lease ? { ...st.lease } : null),
       };
     },

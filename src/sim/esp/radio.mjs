@@ -40,8 +40,9 @@ export function apParamsFor({ ssid, password, auth }) {
 }
 
 const KIND = { CREDENTIALS: 0, STA_START: 1, STA_CONNECTED: 2, STA_DISCONNECTED: 3, GOT_IP: 4, AP_START: 5, AP_STATION: 6, AP_STOP: 7, AP_STATION_LEFT: 8 };
-const text = (buf) => buf.toString('utf8');
-const mac = (buf) => [...buf].map((b) => b.toString(16).padStart(2, '0')).join(':');
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const utf8Slice = (buf, start, end) => (Buffer.isBuffer(buf) ? buf.toString('utf8', start, end) : Buffer.from(buf.subarray(start, end)).toString('utf8'));
+const macAt = (buf, off) => `${HEX_BYTE[buf[off]]}:${HEX_BYTE[buf[off + 1]]}:${HEX_BYTE[buf[off + 2]]}:${HEX_BYTE[buf[off + 3]]}:${HEX_BYTE[buf[off + 4]]}:${HEX_BYTE[buf[off + 5]]}`;
 
 export class RadioFacts {
   /* onSoftAp：与固件软 AP 有关的事实同时交给 ./softap-peer（虚拟手机据此判断能不能用这条链路） */
@@ -57,10 +58,14 @@ export class RadioFacts {
     this.attempts.push({ ...entry, count: 1, firstUs: us, lastUs: us });
   }
 
-  credential(p) {
-    const iface = p[0] ? 'ap' : 'sta'; const auth = wifiAuthName(p[1]);
-    const ssid = text(p.subarray(3, 3 + p[2])); const at = 3 + p[2]; const password = text(p.subarray(at + 1, at + 1 + p[at]));
-    const unchanged = p[at + 1 + p[at]] === 1;
+  credential(p, off = 0) {
+    const iface = p[off] ? 'ap' : 'sta'; const auth = wifiAuthName(p[off + 1]);
+    const ssidLen = p[off + 2];
+    const ssid = utf8Slice(p, off + 3, off + 3 + ssidLen);
+    const at = off + 3 + ssidLen;
+    const passLen = p[at];
+    const password = utf8Slice(p, at + 1, at + 1 + passLen);
+    const unchanged = p[at + 1 + passLen] === 1;
     if (iface === 'ap') this.onSoftAp({ kind: 'config', ssid, password, auth });
     const last = this.credentials.at(-1);
     if (last && last.interface === iface && last.ssid === ssid && last.password === password && last.auth === auth) return;
@@ -69,15 +74,23 @@ export class RadioFacts {
 
   fact(p) {
     switch (p[0]) {
-      case KIND.CREDENTIALS: return this.credential(p.subarray(1));
+      case KIND.CREDENTIALS: return this.credential(p, 1);
       case KIND.STA_START: this.staStarted = true; return undefined;
-      case KIND.STA_CONNECTED: return this.outcome({ ssid: text(p.subarray(4, 4 + p[3])), ok: true, channel: p[1], auth: wifiAuthName(p[2]) });
-      case KIND.STA_DISCONNECTED: this.ip = null; return this.outcome({ ssid: text(p.subarray(5, 5 + p[4])), ok: false, reasonCode: p.readUInt16LE(1), reason: wifiReasonName(p.readUInt16LE(1)) });
-      case KIND.GOT_IP: this.ip = [...p.subarray(1, 5)].join('.'); return undefined;
+      case KIND.STA_CONNECTED: return this.outcome({ ssid: utf8Slice(p, 4, 4 + p[3]), ok: true, channel: p[1], auth: wifiAuthName(p[2]) });
+      case KIND.STA_DISCONNECTED: {
+        this.ip = null;
+        const reasonCode = p[1] | (p[2] << 8);
+        return this.outcome({ ssid: utf8Slice(p, 5, 5 + p[4]), ok: false, reasonCode, reason: wifiReasonName(reasonCode) });
+      }
+      case KIND.GOT_IP: this.ip = `${p[1]}.${p[2]}.${p[3]}.${p[4]}`; return undefined;
       case KIND.AP_START: this.apStarted = true; this.apActive = true; return this.onSoftAp({ kind: 'start' });
       case KIND.AP_STOP: this.apActive = false; return this.onSoftAp({ kind: 'stop' });
-      case KIND.AP_STATION: this.apStations.push(mac(p.subarray(1, 7))); return this.onSoftAp({ kind: 'joined', mac: mac(p.subarray(1, 7)) });
-      case KIND.AP_STATION_LEFT: return this.onSoftAp({ kind: 'left', mac: mac(p.subarray(1, 7)) });
+      case KIND.AP_STATION: {
+        const m = macAt(p, 1);
+        this.apStations.push(m);
+        return this.onSoftAp({ kind: 'joined', mac: m });
+      }
+      case KIND.AP_STATION_LEFT: return this.onSoftAp({ kind: 'left', mac: macAt(p, 1) });
       default: return undefined;
     }
   }

@@ -19,7 +19,7 @@ const GPIO_NAMES = Array.from({ length: 64 }, (_, i) => `GPIO${i}`);
 const gpioName = (n) => (n >= 0 && n < 64 ? GPIO_NAMES[n] : `GPIO${n}`);
 const signed = (b) => (b === 0xff ? -1 : b);
 
-/* 十六进制编码查表：单次 Buffer 分配直接拼出 \x1e<hex>\n，免去中间 Buffer 与模板字符串 */
+/* 十六进制编解码查表：单次 Buffer 分配直接拼出 \x1e<hex>\n，解码免中间子串 */
 const HEX_HI = new Uint8Array(256);
 const HEX_LO = new Uint8Array(256);
 const HEX_CHARS = '0123456789abcdef';
@@ -27,9 +27,26 @@ for (let i = 0; i < 256; i++) {
   HEX_HI[i] = HEX_CHARS.charCodeAt(i >> 4);
   HEX_LO[i] = HEX_CHARS.charCodeAt(i & 0x0f);
 }
+const HEX_VAL = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) HEX_VAL[48 + i] = i;
+for (let i = 0; i < 6; i++) { HEX_VAL[65 + i] = 10 + i; HEX_VAL[97 + i] = 10 + i; }
+const EMPTY_BUF = Buffer.alloc(0);
+const DEFAULT_MODE = Object.freeze({ output: false, pull: null });
+
+const REPLY_EMPTY_LINE = Buffer.from('\x1e\n', 'ascii');
+const REPLY_0_LINE = Buffer.from('\x1e00\n', 'ascii');
+const REPLY_1_LINE = Buffer.from('\x1e01\n', 'ascii');
+const REPLY_00_LINE = Buffer.from('\x1e0000\n', 'ascii');
+const REPLY_PULSE_NONE_LINE = Buffer.from('\x1e0000000000\n', 'ascii');
 
 function encodeReplyLine(bytes) {
   const n = bytes.length;
+  if (n === 0) return REPLY_EMPTY_LINE;
+  if (n === 1) {
+    const b0 = bytes[0];
+    if (b0 === 0) return REPLY_0_LINE;
+    if (b0 === 1) return REPLY_1_LINE;
+  }
   const out = Buffer.allocUnsafe(n * 2 + 2);
   out[0] = MARK_BYTE;
   for (let i = 0; i < n; i++) {
@@ -41,14 +58,30 @@ function encodeReplyLine(bytes) {
   return out;
 }
 
+function decodeHexPayload(str, start, end) {
+  const len = end - start;
+  if (len < 2) return EMPTY_BUF;
+  const n = len >> 1;
+  const out = Buffer.allocUnsafe(n);
+  let j = 0;
+  for (let i = start; i + 1 < end; i += 2) {
+    const c1 = str.charCodeAt(i);
+    const c2 = str.charCodeAt(i + 1);
+    if (c1 >= 128 || c2 >= 128) return out.subarray(0, j);
+    const h1 = HEX_VAL[c1];
+    const h2 = HEX_VAL[c2];
+    if (h1 < 0 || h2 < 0) return out.subarray(0, j);
+    out[j++] = (h1 << 4) | h2;
+  }
+  return out;
+}
+
 /* Arduino-ESP32 pinMode 取值：bit1 输出、bit2 上拉、bit3 下拉（公开常量 INPUT/OUTPUT/PULLUP/PULLDOWN） */
 const pinModeFacts = (mode) => ({ output: Boolean(mode & 2), pull: mode & 4 ? 1 : mode & 8 ? 0 : null });
 
 /* 常用固定短回复与单块合并快路径：encodeReplyLine 同步消费完字节，不保留引用 */
 const REPLY_0 = [0];
 const REPLY_1 = [1];
-const REPLY_00 = [0, 0];
-const REPLY_PULSE_NONE = [0, 0, 0, 0, 0];
 const joinChunks = (chunks) => {
   const out = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
   chunks.length = 0;
@@ -120,7 +153,7 @@ export function createHostlink({ port, write, onConsole, window }) {
   const reply = (bytes) => input.line(encodeReplyLine(bytes));
   const applyPin = (pin) => {
     if (held.has(pin)) return;
-    const mode = modes.get(pin) ?? { output: false, pull: null };
+    const mode = modes.get(pin) ?? DEFAULT_MODE;
     port.driver(gpioName(pin), mode.output ? (levels.get(pin) ?? 0) : null, mode.pull);
   };
   const i2cBusOf = (num) => { const pair = i2cPins.get(num); return pair ? port.i2cBus(pair.sda, pair.scl) : null; };
@@ -154,7 +187,7 @@ export function createHostlink({ port, write, onConsole, window }) {
   };
   const askPulse = (p) => {
     const us = port.askRead('pulse', gpioName(p[0]), p[1], p.readUInt32LE(2));
-    if (us === undefined || us === null) return reply(REPLY_PULSE_NONE);
+    if (us === undefined || us === null) return input.line(REPLY_PULSE_NONE_LINE);
     pulseBuf[0] = 1; pulseBuf.writeUInt32LE(us, 1);
     return reply(pulseBuf);
   };
@@ -165,9 +198,9 @@ export function createHostlink({ port, write, onConsole, window }) {
   const OPS = {
     P: (p) => { modes.set(p[0], pinModeFacts(p[1])); applyPin(p[0]); },
     p: askPulse,
-    D: (p) => reply(port.askRead('dht', gpioName(p[0])) ?? []),
+    D: (p) => reply(port.askRead('dht', gpioName(p[0])) ?? EMPTY_BUF),
     /* 1-Wire 逻辑时隙：[gpio, 操作, 值] → [有模型, 结果]；操作 0 复位、1 时隙、2 写字节、3 读字节（设备 answer('onewire')） */
-    o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); reply(r === undefined || r === null ? REPLY_00 : [1, r & 0xff]); },
+    o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); if (r === undefined || r === null) input.line(REPLY_00_LINE); else reply([1, r & 0xff]); },
     U: configureUart,
     /* 固件写出的字节：替身只交来“写了什么”，线上的字节时间由 UartLink 按波特率排期 */
     u: (p) => uarts.get(p[0])?.link.send(p.subarray(1)),
@@ -257,7 +290,12 @@ export function createHostlink({ port, write, onConsole, window }) {
     /* 固件软 AP 的数据面（./softap-peer）：n 帧是 AP 接口发出的以太网帧（分块，首字节 1 = 末块），m 帧取一帧给 AP 接口（回复首字节 0 没有虚拟手机 / 1 现在没有 / 2 后跟一帧） */
     n: (p) => { apIn.push(p.subarray(1)); if (p[0]) port.softAp?.fromFirmware(joinChunks(apIn)); },
     m: () => reply(port.softAp?.poll() ?? REPLY_0),
-    T: () => { tsBuf.writeBigUInt64LE(BigInt(Math.round(port.nowUs()))); reply(tsBuf); },
+    T: () => {
+      const us = Math.round(port.nowUs());
+      tsBuf.writeUInt32LE(us >>> 0, 0);
+      tsBuf.writeUInt32LE(Math.floor(us / 4294967296) >>> 0, 4);
+      reply(tsBuf);
+    },
     /* 屏上文字：[ ] C E Y K X 帧（world/text-frames，与 RP2040 的 BKPT 通道同一套载荷） */
     ...textFrameOps(port),
     V: (p) => port.radio.fact(p),
@@ -283,7 +321,6 @@ export function createHostlink({ port, write, onConsole, window }) {
     /* 固件读完了一段限流的回复（hostInput）：写下一段 */
     '+': () => input.credit(),
   };
-  const frame = (line) => OPS[line[0]]?.(Buffer.from(line.slice(1), 'hex'));
   return {
     /* 输入是串口流：帧从流里摘走，其余原样是用户串口；行可能跨批次到达 */
     feed(text) {
@@ -295,7 +332,10 @@ export function createHostlink({ port, write, onConsole, window }) {
         if (at > pos) onConsole(rest.slice(pos, at));
         const end = rest.indexOf('\n', at + 1);
         if (end < 0) { partial = rest.slice(at); return; }
-        frame(rest.slice(at + 1, end));
+        if (end > at + 1) {
+          const op = OPS[rest[at + 1]];
+          if (op) op(decodeHexPayload(rest, at + 2, end));
+        }
         pos = end + 1;
       }
       if (pos < rest.length) onConsole(pos === 0 ? rest : rest.slice(pos));
