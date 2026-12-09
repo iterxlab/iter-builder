@@ -126,18 +126,29 @@ const list = (x) => (Array.isArray(x) ? x : []);
 /* 第三方索引质量参差：字段类型不对的条目直接忽略，不拖垮整个目录 */
 function mergePackage(into, pkg, url) {
   if (!pkg?.name) return;
-  const cur = into.get(pkg.name) ?? { name: pkg.name, maintainer: pkg.maintainer, platforms: [], tools: [] };
-  const seenP = new Set(cur.platforms.map((p) => `${p.architecture}@${p.version}`));
-  for (const p of list(pkg.platforms)) {
-    if (!p?.architecture || !p.version) continue;
-    if (!seenP.has(`${p.architecture}@${p.version}`)) cur.platforms.push({ ...p, packager: pkg.name, indexUrl: url });
+  let cur = into.get(pkg.name);
+  if (!cur) {
+    cur = { name: pkg.name, maintainer: pkg.maintainer, platforms: [], tools: [] };
+    into.set(pkg.name, cur);
   }
-  const seenT = new Set(cur.tools.map((t) => `${t.name}@${t.version}`));
-  for (const t of list(pkg.tools)) {
-    if (!t?.name) continue;
-    if (!seenT.has(`${t.name}@${t.version}`)) cur.tools.push({ ...t, packager: pkg.name });
+  const platforms = list(pkg.platforms);
+  if (platforms.length) {
+    const seenP = cur.platforms.length ? new Set(cur.platforms.map((p) => `${p.architecture}@${p.version}`)) : null;
+    for (let i = 0; i < platforms.length; i++) {
+      const p = platforms[i];
+      if (!p?.architecture || !p.version) continue;
+      if (!seenP || !seenP.has(`${p.architecture}@${p.version}`)) cur.platforms.push({ ...p, packager: pkg.name, indexUrl: url });
+    }
   }
-  into.set(pkg.name, cur);
+  const tools = list(pkg.tools);
+  if (tools.length) {
+    const seenT = cur.tools.length ? new Set(cur.tools.map((t) => `${t.name}@${t.version}`)) : null;
+    for (let i = 0; i < tools.length; i++) {
+      const t = tools[i];
+      if (!t?.name) continue;
+      if (!seenT || !seenT.has(`${t.name}@${t.version}`)) cur.tools.push({ ...t, packager: pkg.name });
+    }
+  }
 }
 
 /* 读本地缓存的全部索引（并发读盘、按 cfg.indexes 原顺序合并）：没有缓存文件（从未取到）的记进 missing */
@@ -216,10 +227,19 @@ export async function findInCatalog(ctx, find, { subject, optional = false } = {
 }
 
 export function findPlatform(catalog, vendor, arch, version) {
-  const list = (catalog.packages.get(vendor)?.platforms ?? []).filter((p) => p.architecture === arch);
-  if (!list.length) return null;
-  if (version) return list.find((p) => p.version === version) ?? null;
-  return list.reduce((best, p) => (compareVersions(p.version, best.version) > 0 ? p : best));
+  const platforms = catalog.packages.get(vendor)?.platforms;
+  if (!platforms?.length) return null;
+  let best = null;
+  for (let i = 0; i < platforms.length; i++) {
+    const p = platforms[i];
+    if (p.architecture !== arch) continue;
+    if (version) {
+      if (p.version === version) return p;
+    } else if (!best || compareVersions(p.version, best.version) > 0) {
+      best = p;
+    }
+  }
+  return best;
 }
 
 export function findTool(catalog, packager, name, version) {
@@ -232,15 +252,23 @@ export function searchBoards(catalog, query = '') {
   const out = [];
   for (const pkg of catalog.packages.values()) {
     const latest = new Map();
-    for (const p of pkg.platforms) {
+    const platforms = pkg.platforms;
+    for (let i = 0; i < platforms.length; i++) {
+      const p = platforms[i];
       const cur = latest.get(p.architecture);
       if (!cur || compareVersions(p.version, cur.version) > 0) latest.set(p.architecture, p);
     }
     for (const p of latest.values()) {
-      const platformHit = `${pkg.name}:${p.architecture} ${p.name}`.toLowerCase().includes(q);
-      const boards = list(p.boards).map((b) => b?.name).filter(Boolean).filter((n) => platformHit || n.toLowerCase().includes(q));
+      const platformId = `${pkg.name}:${p.architecture}`;
+      const platformHit = `${platformId} ${p.name}`.toLowerCase().includes(q);
+      const rawBoards = list(p.boards);
+      const boards = [];
+      for (let i = 0; i < rawBoards.length; i++) {
+        const name = rawBoards[i]?.name;
+        if (name && (platformHit || name.toLowerCase().includes(q))) boards.push(name);
+      }
       if (boards.length || (platformHit && q)) {
-        out.push({ platform: `${pkg.name}:${p.architecture}`, version: p.version, name: p.name, boards });
+        out.push({ platform: platformId, version: p.version, name: p.name, boards });
       }
     }
   }

@@ -55,11 +55,23 @@ const UNMODELLED = new Set(['ulp']);
 const LEVEL_KINDS = new Set(['ext0', 'ext1', 'gpio']);
 const INERT = new Set(['touch']);
 
-const pinsOf = (mask) => {
+function pinsOf(mask) {
+  if (mask === 0n) return [];
   const out = [];
-  for (let bit = 0n; bit < 64n; bit++) if ((mask >> bit) & 1n) out.push(Number(bit));
+  let lo = Number(mask & 0xffffffffn) | 0;
+  while (lo !== 0) {
+    const lsb = lo & -lo;
+    out.push(31 - Math.clz32(lsb));
+    lo ^= lsb;
+  }
+  let hi = Number((mask >> 32n) & 0xffffffffn) | 0;
+  while (hi !== 0) {
+    const lsb = hi & -hi;
+    out.push(63 - Math.clz32(lsb));
+    hi ^= lsb;
+  }
   return out;
-};
+}
 const gpio = (n) => `GPIO${n}`;
 
 /** z 帧：[定时 u64, 睡眠中保持 u64, 唤醒后仍保持 u64, 源个数 u8, 每个源 {kind u8, code u8, 高电平唤醒的脚 u64, 低电平唤醒的脚 u64, all u8}, 入口会不会返回 u8]
@@ -87,10 +99,21 @@ function parseSources(p, countAt) {
 
 /* 一个电平唤醒源此刻是否满足；返回满足条件的脚（ext1 / gpio 的唤醒状态位图就是它们） */
 function levelMet(port, source) {
-  const want = [...source.high.map((n) => [n, 1]), ...source.low.map((n) => [n, 0])];
-  const hits = want.filter(([n, level]) => port.level(gpio(n)) === level).map(([n]) => n);
-  const met = source.all ? hits.length === want.length && want.length > 0 : hits.length > 0;
-  return met ? hits : null;
+  const high = source.high;
+  const low = source.low;
+  if (high.length + low.length === 0) return null;
+  const hits = [];
+  for (let i = 0; i < high.length; i++) {
+    const n = high[i];
+    if (port.level(gpio(n)) === 1) hits.push(n);
+    else if (source.all) return null;
+  }
+  for (let i = 0; i < low.length; i++) {
+    const n = low[i];
+    if (port.level(gpio(n)) === 0) hits.push(n);
+    else if (source.all) return null;
+  }
+  return hits.length > 0 ? hits : null;
 }
 
 const pinsOfSource = (s) => ({ source: s.kind, ...(s.high.length || s.low.length ? { high: s.high.map(gpio), low: s.low.map(gpio), rule: s.all ? 'all' : 'any' } : {}) });
@@ -106,8 +129,7 @@ export class DeepSleep {
   constructor({ port, hostlink, halt, resume, nativeWake = [], nativeLightWake = [], lightGap = null }) {
     Object.assign(this, { port, hostlink, halt, resume, nativeWake: new Set(nativeWake), nativeLightWake: new Set(nativeLightWake), lightGap });
     this.rtc = new Map(); this.upload_ = new Map(); this.entries = []; this.current = null; this.pendingWake = null; this.waking = null;
-    this.lightEntries = []; this.light = null;
-    port.onAnyPin(() => this.checkLevels());
+    this.lightEntries = []; this.light = null; this._pinHooked = false;
   }
 
   /** 原生浅睡的快进窗口终点（虚拟微秒）：引擎在它之前按 SLEEP_BATCH 网格请求、运行循环按事件推进（hw.halted），之后回到逐批推进；没有进行中的浅睡或没有定时为 null */
@@ -214,6 +236,10 @@ export class DeepSleep {
       entry.stoppedBy = 'deep-sleep-unmodelled-wake';
       port.stop('deep-sleep-unmodelled-wake');
       return null;
+    }
+    if (!this._pinHooked) {
+      this._pinHooked = true;
+      port.onAnyPin(() => { if (this.current !== null) this.checkLevels(); });
     }
     if (wakeAtUs !== null) this.current.cancelTimer = port.at(wakeAtUs, () => this.wake(frame.sources.find((s) => s.kind === 'timer'), []));
     this.checkLevels();

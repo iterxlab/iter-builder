@@ -102,18 +102,17 @@ function numberedPin(n, profile, canonical) {
   return canonical.has(pin) ? pin : null;
 }
 
-function portBitNames(profile, letter) {
-  const byPort = new Map(Object.entries(profile.names).map(([arduino, chip]) => [chip, arduino]));
+function portBitNames(byPort, letter) {
   return Array.from({ length: 8 }, (_, bit) => byPort.get(`P${letter}${bit}`) ?? `P${letter}${bit}`);
 }
 
 /* 把一个 AVR 端口的 PORT/DDR 写入翻译成驱动事实；输入脚的 PORT 位就是内部上拉。
    一次写入在硬件上同时生效，改动的几只脚整批交给 McuPort：无源器件只按写完后的状态解算，不会按逐位的中间态去驱动别的脚 */
-function attachGpio(avr, cpu, letter, profile, port, inputs) {
+function attachGpio(avr, cpu, letter, byPort, port, inputs) {
   const cfg = avr[`port${letter}Config`];
   if (!cfg) return;
   const io = new avr.AVRIOPort(cpu, cfg);
-  const names = portBitNames(profile, letter);
+  const names = portBitNames(byPort, letter);
   names.forEach((name, bit) => inputs.set(name, (level) => io.setPin(bit, level)));
   let lastValue = 0; let lastDdr = 0;
   io.addListener((value) => {
@@ -201,7 +200,8 @@ function bootMachine({ avr, flash, profile, fCpu, port, onCdc, eeprom }) {
   attachEeprom(avr, cpu, profile, fCpu, eeprom);
   attachUarts(avr, cpu, v, fCpu, profile, port);
   const usb = profile.usb ? attachUsb(cpu, { fCpu, onData: onCdc }) : null;
-  for (const letter of profile.ports) attachGpio(avr, cpu, letter, profile, port, inputs);
+  const byPort = new Map(Object.entries(profile.names).map(([arduino, chip]) => [chip, arduino]));
+  for (const letter of profile.ports) attachGpio(avr, cpu, letter, byPort, port, inputs);
   const { twi, spi, adc: adcPins } = profile.buses;
   if (twi) attachTwi(avr, cpu, v, fCpu, port.i2c[0]);
   if (spi) attachSpi(avr, cpu, v, fCpu, port.spi[0]);
@@ -221,14 +221,17 @@ function createAvrPort({ avr, flash, profile, fCpu, onCdc, eeprom, aliases, star
   let m = null; let idleUs = 0; let baseUs = 0; let endCycles = 0; let releaseUs = null;
   const releases = [];
   const { twi, spi, usart, adc } = profile.buses;
-  const toCycles = (us) => ((us - baseUs) / 1e6) * fCpu;
+  const adcIndex = adc ? new Map(adc.map((p, i) => [p, i])) : null;
+  const fCpuPerUs = fCpu / 1e6;
+  const usPerCycle = 1e6 / fCpu;
+  const toCycles = (us) => (us - baseUs) * fCpuPerUs;
   const avrInstruction = avr.avrInstruction;
   const hw = {
-    nowUs: () => (m && releaseUs === null ? baseUs + (m.cpu.cycles / fCpu) * 1e6 : idleUs),
+    nowUs: () => (m && releaseUs === null ? baseUs + m.cpu.cycles * usPerCycle : idleUs),
     input: (pin, level) => m?.inputs.get(pin)?.(level),
     ...(profile.adcOnly ? { digitalPin: (pin) => !profile.adcOnly.includes(pin) } : {}),
-    adcPin: (pin) => Boolean(adc?.includes(pin)),
-    analog: (pin, volts) => { if (m?.adc) m.adc.channelValues[adc.indexOf(pin)] = volts; },
+    adcPin: (pin) => Boolean(adcIndex?.has(pin)),
+    analog: (pin, volts) => { if (m?.adc && adcIndex) m.adc.channelValues[adcIndex.get(pin)] = volts; },
     boot: () => {
       m = bootMachine({ avr, flash, profile, fCpu, port, onCdc, eeprom });
       releaseUs = idleUs + startupUs; baseUs = releaseUs;
