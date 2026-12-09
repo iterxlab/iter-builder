@@ -158,14 +158,16 @@ export const st7920 = {
     if (io.has('rs')) io.onPin('rs', (level) => { if (level === 0) resetPacket(); });
     if (io.has('rst')) io.onPin('rst', (level) => { if (level === 0) resetAll(); });
 
+    const stride = Math.ceil(width / 8);
+    const partialOut = width !== ST7920_W || height !== ST7920_H ? new Uint8Array(stride * height) : null;
     const buildFrame = () => {
       if (cachedFrame === null) {
-        const stride = Math.ceil(width / 8);
         let bytes = gdram;
-        if (width !== ST7920_W || height !== ST7920_H) {
-          bytes = new Uint8Array(stride * height);
+        if (partialOut) {
+          bytes = partialOut;
           for (let y = 0; y < height; y++) {
-            for (let b = 0; b < stride; b++) bytes[y * stride + b] = gdram[y * ST7920_STRIDE + b];
+            const from = y * ST7920_STRIDE;
+            bytes.set(gdram.subarray(from, from + stride), y * stride);
           }
         }
         cachedFrame = encodeFrame({ format: 'mono1-msb-rows', width, height, bytes });
@@ -195,7 +197,9 @@ export const st7920 = {
  *  2. UC1701 (JLX12864G) — 128x64 SPI 点阵液晶
  * ================================================================ */
 const UC1701_RAM_W = 132;
-const UC1701_ARGS = { 0x81: 1, 0xac: 1, 0xad: 1, 0xf8: 1, 0xfa: 1 };
+const UC1701_ARGC = new Uint8Array(256);
+for (const op of [0x81, 0xac, 0xad, 0xf8, 0xfa]) UC1701_ARGC[op] = 1;
+const EMPTY_ARGS = [];
 
 export const uc1701 = {
   type: 'uc1701',
@@ -223,13 +227,16 @@ export const uc1701 = {
   create(io) {
     const { width, height, xOffset } = io.params;
     const ram = new Uint8Array(UC1701_RAM_W * 8);
+    const stride = Math.ceil(width / 8);
+    const frameOut = new Uint8Array(stride * height);
     const fresh = () => ({
       col: 0, page: 0, startLine: 0, contrast: 0x20,
       on: false, inverted: false, allOn: false, segRemap: false, comRemap: false,
     });
     let r = fresh();
-    let pendingOp = null;
-    let args = [];
+    let pendingOp = -1;
+    let pendingNeed = 0;
+    const args = [];
     let cachedFrame = null;
 
     const mappingKey = () => r.startLine | (Number(r.segRemap) << 6) | (Number(r.comRemap) << 7);
@@ -237,8 +244,9 @@ export const uc1701 = {
     const softReset = () => {
       const before = mappingKey();
       r = fresh();
-      pendingOp = null;
-      args = [];
+      pendingOp = -1;
+      pendingNeed = 0;
+      args.length = 0;
       if (mappingKey() !== before) cachedFrame = null;
       io.mark();
     };
@@ -261,14 +269,15 @@ export const uc1701 = {
     };
 
     const command = (byte) => {
-      if (pendingOp === null) {
-        if (UC1701_ARGS[byte]) { pendingOp = byte; args = []; }
-        else run(byte, []);
+      if (pendingOp < 0) {
+        const need = UC1701_ARGC[byte];
+        if (need) { pendingOp = byte; pendingNeed = need; args.length = 0; }
+        else run(byte, EMPTY_ARGS);
       } else {
         args.push(byte);
-        if (args.length === UC1701_ARGS[pendingOp]) {
+        if (args.length === pendingNeed) {
           const op = pendingOp;
-          pendingOp = null;
+          pendingOp = -1;
           run(op, args);
         }
       }
@@ -283,21 +292,64 @@ export const uc1701 = {
       io.mark();
     };
 
-    const hardReset = () => { ram.fill(0); r = fresh(); pendingOp = null; args = []; cachedFrame = null; io.mark(); };
+    const hardReset = () => { ram.fill(0); r = fresh(); pendingOp = -1; pendingNeed = 0; args.length = 0; cachedFrame = null; io.mark(); };
     dcSpi(io, { command, data, reset: softReset });
 
     const buildFrame = () => {
       if (cachedFrame === null) {
-        const stride = Math.ceil(width / 8);
-        const out = new Uint8Array(stride * height);
+        const out = frameOut;
+        const comRemap = r.comRemap;
+        const segRemap = r.segRemap;
+        const startLine = r.startLine;
+        const revBase = UC1701_RAM_W - 1 - xOffset;
+        const full = width >> 3;
+        const tail = width & 7;
         for (let y = 0; y < height; y++) {
-          const row = r.comRemap ? y : height - 1 - y;
-          const line = (row + r.startLine) & 63;
+          const row = comRemap ? y : height - 1 - y;
+          const line = (row + startLine) & 63;
           const pageBase = (line >> 3) * UC1701_RAM_W;
           const bitMask = 1 << (line & 7);
-          for (let x = 0; x < width; x++) {
-            const col = r.segRemap ? UC1701_RAM_W - 1 - xOffset - x : xOffset + x;
-            if (ram[pageBase + col] & bitMask) out[y * stride + (x >> 3)] |= 0x80 >> (x & 7);
+          let o = y * stride;
+          if (segRemap) {
+            let col = pageBase + revBase;
+            for (let bx = 0; bx < full; bx++) {
+              let acc = 0;
+              if (ram[col] & bitMask) acc |= 0x80;
+              if (ram[col - 1] & bitMask) acc |= 0x40;
+              if (ram[col - 2] & bitMask) acc |= 0x20;
+              if (ram[col - 3] & bitMask) acc |= 0x10;
+              if (ram[col - 4] & bitMask) acc |= 0x08;
+              if (ram[col - 5] & bitMask) acc |= 0x04;
+              if (ram[col - 6] & bitMask) acc |= 0x02;
+              if (ram[col - 7] & bitMask) acc |= 0x01;
+              out[o++] = acc;
+              col -= 8;
+            }
+            if (tail) {
+              let acc = 0;
+              for (let b = 0; b < tail; b++) if (ram[col--] & bitMask) acc |= 0x80 >> b;
+              out[o] = acc;
+            }
+          } else {
+            let col = pageBase + xOffset;
+            for (let bx = 0; bx < full; bx++) {
+              let acc = 0;
+              if (ram[col] & bitMask) acc |= 0x80;
+              if (ram[col + 1] & bitMask) acc |= 0x40;
+              if (ram[col + 2] & bitMask) acc |= 0x20;
+              if (ram[col + 3] & bitMask) acc |= 0x10;
+              if (ram[col + 4] & bitMask) acc |= 0x08;
+              if (ram[col + 5] & bitMask) acc |= 0x04;
+              if (ram[col + 6] & bitMask) acc |= 0x02;
+              if (ram[col + 7] & bitMask) acc |= 0x01;
+              out[o++] = acc;
+              col += 8;
+            }
+            if (tail) {
+              let acc = 0;
+              for (let b = 0; b < tail; b++) if (ram[col++] & bitMask) acc |= 0x80 >> b;
+              out[o] = acc;
+            }
           }
         }
         cachedFrame = encodeFrame({ format: 'mono1-msb-rows', width, height, bytes: out });

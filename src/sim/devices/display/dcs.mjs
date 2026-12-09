@@ -58,6 +58,10 @@ const COMMANDS = {
   0x3a: { n: 1, run: (r, a) => { r.colmod = a[0]; } },
 };
 
+const CMD_TABLE = new Array(256).fill(null);
+for (const [op, def] of Object.entries(COMMANDS)) CMD_TABLE[Number(op)] = def;
+const EMPTY_ARGS = [];
+
 /* COLMOD 低 3 位 = MCU 接口像素格式：bytes 个字节拼成一组像素，统一折算成 RGB565。
    ILI9488 4.7.2 把 16 位（DBI 101）列为四线 SPI 可用格式但没画时序图，字节顺序取同手册 4.7.3.1 图 110（先 R5G3，后 G3B5），与其余芯片的 16 位一致 */
 const rgb565 = (r5, g6, b5) => (r5 << 11) | (g6 << 5) | b5;
@@ -72,10 +76,12 @@ function copyRow(out, ram, y, width, ramW, ramH, xOffset, yOffset, flipX, flipY)
     out.set(ram.subarray(fromRow, fromRow + width * 2), toRow);
     return;
   }
+  let from = (memY * ramW + (ramW - 1 - xOffset)) * 2;
+  let to = toRow;
   for (let x = 0; x < width; x++) {
-    const memX = ramW - 1 - (x + xOffset);
-    const from = (memY * ramW + memX) * 2; const to = toRow + x * 2;
-    out[to] = ram[from]; out[to + 1] = ram[from + 1];
+    out[to++] = ram[from];
+    out[to++] = ram[from + 1];
+    from -= 2;
   }
 }
 
@@ -100,10 +106,10 @@ function dcsDevice(type, chip) {
       let formatMask = 0;
       for (const f of chip.formats) formatMask |= 1 << f;
       let cachedFrame = null;
-      let r = freshRegs(ramW, ramH, chip.colmod); let cmd = null; let args = [];
+      let r = freshRegs(ramW, ramH, chip.colmod); let cmd = -1; const args = [];
       let pLen = 0; let p0 = 0; let p1 = 0; let bytesIn = 0;
       /* MADCTL：MV 先交换行列（列计数器走物理 Y），MX 再镜像物理 X、MY 镜像物理 Y；依据各手册的“MADCTL 写方向”图 */
-      const put = (word) => {
+      const putBytes = (hi, lo) => {
         const madctl = r.madctl;
         const swap = madctl & MV;
         let x = swap ? r.row : r.col;
@@ -111,20 +117,21 @@ function dcsDevice(type, chip) {
         if (madctl & 0x40) x = ramW - 1 - x;
         if (madctl & 0x80) y = ramH - 1 - y;
         if (x >= 0 && y >= 0 && x < ramW && y < ramH) {
-          const at = (y * ramW + x) * 2; const hi = word >> 8; const lo = word & 0xff;
+          const at = (y * ramW + x) * 2;
           if (ram[at] !== hi || ram[at + 1] !== lo) { ram[at] = hi; ram[at + 1] = lo; cachedFrame = null; }
         }
         if (++r.col > r.colEnd) { r.col = r.colStart; if (++r.row > r.rowEnd) r.row = r.rowStart; }
         bytesIn += 2;
         io.mark();
       };
+      const put = (word) => putBytes(word >> 8, word & 0xff);
       const pixelByte = (b) => {
         const code = r.colmod & 7;
         if (!(formatMask & (1 << code))) return;
         if (code === 5) {
           if (pLen === 0) { p0 = b; pLen = 1; return; }
           pLen = 0;
-          put((p0 << 8) | b);
+          putBytes(p0, b);
           return;
         }
         if (code === 6) {
@@ -148,28 +155,37 @@ function dcsDevice(type, chip) {
         }
       };
       /* keep = 软件复位保留的寄存器名；RESX 与上电不保留任何寄存器 */
-      const reset = (keep = []) => { r = freshRegs(ramW, ramH, chip.colmod, Object.fromEntries(keep.map((k) => [k, r[k]]))); cmd = null; pLen = 0; };
+      const reset = (keep = []) => { r = freshRegs(ramW, ramH, chip.colmod, Object.fromEntries(keep.map((k) => [k, r[k]]))); cmd = -1; args.length = 0; pLen = 0; };
       const command = (b) => {
-        cmd = b; args = []; pLen = 0;
+        cmd = b; args.length = 0; pLen = 0;
         if (b === SWRESET) { reset(chip.swKeeps); io.mark(); return; }
         if (b === RAMWR) { r.col = r.colStart; r.row = r.rowStart; return; }
-        if (COMMANDS[b]?.n === 0) { COMMANDS[b].run(r, []); io.mark(); }
+        const op = CMD_TABLE[b];
+        if (op && op.n === 0) { op.run(r, EMPTY_ARGS); io.mark(); }
       };
       const data = (b) => {
         if (cmd === RAMWR) { pixelByte(b); return; }
-        const op = COMMANDS[cmd];
+        if (cmd < 0) return;
+        const op = CMD_TABLE[cmd];
         if (!op || op.n === 0) return;
         args.push(b);
-        if (args.length === op.n) { op.run(r, args); args = []; }
+        if (args.length === op.n) { op.run(r, args); args.length = 0; }
       };
       dcSpi(io, { command, data, reset: () => reset() });
       /* mount：显存原点相对面板的安装方向，由模组焊接决定（如 Adafruit 2.0" 模组是 flip-xy），不是固件能改的事实 */
       const flipX = /x/.test(io.params.mount.replace('flip-', '')); const flipY = /y/.test(io.params.mount.replace('flip-', ''));
+      const directRam = !flipX && !flipY && xOffset === 0 && yOffset === 0 && width === ramW && height === ramH;
+      const frameOut = directRam ? null : new Uint8Array(width * height * 2);
       const buildFrame = () => {
         if (cachedFrame === null) {
-          const out = new Uint8Array(width * height * 2);
-          for (let y = 0; y < height; y++) copyRow(out, ram, y, width, ramW, ramH, xOffset, yOffset, flipX, flipY);
-          cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes: out });
+          let bytes;
+          if (directRam) {
+            bytes = ram;
+          } else {
+            bytes = frameOut;
+            for (let y = 0; y < height; y++) copyRow(bytes, ram, y, width, ramW, ramH, xOffset, yOffset, flipX, flipY);
+          }
+          cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes });
         }
         return { ...cachedFrame };
       };

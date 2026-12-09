@@ -52,6 +52,19 @@ const CONTROLLERS = {
     argCount: { 0x81: 1, 0xa8: 1, 0xad: 1, 0xd3: 1, 0xd5: 1, 0xd9: 1, 0xda: 1, 0xdb: 1 },
   },
 };
+for (const k of Object.values(CONTROLLERS)) {
+  const argc = new Uint8Array(256);
+  for (const [op, n] of Object.entries(k.argCount)) argc[Number(op)] = n;
+  k.argCountLut = argc;
+  if (k.table) {
+    const valid = new Uint8Array(256);
+    for (const op of Object.keys(k.table)) valid[Number(op)] = 1;
+    k.validLut = valid;
+  } else {
+    k.validLut = null;
+  }
+}
+const EMPTY_ARGS = [];
 const MODE = { HORIZONTAL: 0, VERTICAL: 1, PAGE: 2 };
 
 /* 复位值按手册命令表：列窗口到显存最后一列（SSD13xx RESET = 127d）、页窗口 0..7（RESET = 7d），与面板尺寸无关 */
@@ -103,7 +116,10 @@ function createOled(io, kind) {
   const xOffset = io.params.xOffset ?? k.xOffset;
   const ramWidth = k.ramWidth;
   const ram = new Uint8Array(ramWidth * 8);
-  let r = freshRegisters(ramWidth); let pendingOp = null; let args = [];
+  const frameOut = new Uint8Array(Math.ceil(width / 8) * height);
+  const argCountLut = k.argCountLut;
+  const validLut = k.validLut;
+  let r = freshRegisters(ramWidth); let pendingOp = -1; let pendingNeed = 0; const args = [];
   let cachedFrame = null; let unmodeled = 0; let locked = false;
   const report = (detail) => { unmodeled++; io.emit('unmodeled', detail); };
   const mapping = () => r.startLine | (r.offset << 6) | (Number(r.remap) << 12) | (Number(r.comFlip) << 13);
@@ -116,16 +132,17 @@ function createOled(io, kind) {
     if (fn) fn(r, op, a, k);
     if (mapping() !== before) cachedFrame = null;
     const reason = k.effects[op]?.(a);
-    if (reason) report({ command: op, args: a, reason });
+    if (reason) report({ command: op, args: a.slice(), reason });
   };
   const command = (byte) => {
-    if (pendingOp === null) {
+    if (pendingOp < 0) {
       /* 命令表外的操作码：手册写明禁止输入、结果不可预期，不编造它的效果；下一个字节照常按命令解码 */
-      if (k.table && !(byte in k.table)) { if (!locked) report({ command: byte, reason: 'opcode is not in the datasheet command table' }); io.mark(); return; }
-      if (k.argCount[byte]) { pendingOp = byte; args = []; } else run(byte, []);
+      if (validLut && !validLut[byte]) { if (!locked) report({ command: byte, reason: 'opcode is not in the datasheet command table' }); io.mark(); return; }
+      const need = argCountLut[byte];
+      if (need) { pendingOp = byte; pendingNeed = need; args.length = 0; } else run(byte, EMPTY_ARGS);
     } else {
       args.push(byte);
-      if (args.length === k.argCount[pendingOp]) { run(pendingOp, args); pendingOp = null; }
+      if (args.length === pendingNeed) { const op = pendingOp; pendingOp = -1; run(op, args); }
     }
     io.mark();
   };
@@ -139,12 +156,12 @@ function createOled(io, kind) {
     io.mark();
   };
   const buildFrame = () => {
-    cachedFrame ??= encodeFrame({ format: 'mono1-msb-rows', width, height, bytes: panelBits(ram, ramWidth, r, xOffset, width, height) });
+    cachedFrame ??= encodeFrame({ format: 'mono1-msb-rows', width, height, bytes: panelBits(ram, ramWidth, r, xOffset, width, height, frameOut) });
     return { ...cachedFrame };
   };
   /* 面板开关随帧发布：AE/AF 显示开关、A6/A7 反色、A4/A5 全亮；与 state 同源 */
   const frames = framePublisher(buildFrame, () => ({ on: r.on, inverted: r.inverted, allOn: r.allOn }));
-  const reset = () => { ram.fill(0); r = freshRegisters(ramWidth); pendingOp = null; locked = false; cachedFrame = null; };
+  const reset = () => { ram.fill(0); r = freshRegisters(ramWidth); pendingOp = -1; pendingNeed = 0; args.length = 0; locked = false; cachedFrame = null; };
   const device = {
     state: () => ({
       on: r.on, inverted: r.inverted, allOn: r.allOn, contrast: r.contrast, scrolling: r.scrolling,
@@ -158,23 +175,60 @@ function createOled(io, kind) {
 
 /* 面板映射：常见模组 A1/C8 时 RAM 原样对应画面；A0/C0 分别左右、上下镜像；COM 看到的 RAM 行 = 面板行 + 起始行 + 偏移。
    列：A1 时 RAM 列 = xOffset + x（列 127 接 SEG0），A0 时 RAM 列 = SEG 号 = ramWidth - 1 - xOffset - x，面板接在同一组 SEG 上 */
-function panelBits(ram, ramWidth, r, xOffset, width, height) {
+function panelBits(ram, ramWidth, r, xOffset, width, height, out) {
   const stride = Math.ceil(width / 8);
-  const out = new Uint8Array(stride * height);
+  const full = width >> 3;
+  const tail = width & 7;
   const remap = r.remap;
   const comFlip = r.comFlip;
   const startOffset = r.startLine + r.offset;
-  const xBase = remap ? xOffset : ramWidth - 1 - xOffset;
-  const xStep = remap ? 1 : -1;
+  const revBase = ramWidth - 1 - xOffset;
   for (let y = 0; y < height; y++) {
     const row = comFlip ? y : height - 1 - y;
     const line = (row + startOffset) & 63;
     const ramRow = (line >> 3) * ramWidth;
     const bitMask = 1 << (line & 7);
-    const outRow = y * stride;
-    let col = xBase;
-    for (let x = 0; x < width; x++, col += xStep) {
-      if (ram[ramRow + col] & bitMask) out[outRow + (x >> 3)] |= 0x80 >> (x & 7);
+    let o = y * stride;
+    if (remap) {
+      let col = ramRow + xOffset;
+      for (let bx = 0; bx < full; bx++) {
+        let acc = 0;
+        if (ram[col] & bitMask) acc |= 0x80;
+        if (ram[col + 1] & bitMask) acc |= 0x40;
+        if (ram[col + 2] & bitMask) acc |= 0x20;
+        if (ram[col + 3] & bitMask) acc |= 0x10;
+        if (ram[col + 4] & bitMask) acc |= 0x08;
+        if (ram[col + 5] & bitMask) acc |= 0x04;
+        if (ram[col + 6] & bitMask) acc |= 0x02;
+        if (ram[col + 7] & bitMask) acc |= 0x01;
+        out[o++] = acc;
+        col += 8;
+      }
+      if (tail) {
+        let acc = 0;
+        for (let b = 0; b < tail; b++) if (ram[col++] & bitMask) acc |= 0x80 >> b;
+        out[o] = acc;
+      }
+    } else {
+      let col = ramRow + revBase;
+      for (let bx = 0; bx < full; bx++) {
+        let acc = 0;
+        if (ram[col] & bitMask) acc |= 0x80;
+        if (ram[col - 1] & bitMask) acc |= 0x40;
+        if (ram[col - 2] & bitMask) acc |= 0x20;
+        if (ram[col - 3] & bitMask) acc |= 0x10;
+        if (ram[col - 4] & bitMask) acc |= 0x08;
+        if (ram[col - 5] & bitMask) acc |= 0x04;
+        if (ram[col - 6] & bitMask) acc |= 0x02;
+        if (ram[col - 7] & bitMask) acc |= 0x01;
+        out[o++] = acc;
+        col -= 8;
+      }
+      if (tail) {
+        let acc = 0;
+        for (let b = 0; b < tail; b++) if (ram[col--] & bitMask) acc |= 0x80 >> b;
+        out[o] = acc;
+      }
     }
   }
   return out;
