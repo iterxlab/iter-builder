@@ -48,16 +48,29 @@ export function avrTimerClass(avr) {
       const span = top + 1;
       const diff = value - prev;
       const steps = diff > 0 ? diff : diff + span;
-      this.matchUnit('A', this.ocrA, this.OCFA, this.compA, prev, top, span, steps, blocked);
-      this.matchUnit('B', this.ocrB, this.OCFB, this.compB, prev, top, span, steps, blocked);
-      if (this.hasOCRC) this.matchUnit('C', this.ocrC, this.OCFC, this.compC, prev, top, span, steps, blocked);
+      let ocr = this.ocrA;
+      if (ocr <= top) {
+        const d = ocr - prev;
+        const ahead = d >= 0 ? d : d + span;
+        if (ahead < steps && !(blocked && ahead === 0)) this.fireMatch('A', ocr, this.OCFA, this.compA, top);
+      }
+      ocr = this.ocrB;
+      if (ocr <= top) {
+        const d = ocr - prev;
+        const ahead = d >= 0 ? d : d + span;
+        if (ahead < steps && !(blocked && ahead === 0)) this.fireMatch('B', ocr, this.OCFB, this.compB, top);
+      }
+      if (this.hasOCRC) {
+        ocr = this.ocrC;
+        if (ocr <= top) {
+          const d = ocr - prev;
+          const ahead = d >= 0 ? d : d + span;
+          if (ahead < steps && !(blocked && ahead === 0)) this.fireMatch('C', ocr, this.OCFC, this.compC, top);
+        }
+      }
     }
 
-    matchUnit(unit, ocr, flag, comp, prev, top, span, steps, blocked) {
-      if (ocr > top) return;
-      const d = ocr - prev;
-      const ahead = d >= 0 ? d : d + span;
-      if (ahead >= steps || (blocked && ahead === 0)) return;
+    fireMatch(unit, ocr, flag, comp, top) {
       this.cpu.setInterruptFlag(flag);
       if (!comp) return;
       /*

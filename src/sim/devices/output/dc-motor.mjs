@@ -17,7 +17,6 @@ import { EdgeMeter } from '../../world/frame.mjs';
 import { num, observe, tiedAndWired, tiedParam, tiedProblem } from '../define.mjs';
 
 const TICK_US = 50_000;
-const SIGN = { forward: 1, reverse: -1, brake: 0, coast: 0 };
 const TERMINALS = ['m1', 'm2'];
 const invalid = (message, fix) => fail('SIM_CIRCUIT_INVALID', message, { exit: EXIT.USAGE, fix });
 
@@ -45,51 +44,59 @@ export const dcMotor = {
   create(io) {
     const { ratedVolts, volts, noLoadRpm, gearRatio, tauMs, coastTauMs, tied } = io.params;
     const wired = terminals(io);
-    const level = (pin) => (io.has(pin) ? io.level(pin) : tied[pin]);
+    const hasM1 = io.has('m1'); const hasM2 = io.has('m2');
+    const tiedM1 = tied.m1; const tiedM2 = tied.m2;
+    const maxRpm = noLoadRpm * (volts / ratedVolts);
     const meter = new EdgeMeter();
-    let on = true; let rpm = 0; let revolutions = 0; let at = io.nowUs(); let drive = 'coast'; let driving = false;
+    let on = true; let rpm = 0; let revolutions = 0; let at = io.nowUs(); let drive = 'coast'; let driveSign = 0; let driving = false;
     let ticking = false; let published = null;
 
-    const driveOf = () => {
-      const a = level('m1'); const b = level('m2');
-      if (a === null || b === null) return 'coast';
-      return a === b ? 'brake' : a === 1 ? 'forward' : 'reverse';
+    const syncDrive = () => {
+      const a = hasM1 ? io.level('m1') : tiedM1;
+      const b = hasM2 ? io.level('m2') : tiedM2;
+      if (a === null || b === null) { drive = 'coast'; driveSign = 0; }
+      else if (a === b) { drive = 'brake'; driveSign = 0; }
+      else if (a === 1) { drive = 'forward'; driveSign = 1; }
+      else { drive = 'reverse'; driveSign = -1; }
     };
     /* 从 at 积分到 us：ω(t) = target + (ω0 − target)·e^{−Δ/τ}，圈数 += ∫ω dt / 60 */
     const advance = (us) => {
-      const dt = Math.max(0, us - at) / 1000;
-      at = Math.max(at, us);
-      if (!on || dt === 0) return;
-      const target = SIGN[drive] * noLoadRpm * (volts / ratedVolts);
+      if (us <= at) return;
+      const dt = (us - at) / 1000;
+      at = us;
+      if (!on) return;
+      const target = driveSign * maxRpm;
+      if (rpm === 0 && target === 0) return;
       const tau = drive === 'coast' ? coastTauMs : tauMs;
       const decay = Math.exp(-dt / tau);
       revolutions += (target * dt + (rpm - target) * tau * (1 - decay)) / 60_000;
       rpm = target + (rpm - target) * decay;
       if (Math.abs(rpm) < 1e-9) rpm = 0;
     };
+    const onTick = () => {
+      ticking = false;
+      advance(io.nowUs());
+      io.mark();
+      if (rpm !== 0 || driveSign !== 0) tick();
+    };
     const tick = () => {
       if (ticking || !on) return;
       ticking = true;
-      io.after(TICK_US, () => {
-        ticking = false;
-        advance(io.nowUs());
-        io.mark();
-        if (rpm !== 0 || SIGN[drive] !== 0) tick();
-      });
+      io.after(TICK_US, onTick);
     };
-    const onEdge = (us) => {
+    const onEdge = (_l, us) => {
       advance(us);
-      drive = driveOf();
-      const now = SIGN[drive] !== 0;
+      syncDrive();
+      const now = driveSign !== 0;
       if (now !== driving) { driving = now; meter.edge(driving ? 1 : 0, us); }
       io.mark();
       tick();
     };
-    for (const pin of wired) io.onPin(pin, (_l, us) => onEdge(us));
-    drive = driveOf();
+    for (const pin of wired) io.onPin(pin, onEdge);
+    syncDrive();
 
     const direction = () => (rpm > 1e-6 ? 'forward' : rpm < -1e-6 ? 'reverse' : 'stopped');
-    const dutyPct = (now) => (meter.active(now) ? meter.dutyPct(now) : SIGN[drive] !== 0 ? 100 : 0);
+    const dutyPct = (now) => (meter.active(now) ? meter.dutyPct(now) : driveSign !== 0 ? 100 : 0);
     const state = () => {
       const now = io.nowUs();
       advance(now);
@@ -109,7 +116,7 @@ export const dcMotor = {
         on = power;
         if (!power) { rpm = 0; meter.reset(); driving = false; return; }
         at = io.nowUs();
-        drive = driveOf();
+        syncDrive();
         tick();
       },
     };

@@ -20,34 +20,37 @@ const STATUS_BITS = RXC | UDRE | FE | DOR | UPE;
 const WRITABLE_BITS = U2X | MPCM;
 
 export function attachUsartTx(cpu, usart, deliver) {
-  let shifting = false; let pending = null;
+  let shifting = false; let pending = null; let current = 0;
+  const { UDR, UCSRA } = usart.config;
+  const udre = usart.UDRE; const txc = usart.TXC;
+  const onShiftDone = () => {
+    deliver(current);
+    if (pending !== null) { const next = pending; pending = null; start(next); return; }
+    shifting = false;
+    cpu.setInterruptFlag(txc);
+  };
   const start = (value) => {
     shifting = true;
-    value &= usart.bitsPerChar >= 8 ? 0xff : (1 << usart.bitsPerChar) - 1;
-    cpu.setInterruptFlag(usart.UDRE);
-    cpu.addClockEvent(() => {
-      deliver(value);
-      if (pending !== null) { const next = pending; pending = null; start(next); return; }
-      shifting = false;
-      cpu.setInterruptFlag(usart.TXC);
-    }, usart.cyclesPerChar);
+    const bits = usart.bitsPerChar;
+    current = bits >= 8 ? value & 0xff : value & ((1 << bits) - 1);
+    cpu.setInterruptFlag(udre);
+    cpu.addClockEvent(onShiftDone, usart.cyclesPerChar);
   };
-  cpu.writeHooks[usart.config.UDR] = (value) => {
+  cpu.writeHooks[UDR] = (value) => {
     if (!usart.txEnable) return true;
     if (!shifting) { start(value); return true; }
     if (pending !== null) return true;
     pending = value;
-    cpu.clearInterrupt(usart.UDRE);
+    cpu.clearInterrupt(udre);
     return true;
   };
   /* UCSRA：RXC、UDRE、FE、DOR、UPE 是只读状态位，写入不改变它们；TXC 写 1 清零；U2X、MPCM 可写（§20.11.2）。
    * avr8js 0.21.1 把写入值与 U2X|MPCM 相与后整个存回，固件每次写 UCSRA（HardwareSerial::write 写 UDR 后用写 1 清 TXC）都会抹掉 UDRE，
    * 发送器空着而 UDRE 读成 0，开 UDRIE 的固件就再也等不到中断 */
-  const { UCSRA } = usart.config;
   cpu.writeHooks[UCSRA] = (value, oldValue) => {
     const kept = oldValue & (STATUS_BITS | (value & TXC ? 0 : TXC));
     cpu.data[UCSRA] = kept | (value & WRITABLE_BITS);
-    if (value & TXC) cpu.clearInterruptByFlag(usart.TXC, value);
+    if (value & TXC) cpu.clearInterruptByFlag(txc, value);
     if ((value ^ oldValue) & U2X) usart.onConfigurationChange?.();
     return true;
   };
