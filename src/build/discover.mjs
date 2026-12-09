@@ -137,6 +137,7 @@ function parseHTrace(stderr, cwd, file, traced) {
   const base = path.basename(file).toLowerCase();
   const baseCwd = cwd ?? process.cwd();
   const seen = new Set();
+  const rawSeen = new Set();
   let reentrant = false;
   let pos = 0;
   const len = stderr.length;
@@ -149,12 +150,15 @@ function parseHTrace(stderr, cwd, file, traced) {
       while (i < end && stderr.charCodeAt(i) === 46) i++;
       if (i < end && stderr.charCodeAt(i) === 32) { /* ' ' */
         const raw = stderr.slice(i + 1, end).trim();
-        if (!reentrant) {
-          const slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
-          const name = slash >= 0 ? raw.slice(slash + 1) : raw;
-          if (name.toLowerCase() === base) reentrant = true;
+        if (!rawSeen.has(raw)) {
+          rawSeen.add(raw);
+          if (!reentrant) {
+            const slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+            const name = slash >= 0 ? raw.slice(slash + 1) : raw;
+            if (name.toLowerCase() === base) reentrant = true;
+          }
+          seen.add(path.resolve(baseCwd, raw));
         }
-        seen.add(path.resolve(baseCwd, raw));
       }
     }
     pos = nl + 1;
@@ -217,10 +221,14 @@ const DIRECTIVE = /^(#|%:)/;
 const DEFINE = /^(#|%:)\s*(define|undef)\b/;
 
 export function resolutionSkeleton(skeleton) {
-  const lines = skeleton.split('\n');
-  let end = lines.length;
-  while (end > 0 && (DEFINE.test(lines[end - 1]) || !DIRECTIVE.test(lines[end - 1]))) end--;
-  return lines.slice(0, end).join('\n');
+  let end = skeleton.length;
+  while (end > 0) {
+    const nl = skeleton.lastIndexOf('\n', end - 1);
+    const line = skeleton.slice(nl + 1, end);
+    if (DIRECTIVE.test(line) && !DEFINE.test(line)) return skeleton.slice(0, end);
+    end = nl;
+  }
+  return '';
 }
 
 /* 键的版本：v2 起缓存只记确定结论；v3 起键是解析骨架、条目可带整份骨架摘要；

@@ -51,7 +51,25 @@ const exists = (p) => fs.stat(p).then(() => true, () => false);
  * = 是 -fdebug-prefix-map=<构建目录>=. 这类“路径=值”选项（compile.mjs 的 Windows 中文构建目录） */
 function replacePath(line, target, token) {
   if (!target) return line;
-  return line.split(target).reduce((out, rest, i) => (i === 0 ? rest : out + (/^(["\s/\\=]|$)/.test(rest) ? token : target) + rest), '');
+  let idx = line.indexOf(target);
+  if (idx < 0) return line;
+  const tlen = target.length;
+  const len = line.length;
+  let out = '';
+  let pos = 0;
+  while (idx >= 0) {
+    out += line.slice(pos, idx);
+    const after = idx + tlen;
+    let boundary = after === len;
+    if (!boundary) {
+      const c = line.charCodeAt(after);
+      boundary = c === 34 || c === 47 || c === 92 || c === 61 || c === 32 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(line[after]));
+    }
+    out += boundary ? token : target;
+    pos = after;
+    idx = line.indexOf(target, pos);
+  }
+  return out + line.slice(pos);
 }
 
 /* 路径是否在 root 之下（含相等）；Windows 不分大小写（预计算带分隔符前缀，免每次 path.relative） */
@@ -99,11 +117,17 @@ async function contentDigest(p, knownState = undefined) {
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const relativeForm = (p) => !/^([a-zA-Z]:)?[\\/]/.test(p);
 
+const SKELETON_CACHE = new Map();
 function skeleton(value) {
+  let re = SKELETON_CACHE.get(value);
+  if (re) return re;
   const body = value.replace(/[^\x00-\x7f]+/g, (run) => `\0${[...run].length}\0`).split('\0')
     .map((part, i) => (i % 2 ? `[^\\x00]{${part},${4 * part}}` : escapeRe(part).replace(/\\\\|\//g, '[\\\\/]')))
     .join('');
-  return new RegExp(body, 'i');
+  re = new RegExp(body, 'i');
+  if (SKELETON_CACHE.size >= 256) SKELETON_CACHE.clear();
+  SKELETON_CACHE.set(value, re);
+  return re;
 }
 
 /* ELF 里有被压缩的节（SHF_COMPRESSED）或 GNU 旧式 .zdebug 节：路径可能藏在压缩数据里 */
@@ -127,12 +151,16 @@ function opaque(bytes) {
 }
 
 export function scanContext(objectBytes, context) {
-  const hay = objectBytes.toString('latin1');
   const unreadable = opaque(objectBytes);
+  const hay = unreadable ? null : objectBytes.toString('latin1');
   const embedded = {};
   /* 每种写法都要查：找到绝对写法后，同一目标文件里还可能有相对写法（例如 #line 是绝对 sketch 路径、调试信息的头文件目录表是相对 -I） */
-  for (const [kind, values] of Object.entries(context)) {
-    for (const v of values.filter(Boolean)) {
+  for (const kind in context) {
+    if (!Object.hasOwn(context, kind)) continue;
+    const values = context[kind];
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (!v) continue;
       if (!unreadable && !skeleton(v).test(hay)) continue;
       embedded[kind] = values[0];
       if (relativeForm(v) && context.cwd?.[0]) embedded.cwd = context.cwd[0];

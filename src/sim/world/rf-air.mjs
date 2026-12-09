@@ -10,7 +10,7 @@
  */
 
 const OOK_BAND_TOLERANCE_MHZ = 2;
-const sameOokBand = (a, b) => Math.abs(Number(a) - Number(b)) <= OOK_BAND_TOLERANCE_MHZ;
+const sameOokBand = (a, b) => Math.abs(a - b) <= OOK_BAND_TOLERANCE_MHZ;
 
 const airs = new WeakMap();
 
@@ -49,11 +49,13 @@ export function rfAir(port) {
 
   /* ---------------- 1. OOK 315/433 MHz ---------------- */
   const ookTx = new Set();
+  let ookTxList = [];
   const ookRx = new Set();
   let ookRxList = [];
 
   const syncOokReceivers = (freqMhz, us) => {
     const snap = ookRxList;
+    const txSnap = ookTxList;
     for (let i = 0; i < snap.length; i++) {
       const rx = snap[i];
       if (!sameOokBand(rx.freqMhz, freqMhz)) continue;
@@ -62,9 +64,11 @@ export function rfAir(port) {
         continue;
       }
       let level = 0;
-      for (const tx of ookTx) {
+      for (let j = 0; j < txSnap.length; j++) {
+        const tx = txSnap[j];
+        if (tx.carrier !== 1) continue;
         if (tx.id != null && tx.id === rx.id) continue;
-        if (tx.isPowered() && tx.carrier === 1 && sameOokBand(tx.freqMhz, rx.freqMhz)) {
+        if (tx.isPowered() && sameOokBand(tx.freqMhz, rx.freqMhz)) {
           level = 1;
           break;
         }
@@ -78,8 +82,9 @@ export function rfAir(port) {
 
   const ook = {
     attachTx({ id = null, freqMhz = 433, isPowered = () => true } = {}) {
-      const node = { id, freqMhz, isPowered, carrier: 0 };
+      const node = { id, freqMhz: Number(freqMhz), isPowered, carrier: 0 };
       ookTx.add(node);
+      ookTxList = [...ookTx];
       return {
         setCarrier(level, us = port.nowUs()) {
           const next = level ? 1 : 0;
@@ -89,23 +94,24 @@ export function rfAir(port) {
         },
         setFreq(nextFreq, us = port.nowUs()) {
           const prev = node.freqMhz;
-          node.freqMhz = nextFreq;
+          node.freqMhz = Number(nextFreq);
           syncOokReceivers(prev, us);
-          syncOokReceivers(nextFreq, us);
+          syncOokReceivers(node.freqMhz, us);
         },
         detach() {
           node.carrier = 0;
           ookTx.delete(node);
+          ookTxList = [...ookTx];
           syncOokReceivers(node.freqMhz, port.nowUs());
         },
       };
     },
     attachRx({ id = null, freqMhz = 433, isPowered = () => true, onCarrier } = {}) {
-      const node = { id, freqMhz, isPowered, onCarrier, lastLevel: 0 };
+      const node = { id, freqMhz: Number(freqMhz), isPowered, onCarrier, lastLevel: 0 };
       ookRx.add(node);
       ookRxList = [...ookRx];
       return {
-        setFreq(nextFreq) { node.freqMhz = nextFreq; },
+        setFreq(nextFreq) { node.freqMhz = Number(nextFreq); },
         reset() { node.lastLevel = 0; },
         detach() { ookRx.delete(node); ookRxList = [...ookRx]; },
       };
@@ -116,11 +122,13 @@ export function rfAir(port) {
 
   /* ---------------- 2. IR（红外载波包络 + NEC 帧） ---------------- */
   const irTx = new Set();
+  let irTxList = [];
   const irRx = new Set();
   let irRxList = [];
 
   const syncIrReceivers = (us) => {
     const snap = irRxList;
+    const txSnap = irTxList;
     for (let i = 0; i < snap.length; i++) {
       const rx = snap[i];
       if (!rx.isPowered()) {
@@ -128,9 +136,11 @@ export function rfAir(port) {
         continue;
       }
       let marking = false;
-      for (const tx of irTx) {
+      for (let j = 0; j < txSnap.length; j++) {
+        const tx = txSnap[j];
+        if (!tx.marking) continue;
         if (tx.id != null && tx.id === rx.id) continue;
-        if (tx.isPowered() && tx.marking) {
+        if (tx.isPowered()) {
           marking = true;
           break;
         }
@@ -146,6 +156,7 @@ export function rfAir(port) {
     attachTx({ id = null, isPowered = () => true } = {}) {
       const node = { id, isPowered, marking: false };
       irTx.add(node);
+      irTxList = [...irTx];
       return {
         setMark(active, us = port.nowUs()) {
           const next = Boolean(active);
@@ -157,15 +168,17 @@ export function rfAir(port) {
           if (!node.isPowered()) return 0;
           const snapshot = { ...frame };
           let count = 0;
-          for (const rx of irRx) {
+          const snap = irRxList;
+          for (let i = 0; i < snap.length; i++) {
+            const rx = snap[i];
             if (node.id != null && rx.id === node.id) continue;
             if (rx.isPowered() && rx.onFrame) count++;
           }
           if (count > 0) {
             post(() => {
-              const snap = irRxList;
-              for (let i = 0; i < snap.length; i++) {
-                const rx = snap[i];
+              const cur = irRxList;
+              for (let i = 0; i < cur.length; i++) {
+                const rx = cur[i];
                 if (node.id != null && rx.id === node.id) continue;
                 if (!rx.isPowered() || !rx.onFrame) continue;
                 rx.onFrame({ ...snapshot });
@@ -177,6 +190,7 @@ export function rfAir(port) {
         detach() {
           node.marking = false;
           irTx.delete(node);
+          irTxList = [...irTx];
           syncIrReceivers(port.nowUs());
         },
       };

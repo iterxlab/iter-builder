@@ -35,6 +35,9 @@ function lastOf(meter, clockedUs, clockEndUs) {
 }
 
 function pinUnit(port, pin, timing, publishing, onEvent) {
+  const rec = port.record?.(pin) ?? null;
+  const readLevel = rec ? () => rec.level : () => port.level(pin);
+  const readDriven = rec ? () => rec.out !== null : () => port.driven(pin);
   const meter = new EdgeMeter();
   const high = new DurationMeter(); const low = new DurationMeter();
   /* 引脚电平是固件真实输出（或真实输入）的结果：level 'device'，到达路径同端口 */
@@ -54,13 +57,13 @@ function pinUnit(port, pin, timing, publishing, onEvent) {
     const span = clockSpan(done, us);
     clocked.edges += span.edges; clocked.highUs += span.highUs; clocked.lowUs += span.lowUs;
     clocked.lastHighUs = span.pulseHighUs; clocked.lastLowUs = span.periodUs - span.pulseHighUs; clocked.endUs = us;
-    unit.measure(port.level(pin), us);
+    unit.measure(readLevel(), us);
   };
   unit.clocking = null;
   unit.state = () => {
     const now = port.nowUs(); const c = unit.clocking; const span = c ? clockSpan(c, now) : null;
     return {
-      level: span ? span.level : port.level(pin), driven: span ? true : port.driven(pin),
+      level: span ? span.level : readLevel(), driven: span ? true : readDriven(),
       dutyPct: c ? c.dutyPct : meter.dutyPct(now), frequencyHz: c ? c.hz : meter.frequencyHz(now),
       transitions: unit.transitions + clocked.edges + (span?.edges ?? 0),
       totalHighMs: high.totalMs(now) + usToMs(clocked.highUs + (span?.highUs ?? 0)), totalLowMs: low.totalMs(now) + usToMs(clocked.lowUs + (span?.lowUs ?? 0)),
@@ -70,10 +73,11 @@ function pinUnit(port, pin, timing, publishing, onEvent) {
   };
   unit.inst = { state: unit.state };
   let pubKind = 0; let pubA = null; let pubB = null; let pubC = null;
+  const onPublishTimer = () => { unit.armed = false; unit.publish(); };
   const arm = () => {
     if (!unit.publishing || unit.armed) return;
     unit.armed = true;
-    port.after(PIN_PUBLISH_US, () => { unit.armed = false; unit.publish(); });
+    port.after(PIN_PUBLISH_US, onPublishTimer);
   };
   unit.publish = () => {
     const now = port.nowUs();
@@ -91,9 +95,9 @@ function pinUnit(port, pin, timing, publishing, onEvent) {
       dutyPct = meter.dutyPct(now); frequencyHz = meter.frequencyHz(now);
       kind = 2; a = Math.round(dutyPct ?? -1); b = Math.round(frequencyHz);
       if (kind === pubKind && a === pubA && b === pubB) return;
-      level = port.level(pin); driven = port.driven(pin);
+      level = readLevel(); driven = readDriven();
     } else {
-      level = port.level(pin); driven = port.driven(pin);
+      level = readLevel(); driven = readDriven();
       kind = 3; a = level; b = driven;
       if (kind === pubKind && a === pubA && b === pubB) return;
       dutyPct = meter.dutyPct(now); frequencyHz = meter.frequencyHz(now);
