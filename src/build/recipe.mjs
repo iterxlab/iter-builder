@@ -87,27 +87,36 @@ export async function responseFileDigests(lines, cwd = process.cwd()) {
 }
 
 /** 多个路径 → `"a" "b"`，与 Arduino 的 {includes}/{object_files} 形状一致。 */
-export const quoteList = (items, prefix = '') => items.map((x) => `"${prefix}${x}"`).join(' ');
+export function quoteList(items, prefix = '') {
+  const len = items.length;
+  if (len === 0) return '';
+  let out = `"${prefix}${items[0]}"`;
+  for (let i = 1; i < len; i++) out += ` "${prefix}${items[i]}"`;
+  return out;
+}
 
 const hasOwn = Object.prototype.hasOwnProperty;
 
 /** 展开一条配方（vars 临时覆盖，不克隆共享属性表、也不污染它）。 */
 export function recipeCommand(props, key, vars = null) {
-  const hasVars = vars && Object.keys(vars).length > 0;
+  let hasVars = false;
+  if (vars) {
+    for (const _ in vars) {
+      if (hasOwn.call(vars, _)) { hasVars = true; break; }
+    }
+  }
   const raw = hasVars && hasOwn.call(vars, key) ? String(vars[key]) : props.get(key);
   if (raw === undefined || raw === '') {
     throw fail('RECIPE_MISSING', `platform does not define ${key}`, { exit: EXIT.ENV, fix: 'the platform is incomplete or unsupported; try another version' });
   }
-  const line = props.expand(raw, hasVars ? vars : null);
+  const v = hasVars ? vars : null;
+  const line = props.expand(raw, v);
   const argv = splitQuoted(line);
-  return { key, line, argv, ...nativeTools(props, hasVars ? vars : null) };
-}
-
-/* useNativeTools 在 Windows 构建里写的标记：builtin 据此进程内执行真 esptool、cmd /c 钩子，记忆 gen_esp32part 结果 */
-function nativeTools(props, vars) {
-  const get = (k) => (vars && hasOwn.call(vars, k) ? String(vars[k]) : props.get(k));
-  const native = { esptool: get('iterb.native.esptool'), cmd: get('iterb.native.cmd') === '1', memo: get('iterb.native.memo') };
-  return native.esptool || native.cmd || native.memo ? { native } : {};
+  /* useNativeTools 在 Windows 构建里写的标记：builtin 据此进程内执行真 esptool、cmd /c 钩子，记忆 gen_esp32part 结果 */
+  const esptool = v && hasOwn.call(v, 'iterb.native.esptool') ? String(v['iterb.native.esptool']) : props.get('iterb.native.esptool');
+  const cmdFlag = (v && hasOwn.call(v, 'iterb.native.cmd') ? String(v['iterb.native.cmd']) : props.get('iterb.native.cmd')) === '1';
+  const memo = v && hasOwn.call(v, 'iterb.native.memo') ? String(v['iterb.native.memo']) : props.get('iterb.native.memo');
+  return esptool || cmdFlag || memo ? { key, line, argv, native: { esptool, cmd: cmdFlag, memo } } : { key, line, argv };
 }
 
 /* slots：子进程并发上限（build 传进程唯一的 processJobLimit）；只在真正起子进程时占一个槽，进程结束（含超时、取消被杀）即归还。

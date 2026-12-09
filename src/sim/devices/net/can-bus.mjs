@@ -24,6 +24,7 @@ const hex = (bytes) => {
 };
 
 const ENCODE_RAW = new Uint8Array(128);
+const DECODE_RAW = new Uint8Array(128);
 
 function writeBits(out, pos, value, count) {
   for (let i = count - 1; i >= 0; i--) out[pos++] = (value >>> i) & 1;
@@ -113,26 +114,31 @@ export function encodeCanBitStream(frame, { ack = 0 } = {}) {
   const crc = computeCrc15(raw, pos);
   pos = writeBits(raw, pos, crc, 15);
 
-  const bits = [];
+  const bits = new Array(pos + 36);
+  let bi = 0;
   let stuffBits = 0;
   let run = 0;
   let last = -1;
   for (let i = 0; i < pos; i++) {
     const bit = raw[i];
-    bits.push(bit);
+    bits[bi++] = bit;
     if (bit === last) run++;
     else { run = 1; last = bit; }
     if (run === 5) {
       const stuffed = 1 - bit;
-      bits.push(stuffed);
+      bits[bi++] = stuffed;
       stuffBits++;
       last = stuffed;
       run = 1;
     }
   }
-  const ackSlotIndex = bits.length + 1;
+  const ackSlotIndex = bi + 1;
   /* 固定格式尾部（不填充）：CRC 界定符 1、ACK 槽、ACK 界定符 1、7 位 EOF */
-  bits.push(1, ack ? 1 : 0, 1, 1, 1, 1, 1, 1, 1, 1);
+  bits[bi++] = 1;
+  bits[bi++] = ack ? 1 : 0;
+  bits[bi++] = 1;
+  bits[bi++] = 1; bits[bi++] = 1; bits[bi++] = 1; bits[bi++] = 1; bits[bi++] = 1; bits[bi++] = 1; bits[bi++] = 1;
+  bits.length = bi;
   return { bits, stuffBits, crc, ackSlotIndex };
 }
 
@@ -238,10 +244,78 @@ export function createCanBitDecoder() {
 
 /** 一次性解码完整 CAN 2.0B 位串。 */
 export function decodeCanBitStream(bits) {
-  const decoder = createCanBitDecoder();
+  const raw = DECODE_RAW;
+  let rawLen = 0;
+  let totalBits = 0;
+  let stuffBits = 0;
+  let run = 0;
+  let last = -1;
+  let expectStuff = false;
+  let inTailPhase = false;
+  let expectedBodyBits = -1;
+  let id = 0; let ext = false; let rtr = false; let dlc = 0; let dataOffset = 0; let dataLen = 0;
+  let tailLen = 0;
+  let ackBit = 1;
+  let pendingTailAfterStuff = false;
+
   for (let i = 0; i < bits.length; i++) {
-    const res = decoder.feed(bits[i]);
-    if (res) return res;
+    const bit = bits[i] ? 1 : 0;
+    totalBits++;
+    if (!inTailPhase) {
+      if (totalBits === 1 && bit !== 0) return { ok: false, error: 'sof' };
+      if (expectStuff) {
+        if (bit === last) return { ok: false, error: 'stuff' };
+        stuffBits++;
+        expectStuff = false;
+        last = bit;
+        run = 1;
+        if (pendingTailAfterStuff) {
+          pendingTailAfterStuff = false;
+          inTailPhase = true;
+        }
+        continue;
+      }
+      raw[rawLen++] = bit;
+      if (bit === last) run++;
+      else { run = 1; last = bit; }
+      if (run === 5) expectStuff = true;
+      if (expectedBodyBits < 0 && rawLen >= 19) {
+        ext = raw[13] === 1;
+        if (!ext) {
+          id = readBitsValue(raw, 1, 11);
+          rtr = raw[12] === 1;
+          dlc = readBitsValue(raw, 15, 4);
+          dataLen = rtr ? 0 : Math.min(dlc, 8);
+          dataOffset = 19;
+          expectedBodyBits = 19 + dataLen * 8 + 15;
+        } else if (rawLen >= 39) {
+          id = (readBitsValue(raw, 1, 11) << 18) | readBitsValue(raw, 14, 18);
+          rtr = raw[32] === 1;
+          dlc = readBitsValue(raw, 35, 4);
+          dataLen = rtr ? 0 : Math.min(dlc, 8);
+          dataOffset = 39;
+          expectedBodyBits = 39 + dataLen * 8 + 15;
+        }
+      }
+      if (expectedBodyBits >= 0 && rawLen === expectedBodyBits) {
+        const crcOffset = expectedBodyBits - 15;
+        const expectedCrc = computeCrc15(raw, crcOffset);
+        const gotCrc = readBitsValue(raw, crcOffset, 15);
+        if (gotCrc !== expectedCrc) return { ok: false, error: 'crc', expectedCrc, gotCrc };
+        if (expectStuff) pendingTailAfterStuff = true;
+        else inTailPhase = true;
+      }
+      continue;
+    }
+    tailLen++;
+    if (tailLen === 2) ackBit = bit;
+    if (tailLen === 1 && bit !== 1) return { ok: false, error: 'delimiter' };
+    if (tailLen === 3 && bit !== 1) return { ok: false, error: 'delimiter' };
+    if (tailLen >= 4 && bit !== 1) return { ok: false, error: 'eof' };
+    if (tailLen < 10) continue;
+    const data = new Array(dataLen);
+    for (let j = 0; j < dataLen; j++) data[j] = readBitsValue(raw, dataOffset + j * 8, 8);
+    return { ok: true, frame: { id, ext, rtr, dlc, data, bitrate: null }, acked: ackBit === 0, stuffBits, totalBits };
   }
   return { ok: false, error: 'length' };
 }

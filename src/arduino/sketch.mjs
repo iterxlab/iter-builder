@@ -195,9 +195,12 @@ export function generatePrototypes(code) {
         let ws = stmt;
         while (ws < i && clean.charCodeAt(ws) <= 32) ws++;
         if (ws < i) {
-          const head = clean.slice(ws, i).trimEnd().replace(/\s+/g, ' ');
-          const m = SIG.exec(head);
-          if (m && !NOT_FUNC.test(head) && !m[1].includes('::') && !m[3].includes('=')) defs.push({ head, name: m[2], offset: ws });
+          const open = clean.indexOf('(', ws);
+          if (open > ws && open < i && clean.lastIndexOf(')', i - 1) > open) {
+            const head = clean.slice(ws, i).trimEnd().replace(/\s+/g, ' ');
+            const m = SIG.exec(head);
+            if (m && !NOT_FUNC.test(head) && !m[1].includes('::') && !m[3].includes('=')) defs.push({ head, name: m[2], offset: ws });
+          }
         }
       }
       depth++;
@@ -208,8 +211,11 @@ export function generatePrototypes(code) {
       let ws = stmt;
       while (ws < i && clean.charCodeAt(ws) <= 32) ws++;
       if (ws < i) {
-        const decl = SIG.exec(clean.slice(ws, i).trimEnd().replace(/\s+/g, ' '));
-        if (decl) declared.add(decl[2]);
+        const open = clean.indexOf('(', ws);
+        if (open > ws && open < i && clean.lastIndexOf(')', i - 1) > open) {
+          const decl = SIG.exec(clean.slice(ws, i).trimEnd().replace(/\s+/g, ' '));
+          if (decl) declared.add(decl[2]);
+        }
       }
       stmt = i + 1;
     }
