@@ -29,13 +29,28 @@ const ENCODINGS = ['gb2312', 'gbk', 'big5', 'utf-16be'];
 const DEFAULTS = { volume: 10, music: 4, speed: 4 };
 const TAGS = { v: ['volume', 16], m: ['music', 16], t: ['speed', 5] };
 
-const xor = (bytes) => bytes.reduce((a, b) => a ^ b, 0);
+const DECODERS = Object.create(null);
+const decodeText = (encoding, bytes) => (DECODERS[encoding] ??= new TextDecoder(encoding)).decode(bytes);
+const xorRange = (bytes, end) => {
+  let acc = 0;
+  for (let i = 0; i < end; i++) acc ^= bytes[i];
+  return acc;
+};
 /** 一帧：FD LenH LenL CMD PARAM 文本… XOR（PARAM 为 null 时没有参数字节，如 02/03/04/21/88）。 */
 export function synFrame(command, param = null, bytes = []) {
-  const body = [command, ...(param === null ? [] : [param]), ...bytes];
-  const length = body.length + 1;
-  const head = [START, length >> 8, length & 0xff, ...body];
-  return [...head, xor(head)];
+  const hasParam = param !== null;
+  const n = bytes.length;
+  const length = 2 + (hasParam ? 1 : 0) + n;
+  const out = new Array(3 + length);
+  let pos = 0;
+  out[pos++] = START;
+  out[pos++] = length >> 8;
+  out[pos++] = length & 0xff;
+  out[pos++] = command;
+  if (hasParam) out[pos++] = param;
+  for (let i = 0; i < n; i++) out[pos++] = bytes[i];
+  out[pos] = xorRange(out, pos);
+  return out;
 }
 
 const SPEECH = { charMs: int(1, 10_000, 250) };
@@ -77,7 +92,8 @@ export const syn6288 = {
     /* 对命令帧的回传；0x31 的新波特率在 0x41 发完之后生效 */
     const send = (byte) => { const rate = nextBaud; nextBaud = null; wire.afterSent([byte], rate === null ? null : () => { baud = rate; wire.setBaud(rate); io.mark(); }); };
 
-    const busyPin = () => { if (io.has('busy')) io.drive('busy', status === 'speaking' ? 1 : 0); };
+    const hasBusy = io.has('busy');
+    const busyPin = () => { if (hasBusy) io.drive('busy', status === 'speaking' ? 1 : 0); };
     const setStatus = (next) => { status = next; busyPin(); io.mark(); };
     const finish = () => { endCancel = null; remainingUs = 0; setStatus('idle'); wire([REPLY.idle]); io.emit('spoken', { text }); };
     const runClock = () => { startedUs = io.nowUs(); endCancel = later(remainingUs, finish); };
@@ -97,7 +113,7 @@ export const syn6288 = {
       encoding = ENCODINGS[param & 0x07];
       if (!encoding) { unmodeled++; io.emit('unmodeled', { reason: 'text encoding code not in the datasheet', command: CMD.speak, param }); return false; }
       backgroundMusic = param >> 3;
-      text = new TextDecoder(encoding).decode(Uint8Array.from(bytes)).replace(/\0+$/, '');
+      text = decodeText(encoding, bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes)).replace(/\0+$/, '');
       spoken = text.replace(/\[[^\]]*\]/g, '');
       applyTags(text);
       utterances++; texts = [...texts, text].slice(-20);
@@ -147,7 +163,7 @@ export const syn6288 = {
       if (length < 2 || textLength > MAX_TEXT) { const frame = rx; rx = []; bad(frame); return; }
       if (rx.length < 3 + length) return;
       const frame = rx; rx = [];
-      if (xor(frame.slice(0, -1)) !== frame.at(-1)) { bad(frame); return; }
+      if (xorRange(frame, frame.length - 1) !== frame[frame.length - 1]) { bad(frame); return; }
       execute(frame);
     };
 
@@ -157,14 +173,15 @@ export const syn6288 = {
     };
     boot();
 
+    const pubState = () => ({ status, text, spoken, volume: tone.volume, speed: tone.speed, utterances });
     const state = () => ({
       ...speech, status, text, spoken, encoding, backgroundMusic, volume: tone.volume, music: tone.music, speed: tone.speed, baud,
       utterances, frames, badFrames, unmodeled, texts,
     });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
-      power(on) { for (const cancel of [...timers]) cancel(); wire.cancel(); endCancel = null; if (on) boot(); else if (io.has('busy')) io.drive('busy', null); io.mark(); },
+      publish: publisher(OUTPUTS, pubState),
+      power(on) { for (const cancel of [...timers]) cancel(); wire.cancel(); endCancel = null; if (on) boot(); else if (hasBusy) io.drive('busy', null); io.mark(); },
       actions: { set(args) { if (args.charMs !== undefined) speech.charMs = args.charMs; io.mark(); } },
     };
   },

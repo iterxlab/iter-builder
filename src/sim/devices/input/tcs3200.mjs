@@ -24,9 +24,9 @@ const MODELS = {
 };
 const FULL_SCALE_HZ = 600_000;
 const DARK_HZ = 2;
-/* 选择线电平 → 选项；键是两只脚的 H/L */
-const SCALING = { LL: 0, LH: 0.02, HL: 0.2, HH: 1 };
-const PHOTODIODE = { LL: 'red', LH: 'blue', HL: 'clear', HH: 'green' };
+/* 选择线电平 → 选项；下标为 (highBit << 1) | lowBit */
+const SCALING_BY_BITS = [0, 0.02, 0.2, 1];
+const PHOTODIODE_BY_BITS = ['red', 'blue', 'clear', 'green'];
 const CHANNELS = ['red', 'green', 'blue', 'clear'];
 const SELECT_PINS = ['s0', 's1', 's2', 's3', 'oe'];
 const RESTART_US = 1;
@@ -58,9 +58,12 @@ export const tcs3200 = {
     let hz = 0; let half = 0; let t0 = 0; let k = 0; let level = 1; let edges = 0; let timer = null;
     let driven; /* 本器件此刻对 OUT 的驱动：0/1/null（高阻），undefined = 还没驱动过 */
 
-    const line = (key) => (io.has(key) && io.level(key) === 1 ? 'H' : 'L');
-    const config = () => ({ scaling: SCALING[line('s0') + line('s1')], photodiode: PHOTODIODE[line('s2') + line('s3')], enabled: line('oe') === 'L' });
-    const frequency = ({ scaling, photodiode }) => scaling * Math.min(FULL_SCALE_HZ, DARK_HZ + chip.responsivity * light[photodiode]);
+    const hasS0 = io.has('s0'); const hasS1 = io.has('s1');
+    const hasS2 = io.has('s2'); const hasS3 = io.has('s3'); const hasOe = io.has('oe');
+    const getScaling = () => SCALING_BY_BITS[((hasS0 && io.level('s0') === 1) ? 2 : 0) | ((hasS1 && io.level('s1') === 1) ? 1 : 0)];
+    const getPhotodiode = () => PHOTODIODE_BY_BITS[((hasS2 && io.level('s2') === 1) ? 2 : 0) | ((hasS3 && io.level('s3') === 1) ? 1 : 0)];
+    const isEnabled = () => !(hasOe && io.level('oe') === 1);
+    const frequency = (scaling, photodiode) => scaling * Math.min(FULL_SCALE_HZ, DARK_HZ + chip.responsivity * light[photodiode]);
     const out = (v) => { if (v !== driven) { driven = v; io.drive('out', v); } };
     const clear = () => { timer?.(); timer = null; };
     const cancel = () => { clear(); started = false; };
@@ -72,7 +75,7 @@ export const tcs3200 = {
       timer = io.after(Math.max(0, t0 + (k + 1) * half - io.nowUs()), toggle);
     };
     const begin = () => {
-      hz = frequency(config()); half = 500_000 / hz; t0 = io.nowUs(); k = 0; level = 1; started = true;
+      hz = frequency(getScaling(), getPhotodiode()); half = 500_000 / hz; t0 = io.nowUs(); k = 0; level = 1; started = true;
       out(1);
       timer = io.after(half, toggle);
       io.mark();
@@ -95,9 +98,9 @@ export const tcs3200 = {
     };
     /* 任一选择线跳变：计数器清零，1 µs 后（刚从掉电醒来则 100 µs 后）开始新周期 */
     const reprogram = () => {
-      const c = config();
-      if (c.scaling === 0) asleep = true; else if (asleep) { asleep = false; wokeAt = io.nowUs(); }
-      if (!c.enabled) return stop(null, OE_US);
+      const scaling = getScaling();
+      if (scaling === 0) asleep = true; else if (asleep) { asleep = false; wokeAt = io.nowUs(); }
+      if (!isEnabled()) return stop(null, OE_US);
       if (asleep) return stop(chip.downLevel, 0);
       cancel();
       timer = io.after(Math.max(RESTART_US, wokeAt + WAKE_US - io.nowUs()), begin);
@@ -115,20 +118,18 @@ export const tcs3200 = {
     for (const key of SELECT_PINS) if (io.has(key)) io.onPin(key, reprogram);
     powerUp();
 
-    const state = () => {
-      const c = config();
-      return { ...light, photodiode: c.photodiode, scalingPct: c.scaling * 100, enabled: c.enabled, poweredDown: asleep, hz: started ? +hz.toFixed(3) : 0, edges };
-    };
+    const pubState = () => ({ photodiode: getPhotodiode(), scalingPct: getScaling() * 100, enabled: isEnabled(), hz: started ? +hz.toFixed(3) : 0 });
+    const state = () => ({ ...light, ...pubState(), poweredDown: asleep, edges });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       /* 断电时世界层已释放 OUT */
       power: (on) => { cancel(); hz = 0; driven = null; if (on) powerUp(); },
       actions: {
         set: (a) => {
           const next = Object.fromEntries(CHANNELS.filter((c) => a[c] !== undefined).map((c) => [c, irradiance(c, a[c])]));
           Object.assign(light, next);
-          const f = frequency(config());
+          const f = frequency(getScaling(), getPhotodiode());
           if (started && f !== hz) retime(f);
         },
       },

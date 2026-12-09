@@ -59,7 +59,7 @@ export const DFPLAYER = Object.freeze({
 const C = DFPLAYER.cmd;
 const E = DFPLAYER.error;
 
-const checksum = (bytes) => (-bytes.reduce((sum, b) => sum + b, 0)) & 0xffff;
+const checksum6 = (f) => (-(f[1] + f[2] + f[3] + f[4] + f[5] + f[6])) & 0xffff;
 
 /** 不带校验和的 8 字节帧：7E FF 06 CMD FB DH DL EF（YX5300 兼容模式）。 */
 export function shortFrame(command, param = 0, feedback = 0) {
@@ -68,9 +68,10 @@ export function shortFrame(command, param = 0, feedback = 0) {
 
 /** 一帧 10 字节：7E FF 06 CMD FB DH DL CKH CKL EF。 */
 export function dfplayerFrame(command, param = 0, feedback = 0) {
-  const body = [FRAME.version, FRAME.length, command, feedback, (param >> 8) & 0xff, param & 0xff];
-  const sum = checksum(body);
-  return [FRAME.start, ...body, sum >> 8, sum & 0xff, FRAME.end];
+  const dh = (param >> 8) & 0xff;
+  const dl = param & 0xff;
+  const sum = (-(FRAME.version + FRAME.length + command + feedback + dh + dl)) & 0xffff;
+  return [FRAME.start, FRAME.version, FRAME.length, command, feedback, dh, dl, sum >> 8, sum & 0xff, FRAME.end];
 }
 
 const CARD = { tracks: int(0, 2999, 10), trackMs: int(1, 3_600_000, 3000) };
@@ -141,7 +142,9 @@ const serialPlayer = (type) => { const model = MODELS[type]; const FOLDER_COMMAN
     const notify = (command, param = 0) => wire(dfplayerFrame(command, param, 0));
     const fail = (code) => { errors++; io.emit('error', { code }); send(C.error, code); };
 
-    const busyPin = () => { if (io.has('busy')) io.drive('busy', status === 'playing' ? 0 : 1); };
+    const hasBusy = io.has('busy');
+    const minFrame = model.shortFrames ? SHORT_SIZE : FRAME.size;
+    const busyPin = () => { if (hasBusy) io.drive('busy', status === 'playing' ? 0 : 1); };
     const setStatus = (next) => { status = next; busyPin(); io.mark(); };
 
     /* 播放进度：剩余时长随暂停冻结，继续时从剩余处接着走 */
@@ -254,40 +257,51 @@ const serialPlayer = (type) => { const model = MODELS[type]; const FOLDER_COMMAN
 
     /* 帧按 7E 对齐；版本、长度、帧尾不符为 SerialWrongStack，校验不符为 CheckSumNotMatch，丢掉这个起点重新对齐 */
     const receive = (byte) => {
+      if (rx.length === 0) {
+        if (byte === FRAME.start) rx.push(byte);
+        return;
+      }
       rx.push(byte);
+      if (rx.length < minFrame) return;
       for (;;) {
-        const at = rx.indexOf(FRAME.start);
-        if (at < 0) { rx = []; return; }
-        rx = rx.slice(at);
+        const at = rx[0] === FRAME.start ? 0 : rx.indexOf(FRAME.start);
+        if (at < 0) { rx.length = 0; return; }
+        if (at > 0) rx = rx.slice(at);
         /* YX5300 兼容模式：第 8 个字节是帧尾就是不带校验和的 8 字节帧（带校验和时这里是 0xFA..0xFE 的校验和高字节） */
         if (model.shortFrames && rx.length >= SHORT_SIZE && rx[SHORT_SIZE - 1] === FRAME.end && rx[1] === FRAME.version && rx[2] === FRAME.length) {
-          const frame = rx.slice(0, SHORT_SIZE); rx = rx.slice(SHORT_SIZE);
-          execute(frame[3], frame[4] === 1, (frame[5] << 8) | frame[6]);
+          const cmd = rx[3]; const fb = rx[4] === 1; const param = (rx[5] << 8) | rx[6];
+          rx = rx.length === SHORT_SIZE ? [] : rx.slice(SHORT_SIZE);
+          execute(cmd, fb, param);
+          if (rx.length < minFrame) return;
           continue;
         }
         if (rx.length < FRAME.size) return;
-        const frame = rx.slice(0, FRAME.size);
-        if (frame[1] !== FRAME.version || frame[2] !== FRAME.length || frame[9] !== FRAME.end) {
+        if (rx[1] !== FRAME.version || rx[2] !== FRAME.length || rx[9] !== FRAME.end) {
           badFrames++; rx = rx.slice(1); fail(E.wrongStack); continue;
         }
-        if (checksum(frame.slice(1, 7)) !== ((frame[7] << 8) | frame[8])) {
-          badFrames++; rx = rx.slice(FRAME.size); fail(E.checksum); continue;
+        if (checksum6(rx) !== ((rx[7] << 8) | rx[8])) {
+          badFrames++; rx = rx.length === FRAME.size ? [] : rx.slice(FRAME.size); fail(E.checksum);
+          if (rx.length < minFrame) return;
+          continue;
         }
-        rx = rx.slice(FRAME.size);
-        execute(frame[3], frame[4] === 1, (frame[5] << 8) | frame[6]);
+        const cmd = rx[3]; const fb = rx[4] === 1; const param = (rx[5] << 8) | rx[6];
+        rx = rx.length === FRAME.size ? [] : rx.slice(FRAME.size);
+        execute(cmd, fb, param);
+        if (rx.length < minFrame) return;
       }
     };
 
     boot();
 
+    const pubState = () => ({ status, track, volume, finished });
     const state = () => ({
       ...card, initializing, playing: status === 'playing', paused: status === 'paused', sleeping, status, track, volume, eq,
       loopAll, singleLoop, dacEnabled, finished, commands, acks, errors, badFrames, unmodeled,
     });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
-      power(on) { cancelAll(); rx = []; status = 'stopped'; if (on) boot(); else if (io.has('busy')) io.drive('busy', null); },
+      publish: publisher(OUTPUTS, pubState),
+      power(on) { cancelAll(); rx = []; status = 'stopped'; if (on) boot(); else if (hasBusy) io.drive('busy', null); },
       actions: { set(args) {
         for (const key of Object.keys(CARD)) if (args[key] !== undefined) card[key] = args[key];
         io.mark();

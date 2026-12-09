@@ -53,6 +53,7 @@ const roundHz = (hz) => (hz > 0 ? +hz.toFixed(6) : 0);
 
 function createSquareWave(io, pin) {
   let hz = 0;
+  let roundedHz = 0;
   let half = 0;
   let t0 = 0;
   let k = 0;
@@ -80,6 +81,7 @@ function createSquareWave(io, pin) {
   const stop = () => {
     cancelTimer();
     hz = 0;
+    roundedHz = 0;
     half = 0;
     level = 0;
     drive(0);
@@ -89,6 +91,7 @@ function createSquareWave(io, pin) {
     cancelTimer();
     if (!(nextHz > 0)) { stop(); return; }
     hz = nextHz;
+    roundedHz = roundHz(nextHz);
     half = 500_000 / nextHz;
     t0 = io.nowUs();
     k = 0;
@@ -106,6 +109,7 @@ function createSquareWave(io, pin) {
     const now = io.nowUs();
     const done = Math.min(1, Math.max(0, (now - (t0 + k * half)) / half));
     hz = nextHz;
+    roundedHz = roundHz(nextHz);
     half = 500_000 / nextHz;
     const due = now + (1 - done) * half;
     t0 = due - (k + 1) * half;
@@ -116,6 +120,7 @@ function createSquareWave(io, pin) {
   const powerOff = () => {
     cancelTimer();
     hz = 0;
+    roundedHz = 0;
     half = 0;
     level = 0;
     driven = null;
@@ -124,7 +129,7 @@ function createSquareWave(io, pin) {
   return {
     update,
     powerOff,
-    hz: () => roundHz(hz),
+    hz: () => roundedHz,
     edges: () => edges,
   };
 }
@@ -188,13 +193,16 @@ export const hlw8012 = {
 
     syncWaves(true);
 
-    const state = () => ({
+    const pubState = () => ({
       cf1Mode: cf1Mode(),
       cfHz: cfWave.hz(),
       cf1Hz: cf1Wave.hz(),
       voltage: q.voltage,
       current: q.current,
       activePower: q.activePower,
+    });
+    const state = () => ({
+      ...pubState(),
       chip: chipKey,
       currentResistor,
       voltageUpstream,
@@ -205,7 +213,7 @@ export const hlw8012 = {
 
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(on) {
         if (!on) {
           cfWave.powerOff();
