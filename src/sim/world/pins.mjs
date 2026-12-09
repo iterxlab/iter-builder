@@ -12,13 +12,7 @@ import { EdgeMeter } from './frame.mjs';
 import { VIRTUAL_NET } from './port.mjs';
 
 export const PIN_PUBLISH_US = 33_000;
-
-/* 发布去重的键：比发布间隔还快的周期信号（PWM）看的是占空比与频率，逐个电平没有意义；慢信号（Blink）看电平本身 */
-function publishKey(s, meter, nowUs) {
-  if (s.peripheralClock) return `clock|${s.peripheralClock}|${s.dutyPct}|${s.frequencyHz}`;
-  if (meter.active(nowUs) && meter.periodUs < PIN_PUBLISH_US) return `pwm|${Math.round(s.dutyPct ?? -1)}|${Math.round(s.frequencyHz)}`;
-  return `${s.level}|${s.driven}`;
-}
+const usToMs = (us) => us / 1000;
 
 /* 以下路径相对于 pinUnit.state；精确时长仅可用受控时钟作证。 */
 export const PIN_OBSERVATIONS = [
@@ -65,29 +59,47 @@ function pinUnit(port, pin, timing, publishing, onEvent) {
   unit.clocking = null;
   unit.state = () => {
     const now = port.nowUs(); const c = unit.clocking; const span = c ? clockSpan(c, now) : null;
-    const ms = (us) => us / 1000;
     return {
       level: span ? span.level : port.level(pin), driven: span ? true : port.driven(pin),
       dutyPct: c ? c.dutyPct : meter.dutyPct(now), frequencyHz: c ? c.hz : meter.frequencyHz(now),
       transitions: unit.transitions + clocked.edges + (span?.edges ?? 0),
-      totalHighMs: high.totalMs(now) + ms(clocked.highUs + (span?.highUs ?? 0)), totalLowMs: low.totalMs(now) + ms(clocked.lowUs + (span?.lowUs ?? 0)),
-      lastHighMs: span ? ms(span.pulseHighUs) : lastOf(high, clocked.lastHighUs, clocked.endUs), lastLowMs: span ? ms(span.periodUs - span.pulseHighUs) : lastOf(low, clocked.lastLowUs, clocked.endUs),
+      totalHighMs: high.totalMs(now) + usToMs(clocked.highUs + (span?.highUs ?? 0)), totalLowMs: low.totalMs(now) + usToMs(clocked.lowUs + (span?.lowUs ?? 0)),
+      lastHighMs: span ? usToMs(span.pulseHighUs) : lastOf(high, clocked.lastHighUs, clocked.endUs), lastLowMs: span ? usToMs(span.periodUs - span.pulseHighUs) : lastOf(low, clocked.lastLowUs, clocked.endUs),
       timing, peripheralClock: c ? c.source : null,
     };
   };
   unit.inst = { state: unit.state };
+  let pubKind = 0; let pubA = null; let pubB = null; let pubC = null;
   const arm = () => {
     if (!unit.publishing || unit.armed) return;
     unit.armed = true;
     port.after(PIN_PUBLISH_US, () => { unit.armed = false; unit.publish(); });
   };
   unit.publish = () => {
-    const s = unit.state(); const key = publishKey(s, meter, port.nowUs());
+    const now = port.nowUs();
+    const active = meter.active(now);
     /* 周期信号还在跑：它停下来不会再有边沿，只能靠时间发现，所以继续按发布节奏回看，直到它静止 */
-    if (meter.active(port.nowUs())) arm();
-    if (key === unit.published) return;
-    unit.published = key;
-    onEvent?.({ us: Math.round(port.nowUs()), device: null, kind: 'pin', data: { pin, level: s.level, driven: s.driven, dutyPct: s.dutyPct, frequencyHz: s.frequencyHz } });
+    if (active) arm();
+    const c = unit.clocking;
+    let kind; let a; let b; let d = 0;
+    let level; let driven; let dutyPct; let frequencyHz;
+    if (c) {
+      kind = 1; a = c.source; b = c.dutyPct; d = c.hz;
+      if (kind === pubKind && a === pubA && b === pubB && d === pubC) return;
+      level = clockSpan(c, now).level; driven = true; dutyPct = c.dutyPct; frequencyHz = c.hz;
+    } else if (active && meter.periodUs < PIN_PUBLISH_US) {
+      dutyPct = meter.dutyPct(now); frequencyHz = meter.frequencyHz(now);
+      kind = 2; a = Math.round(dutyPct ?? -1); b = Math.round(frequencyHz);
+      if (kind === pubKind && a === pubA && b === pubB) return;
+      level = port.level(pin); driven = port.driven(pin);
+    } else {
+      level = port.level(pin); driven = port.driven(pin);
+      kind = 3; a = level; b = driven;
+      if (kind === pubKind && a === pubA && b === pubB) return;
+      dutyPct = meter.dutyPct(now); frequencyHz = meter.frequencyHz(now);
+    }
+    pubKind = kind; pubA = a; pubB = b; pubC = d;
+    onEvent?.({ us: Math.round(now), device: null, kind: 'pin', data: { pin, level, driven, dutyPct, frequencyHz } });
   };
   unit.measure = (level, us) => { high.set(level === 1, us); low.set(level === 0, us); };
   unit.edge = (level, us) => { unit.measure(level, us); meter.edge(level, us); unit.transitions++; arm(); };

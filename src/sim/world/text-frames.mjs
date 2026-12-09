@@ -11,6 +11,7 @@ const TEXT_LIBS = ['adafruit-gfx', 'u8g2', 'tft-espi'];
 const TFT_ANCHORS = ['top-left', 'baseline'];
 const U8G2_ANCHORS = ['baseline', 'top', 'bottom', 'center'];
 const U8G2_KINDS = { 0: 'glyph', 1: 'latin1', 2: 'utf8' };
+const CHAR_LUT = Array.from({ length: 256 }, (_, i) => String.fromCharCode(i));
 
 export function textFrameOps(port) {
   /* 文字：括号结束时，括号里收到总线流量的设备就是这块绘图面的屏 */
@@ -19,28 +20,39 @@ export function textFrameOps(port) {
   const gfxChar = (p) => {
     const key = p.readUInt32LE(0); const ch = p[4];
     closeBracket(key, 'adafruit-gfx');
-    const x0 = p.readInt16LE(5); const y0 = p.readInt16LE(7); const x1 = p.readInt16LE(9); const y1 = p.readInt16LE(11);
-    const [sx, sy, lineHeight, custom] = [p[13], p[14], p[15], p[16]]; const color = p.readUInt16LE(17);
     if (ch === 0x0a) return port.text.newline(key, 'adafruit-gfx');
+    const x0 = p.readInt16LE(5); const y0 = p.readInt16LE(7); const x1 = p.readInt16LE(9); const y1 = p.readInt16LE(11);
     const wrapped = y1 !== y0;
     const width = wrapped ? x1 : x1 - x0;
     if (ch === 0x0d || width <= 0) return;
+    const sx = p[13]; const sy = p[14]; const lineHeight = p[15]; const custom = p[16];
     port.text.glyph(key, 'adafruit-gfx', {
-      text: String.fromCharCode(ch), x: wrapped ? 0 : x0, y: wrapped ? y1 : y0, width, height: lineHeight * sy, scale: [sx, sy], anchor: custom ? 'baseline' : 'top-left', color,
+      text: CHAR_LUT[ch], x: wrapped ? 0 : x0, y: wrapped ? y1 : y0, width, height: lineHeight * sy, scale: [sx, sy], anchor: custom ? 'baseline' : 'top-left', color: p.readUInt16LE(17),
     });
   };
   /* U8g2：字形（print 与 drawGlyph）逐个拼接，DrawStr / DrawUTF8 一次一串；坐标是库的参考点，锚点随 SetFontPos* */
   const u8g2Text = (p) => {
     const key = p.readUInt32LE(0); const kind = U8G2_KINDS[p[4]]; const scale = p[5];
     closeBracket(key, 'u8g2');
+    const dir = p[16];
+    if (kind === 'glyph') {
+      const g = {
+        text: String.fromCodePoint(p.readUInt16LE(18)),
+        x: p.readInt16LE(6), y: p.readInt16LE(8), width: p.readUInt16LE(10), height: p[12] * scale, scale: [scale, scale],
+        anchor: U8G2_ANCHORS[p[15]] ?? 'baseline', ascent: p.readInt8(13) * scale, color: p[17],
+      };
+      if (dir) g.dir = dir;
+      return port.text.glyph(key, 'u8g2', g);
+    }
+    const text = p.toString(kind === 'utf8' ? 'utf8' : 'latin1', 18);
+    if (!text) return;
     const g = {
+      text,
       x: p.readInt16LE(6), y: p.readInt16LE(8), width: p.readUInt16LE(10), height: p[12] * scale, scale: [scale, scale],
-      anchor: U8G2_ANCHORS[p[15]] ?? 'baseline', ascent: p.readInt8(13) * scale, ...(p[16] ? { dir: p[16] } : {}), color: p[17],
+      anchor: U8G2_ANCHORS[p[15]] ?? 'baseline', ascent: p.readInt8(13) * scale, color: p[17],
     };
-    const data = p.subarray(18);
-    if (kind === 'glyph') return port.text.glyph(key, 'u8g2', { text: String.fromCodePoint(data.readUInt16LE(0)), ...g });
-    const text = data.toString(kind === 'utf8' ? 'utf8' : 'latin1');
-    if (text) port.text.string(key, 'u8g2', { text, ...g });
+    if (dir) g.dir = dir;
+    port.text.string(key, 'u8g2', g);
   };
   /* TFT_eSPI：替身在库的画字虚函数执行后给出一个字（码点、屏幕坐标、宽高、倍数、锚点、颜色），宽高已按字体算好 */
   const tftChar = (p) => {

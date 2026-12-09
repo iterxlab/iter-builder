@@ -15,8 +15,7 @@ const sameOokBand = (a, b) => Math.abs(Number(a) - Number(b)) <= OOK_BAND_TOLERA
 const airs = new WeakMap();
 
 function cloneBytes(bytes) {
-  if (bytes instanceof Uint8Array) return Uint8Array.from(bytes);
-  if (Array.isArray(bytes) || Buffer.isBuffer(bytes)) return Uint8Array.from(bytes);
+  if (bytes instanceof Uint8Array || Array.isArray(bytes)) return new Uint8Array(bytes);
   return new Uint8Array(0);
 }
 
@@ -164,7 +163,9 @@ export function rfAir(port) {
           }
           if (count > 0) {
             post(() => {
-              for (const rx of [...irRx]) {
+              const snap = irRxList;
+              for (let i = 0; i < snap.length; i++) {
+                const rx = snap[i];
                 if (node.id != null && rx.id === node.id) continue;
                 if (!rx.isPowered() || !rx.onFrame) continue;
                 rx.onFrame({ ...snapshot });
@@ -195,14 +196,18 @@ export function rfAir(port) {
 
   /* ---------------- 3. nRF24L01 2.4 GHz ESB ---------------- */
   const nrfNodes = new Set();
+  let nrfList = [];
 
   const nrf24 = {
     attach({ id = null, isPowered = () => true, onPacket } = {}) {
       const node = { id, isPowered, onPacket };
       nrfNodes.add(node);
+      nrfList = [...nrfNodes];
       const otherPoweredCount = () => {
         let count = 0;
-        for (const peer of nrfNodes) {
+        const snap = nrfList;
+        for (let i = 0; i < snap.length; i++) {
+          const peer = snap[i];
           if (peer === node) continue;
           if (node.id != null && peer.id === node.id) continue;
           if (peer.isPowered()) count++;
@@ -221,11 +226,13 @@ export function rfAir(port) {
           let delivered = 0;
           let acked = false;
           let ackPayload = null;
-          for (const peer of [...nrfNodes]) {
+          const snap = nrfList;
+          for (let i = 0; i < snap.length; i++) {
+            const peer = snap[i];
             if (peer === node) continue;
             if (node.id != null && peer.id === node.id) continue;
             if (!peer.isPowered() || !peer.onPacket) continue;
-            const res = peer.onPacket({ ...packet, bytes: Uint8Array.from(rawBytes) });
+            const res = peer.onPacket({ ...packet, bytes: rawBytes.slice() });
             if (res?.received) {
               delivered++;
               if (res.acked) {
@@ -236,7 +243,7 @@ export function rfAir(port) {
           }
           return { hasPeers, delivered, acked, ackPayload };
         },
-        detach() { nrfNodes.delete(node); },
+        detach() { nrfNodes.delete(node); nrfList = [...nrfNodes]; },
       };
     },
     nodeCount: () => nrfNodes.size,
@@ -244,10 +251,13 @@ export function rfAir(port) {
 
   /* ---------------- 4. LoRa 通用 Sub-GHz 信道（供 Phase 3B sx127x 挂载） ---------------- */
   const loraNodes = new Set();
+  let loraList = [];
 
   const countLoraPeers = (excludeNode, excludeId) => {
     let count = 0;
-    for (const peer of loraNodes) {
+    const snap = loraList;
+    for (let i = 0; i < snap.length; i++) {
+      const peer = snap[i];
       if (peer === excludeNode) continue;
       if (excludeId != null && peer.id === excludeId) continue;
       if (peer.isPowered()) count++;
@@ -259,11 +269,13 @@ export function rfAir(port) {
     const base = { ...packet, payload: cloneBytes(packet.payload), from: packet.from ?? excludeId ?? null };
     const targetCount = countLoraPeers(excludeNode, excludeId);
     const deliver = () => {
-      for (const peer of [...loraNodes]) {
+      const snap = loraList;
+      for (let i = 0; i < snap.length; i++) {
+        const peer = snap[i];
         if (peer === excludeNode) continue;
         if (excludeId != null && peer.id === excludeId) continue;
         if (!peer.isPowered() || !peer.onPacket) continue;
-        peer.onPacket({ ...base, payload: Uint8Array.from(base.payload) });
+        peer.onPacket({ ...base, payload: base.payload.slice() });
       }
     };
     if (delayUs > 0) port.after(delayUs, deliver);
@@ -275,12 +287,13 @@ export function rfAir(port) {
     attach(onPacket, { id = null, isPowered = () => true } = {}) {
       const node = { id, isPowered, onPacket };
       loraNodes.add(node);
+      loraList = [...loraNodes];
       return {
         send(packet, { delayUs = 0 } = {}) {
           if (!node.isPowered()) return 0;
           return dispatchLora(packet, node, node.id, delayUs);
         },
-        detach() { loraNodes.delete(node); },
+        detach() { loraNodes.delete(node); loraList = [...loraNodes]; },
         peers: () => countLoraPeers(node, node.id),
       };
     },
