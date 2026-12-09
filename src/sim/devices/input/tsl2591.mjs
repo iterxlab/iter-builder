@@ -50,16 +50,16 @@ const SPECIAL_FUNCTIONS = {
 };
 const REG = { enable: 0x00, control: 0x01, persist: 0x0c };
 /* 可读写寄存器：ENABLE、CONTROL、四组阈值、PERSIST；只读寄存器按地址查表 */
-const WRITABLE = new Set([0x00, 0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c]);
+const WRITABLE_LIST = [0x00, 0x01, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c];
+const WRITABLE_MASK = new Uint8Array(REGISTER_COUNT);
+for (const r of WRITABLE_LIST) WRITABLE_MASK[r] = 1;
 const PACKAGE_ID = 0x00;
 const DEVICE_ID = 0x50;
 /* 阈值低字节地址：[低阈值, 高阈值] */
 const THRESHOLDS = { persist: [0x04, 0x06], noPersist: [0x08, 0x0a] };
-/* 数据寄存器：低字节地址 → 通道，高字节地址 → 通道 */
-const DATA_LOW = { 0x14: 0, 0x16: 1 };
-const DATA_HIGH = { 0x15: 0, 0x17: 1 };
 /* 手册寄存器表里有定义的地址（其余是保留地址）：可写寄存器、ID 与 STATUS、数据寄存器 */
-const DEFINED = new Set([...WRITABLE, 0x11, 0x12, 0x13, ...Object.keys(DATA_LOW).map(Number), ...Object.keys(DATA_HIGH).map(Number)]);
+const DEFINED_MASK = new Uint8Array(REGISTER_COUNT);
+for (const r of [...WRITABLE_LIST, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]) DEFINED_MASK[r] = 1;
 
 /* AGAIN 位 5:4 → 图 8 典型增益比（相对低增益），按通道 [CH0, CH1] */
 const GAINS = [
@@ -92,6 +92,8 @@ export const tsl2591 = {
   },
   create(io) {
     const reference = { gain: GAINS.find((g) => g.name === io.params.refGain), steps: Number(io.params.refMs) / 100 };
+    const refScaleInv0 = 1 / (reference.gain.ratio[0] * reference.steps);
+    const refScaleInv1 = 1 / (reference.gain.ratio[1] * reference.steps);
     const light = { ch0: io.params.ch0, ch1: io.params.ch1 };
     const regs = new Uint8Array(REGISTER_COUNT);
     let status = 0; let data = [0, 0]; let shadow = [0, 0];
@@ -111,7 +113,7 @@ export const tsl2591 = {
     };
 
     const countOf = (mean, ch, again, steps) => {
-      const scale = (GAINS[again].ratio[ch] / reference.gain.ratio[ch]) * (steps / reference.steps);
+      const scale = GAINS[again].ratio[ch] * steps * (ch === 0 ? refScaleInv0 : refScaleInv1);
       const max = steps === 1 ? 36863 : 65535;
       const v = Math.floor(mean * scale + FLOOR_SLACK);
       return v < max ? v : max;
@@ -164,30 +166,28 @@ export const tsl2591 = {
       updateInt();
     };
 
-    const EFFECTS = {
-      [REG.enable]: (prev) => {
-        if (regs[REG.enable] & AEN && !(prev & AEN)) status &= ~AVALID;
-        asleep = false;
-        run(); updateInt();
-      },
-      [REG.control]: () => { if (regs[REG.control] & SRESET) reset(); },
-    };
     const writeRegister = (a, value) => {
-      if (!WRITABLE.has(a)) { if (DEFINED.has(a)) ignored++; else notModeled('reserved register', { register: a }); return; }
+      if (!WRITABLE_MASK[a]) { if (DEFINED_MASK[a]) ignored++; else notModeled('reserved register', { register: a }); return; }
       const prev = regs[a];
       regs[a] = value;
-      EFFECTS[a]?.(prev);
-    };
-    const READERS = {
-      0x11: () => PACKAGE_ID,
-      0x12: () => DEVICE_ID,
-      0x13: () => status,
+      if (a === REG.enable) {
+        if (value & AEN && !(prev & AEN)) status &= ~AVALID;
+        asleep = false;
+        run(); updateInt();
+      } else if (a === REG.control) {
+        if (value & SRESET) reset();
+      }
     };
     const readRegister = (a) => {
-      if (a in DATA_LOW) { const ch = DATA_LOW[a]; shadow[ch] = data[ch] >> 8; return data[ch] & 0xff; }
-      if (a in DATA_HIGH) return shadow[DATA_HIGH[a]];
-      if (!DEFINED.has(a)) { notModeled('reserved register', { register: a }); return 0; }
-      return READERS[a]?.() ?? regs[a];
+      if (a === 0x14) { shadow[0] = data[0] >> 8; return data[0] & 0xff; }
+      if (a === 0x15) return shadow[0];
+      if (a === 0x16) { shadow[1] = data[1] >> 8; return data[1] & 0xff; }
+      if (a === 0x17) return shadow[1];
+      if (a === 0x13) return status;
+      if (a === 0x12) return DEVICE_ID;
+      if (a === 0x11) return PACKAGE_ID;
+      if (!DEFINED_MASK[a]) { notModeled('reserved register', { register: a }); return 0; }
+      return regs[a];
     };
 
     /* 每个写事务的第一个字节是 COMMAND；返回本事务后续字节的去向 */

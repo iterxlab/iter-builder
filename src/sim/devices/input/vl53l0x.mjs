@@ -50,12 +50,20 @@ const CONFIG = new Map([
   [7, new Set([PRIVATE.nvmClock, PRIVATE.nvmPower, PRIVATE.strobe, PRIVATE.command])],
 ]);
 
+const CONFIG_MASK = new Array(8).fill(null);
+for (const [b, set] of CONFIG) {
+  const m = new Uint8Array(256);
+  for (const r of set) m[r] = 1;
+  CONFIG_MASK[b] = m;
+}
+const POPCOUNT = new Uint8Array(256);
+for (let i = 1; i < 256; i++) POPCOUNT[i] = POPCOUNT[i >> 1] + (i & 1);
+
 // Pololu 1.3.1 documents the macro-clock encodings and the scheduler overheads (µs) from ST's API.
 const OVERHEAD = { start: 1910, end: 960, msrc: 660, tcc: 590, dss: 690, pre: 660, final: 550 };
 const MAX_MACRO_COUNT = 0xffff; // The documented timeout decoder returns a 16-bit macro-clock count.
 const decodeTimeout = (word) => (word & 0xff) * 2 ** (word >> 8) + 1;
 const macroUs = (n, vcsel) => Math.round(n * Math.round(2304 * (2 * (vcsel + 1)) * 1655 / 1000) / 1000);
-const bits = (byte) => byte.toString(2).replaceAll('0', '').length;
 
 export const vl53l0x = {
   type: 'vl53l0x', needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['xshut', 'gpio1'], actions: ['set'],
@@ -67,10 +75,17 @@ export const vl53l0x = {
   ],
   create(io) {
     const scene = { ...io.params };
-    const regs = new Map([...CONFIG.keys()].map((bank) => [bank, new Uint8Array(256)]));
-    const get = (bank, reg) => regs.get(bank)[reg];
-    const put = (bank, reg, value) => { regs.get(bank)[reg] = value; };
-    const word = (reg) => get(0, reg) * 256 + get(0, reg + 1);
+    const bankRegs = new Array(8).fill(null);
+    const activeBanks = [];
+    for (const b of CONFIG.keys()) {
+      const buf = new Uint8Array(256);
+      bankRegs[b] = buf;
+      activeBanks.push(buf);
+    }
+    const bank0 = bankRegs[0];
+    const get = (b, reg) => bankRegs[b][reg];
+    const put = (b, reg, value) => { bankRegs[b][reg] = value; };
+    const word = (reg) => (bank0[reg] << 8) | bank0[reg + 1];
     const shutdownLow = () => io.has('xshut') && io.level('xshut') === 0;
     let phase = 'off'; let address = ADDRESS;
     let bank = 0; let pointer = 0; let awaitingIndex = true;
@@ -91,7 +106,7 @@ export const vl53l0x = {
     function stopNvm() { cancelNvm?.(); cancelNvm = null; nvm = 'idle'; }
     function resetVolatile(next) {
       phase = next; stopRange(); stopNvm();
-      for (const values of regs.values()) values.fill(0);
+      for (let i = 0; i < activeBanks.length; i++) activeBanks[i].fill(0);
       put(0, R.preTimeout + 1, 0x99); // DS11555 Table 5.
       VIRTUAL_NVM.available.forEach((byte, i) => put(0, R.refMap + i, byte));
       bank = 0; pointer = 0; awaitingIndex = true;
@@ -123,10 +138,11 @@ export const vl53l0x = {
     }
     function validSpads() {
       let count = 0;
-      for (const [i, available] of VIRTUAL_NVM.available.entries()) {
-        const active = get(0, R.refMap + i);
-        if (active & ~available) return false;
-        count += bits(active);
+      const avail = VIRTUAL_NVM.available;
+      for (let i = 0; i < avail.length; i++) {
+        const active = bank0[R.refMap + i];
+        if (active & ~avail[i]) return false;
+        count += POPCOUNT[active];
       }
       return count === VIRTUAL_NVM.refCount;
     }
@@ -189,7 +205,7 @@ export const vl53l0x = {
       if (sequence === REF_SEQUENCE.phase && byte === RANGE_START.single && refVhv) {
         stopRange(); schedule(io.nowUs(), REF_STAGE_US, () => { refPhase = true; }); return true;
       }
-      if (!refVhv || !refPhase || !stopRestored || ![RANGE_START.single, RANGE_START.backToBack, RANGE_START.timed].includes(byte)) return false;
+      if (!refVhv || !refPhase || !stopRestored || (byte !== RANGE_START.single && byte !== RANGE_START.backToBack && byte !== RANGE_START.timed)) return false;
       const duration = rangeBudget();
       if (duration === null) return false;
       stopRange(); mode = byte; schedule(io.nowUs(), duration, completeRange); return true;
@@ -215,7 +231,7 @@ export const vl53l0x = {
       if (bank === 1 && reg === PRIVATE.stop && privateEnabled()) return VIRTUAL_NVM.stop;
       if (bank === 7 && reg === PRIVATE.strobe) return Number(nvmEnabled() && (nvm === 'ready' || nvm === 'latched'));
       if (bank === 7 && reg === PRIVATE.reply) return nvmEnabled() && nvm === 'latched' ? VIRTUAL_NVM.aperture | VIRTUAL_NVM.refCount : 0;
-      return CONFIG.get(bank).has(reg) ? get(bank, reg) : undefined;
+      return CONFIG_MASK[bank][reg] ? bankRegs[bank][reg] : undefined;
     }
     function writeRegister(reg, byte) {
       if (bank === 0 && reg === R.reset) {
@@ -224,7 +240,7 @@ export const vl53l0x = {
         return false;
       }
       if (phase !== 'ready') return false;
-      if (reg === R.page) { if (!CONFIG.has(byte)) return false; bank = byte; return true; }
+      if (reg === R.page) { if (byte > 7 || !CONFIG_MASK[byte]) return false; bank = byte; return true; }
       if (bank === 0 && reg === R.address) {
         const next = byte & 0x7f;
         if (next < 0x03 || next > 0x77) return false;
@@ -232,14 +248,14 @@ export const vl53l0x = {
       }
       if (bank === 0 && reg === R.start) return start(byte);
       if (bank === 0 && reg === R.irqClear) { if (byte & 1) clearInterrupt(); return true; }
-      if (bank === 1 && reg === PRIVATE.stop && get(1, PRIVATE.control) === 0) {
+      if (bank === 1 && reg === PRIVATE.stop && bankRegs[1][PRIVATE.control] === 0) {
         if (byte === 0) { stopRestored = false; stopRange(); return true; }
         if (!privateEnabled() || byte !== VIRTUAL_NVM.stop) return false;
         stopRestored = true; return true;
       }
       if (bank === 7 && reg === PRIVATE.strobe) { nvmStrobe(byte); return true; }
-      if (!CONFIG.get(bank).has(reg)) return false;
-      put(bank, reg, byte);
+      if (!CONFIG_MASK[bank][reg]) return false;
+      bankRegs[bank][reg] = byte;
       if (!nvmEnabled() && nvm !== 'idle') stopNvm();
       if (bank === 0 && (reg === R.irqConfig || reg === R.irqPolarity)) updateGpio();
       return true;

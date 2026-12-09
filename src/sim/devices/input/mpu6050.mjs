@@ -43,7 +43,8 @@ const PWR_MGMT_1 = 0x6b;
 const PWR_MGMT_2 = 0x6c;
 const WHO_AM_I = 0x75;
 /* 采样网格或配置事件依赖的寄存器：写入后重算采样率 */
-const TIMING = new Set([SMPLRT_DIV, CONFIG, GYRO_CONFIG, ACCEL_CONFIG, 0x1e, PWR_MGMT_1, PWR_MGMT_2]);
+const TIMING_MASK = new Uint8Array(256);
+for (const r of [SMPLRT_DIV, CONFIG, GYRO_CONFIG, ACCEL_CONFIG, 0x1e, PWR_MGMT_1, PWR_MGMT_2]) TIMING_MASK[r] = 1;
 
 const SLEEP = 0x40;
 const CYCLE = 0x20;
@@ -117,7 +118,7 @@ function createMpuCore(io, type, baseType) {
   const scene = Object.fromEntries(Object.keys(SCENE).map((k) => [k, io.params[k]]));
   const regs = new Uint8Array(256);
   const internal = new Array(7).fill(0); let user = internal.slice();
-  let busy = false; let readData = false;
+  let busy = false; let readData = false; let sampleDirty = true;
   let run = null; let current = null; let taken = 0; let status = 0;
   let samples = 0; let reads = 0; let unmodeled = 0;
   let intActive = false; let intDriven; let intTimer = null; let pulseTimer = null;
@@ -139,8 +140,10 @@ function createMpuCore(io, type, baseType) {
     return { mode: 'normal', hz: DLPF_HZ[dlpf] / (divided ? 1 + regs[SMPLRT_DIV] : 1) };
   };
 
-  /* 一个采样时刻：只写活动的传感器；EXT_SYNC_SET 选中的字最低位换成 FSYNC（接地 = 0） */
+  /* 一个采样时刻：只写活动的传感器；EXT_SYNC_SET 选中的字最低位换成 FSYNC（接地 = 0）；物理量与配置未变时复用上次采样码 */
   const sample = () => {
+    if (!sampleDirty) return;
+    sampleDirty = false;
     const p1 = regs[PWR_MGMT_1]; const p2 = regs[PWR_MGMT_2];
     const alsb = ACCEL_LSB[(regs[ACCEL_CONFIG] >> 3) & 3];
     const glsb = GYRO_LSB[(regs[GYRO_CONFIG] >> 3) & 3];
@@ -198,7 +201,7 @@ function createMpuCore(io, type, baseType) {
     const t = timing();
     const key = { mode: t.mode, rateHz: t.hz, accelRange: ACCEL_RANGE[(regs[ACCEL_CONFIG] >> 3) & 3], gyroRange: GYRO_RANGE[(regs[GYRO_CONFIG] >> 3) & 3] };
     const restart = force || !current || key.mode !== current.mode || key.rateHz !== current.rateHz;
-    if (current && Object.keys(key).some((k) => key[k] !== current[k])) io.emit('config', key);
+    if (current && (key.mode !== current.mode || key.rateHz !== current.rateHz || key.accelRange !== current.accelRange || key.gyroRange !== current.gyroRange)) io.emit('config', key);
     if (key.mode === 'low-power' && current?.mode !== 'low-power') { unmodeled++; io.emit('unmodeled', { reason: 'low-power cycle mode (ACCEL_CYCLE / GYRO_CYCLE) is not modeled for this chip' }); }
     current = key;
     if (!restart) return;
@@ -211,7 +214,7 @@ function createMpuCore(io, type, baseType) {
   const reset = () => {
     cancel();
     regs.fill(0); regs[PWR_MGMT_1] = chip.pwrMgmt1;
-    internal.fill(0); user = internal.slice();
+    internal.fill(0); user = internal.slice(); sampleDirty = true;
     status = 0; run = null; taken = 0; intActive = false;
     retime(true); driveInt();
   };
@@ -222,9 +225,9 @@ function createMpuCore(io, type, baseType) {
     sync();
     let value = raw;
     if (reg === PWR_MGMT_1 && value & 0x80) return reset();
-    if (reg === USER_CTRL) { if (value & 1) internal.fill(0); value &= ~0x07; }
+    if (reg === USER_CTRL) { if (value & 1) { internal.fill(0); sampleDirty = true; } value &= ~0x07; }
     regs[reg] = value;
-    if (TIMING.has(reg)) retime();
+    if (TIMING_MASK[reg]) { sampleDirty = true; retime(); }
     if (reg === INT_PIN_CFG || reg === INT_ENABLE) rearmInt();
   };
   const peek = (reg) => {
@@ -280,6 +283,7 @@ function createMpuCore(io, type, baseType) {
           const next = Object.fromEntries(Object.keys(SCENE).filter((k) => a[k] !== undefined).map((k) => [k, quantity(k, a[k])]));
           sync();
           Object.assign(scene, next);
+          sampleDirty = true;
         },
       },
     },
