@@ -283,6 +283,7 @@ export const uartBridge = {
     if (m.config && io.has('m0') !== io.has('m1')) throw invalid(`device "${io.id}" (uart-bridge ${io.params.model}): wire both m0 and m1, or neither (both low = transparent)`);
     powerUp(true);
 
+    const pubState = () => ({ mode, connected, airSent: air.count, airReceived });
     const state = () => ({
       model: io.params.model, link, baud: wireBaud, mode, connected, dropped, unmodeled,
       air: { ...air.view(), sent: air.count, received: airReceived },
@@ -294,7 +295,7 @@ export const uartBridge = {
       },
       commands: [...commands],
     });
-    const status = publisher(OUTPUTS, state);
+    const status = publisher(OUTPUTS, pubState);
     return {
       state,
       /* 空中发出的字节合并发布（与 uart-peer 同一 serial 事件），bridge 事件发布模式与连接 */

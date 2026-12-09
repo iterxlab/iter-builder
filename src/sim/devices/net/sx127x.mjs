@@ -812,9 +812,24 @@ export const sx127x = {
       unmodeled,
     });
 
+    const pubState = () => ({
+      mode: MODE_NAMES[opModeCode()],
+      longRangeMode: longRangeMode(),
+      freqHz: freqHz(),
+      sf: sfValue(),
+      bwHz: bwHz(),
+      txPowerDbm: txPowerDbm(),
+      txCount,
+      rxCount,
+      irqFlags: reg[REG.IRQ_FLAGS],
+      dio0: dio0High(),
+      lastTxHex,
+      lastRxHex,
+    });
+
     return {
       state,
-      publish: publisher(LORA_OUTPUTS, state),
+      publish: publisher(LORA_OUTPUTS, pubState),
       power(on) {
         powered = on;
         if (!on) {

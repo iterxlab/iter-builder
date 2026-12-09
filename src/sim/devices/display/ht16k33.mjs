@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ../define 的 address、observe、publisher、publishes，../../world/frame 的 encodeFrame；协议依据公开数据手册：
+ * [INPUT]: 依赖 ../define 的 address、observe、publishes，../../world/frame 的 encodeFrame；协议依据公开数据手册：
  *          Holtek《HT16K33 RAM Mapping 16*8 LED Controller Driver with keyscan》Rev. 1.20（May 16, 2017）
  *          Command Summary、Power-on Reset Status、Display Data RAM、Read/Write Operations。
  * [OUTPUT]: 对外提供 ht16k33（Holtek HT16K33 16×8 I2C LED 点阵/数码管驱动）设备定义。
@@ -14,7 +14,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { encodeFrame } from '../../world/frame.mjs';
-import { address, observe, publisher, publishes } from '../define.mjs';
+import { address, observe, publishes } from '../define.mjs';
 
 const RAM_BYTES = 16;
 const WIDTH = 16;
@@ -90,6 +90,9 @@ export const ht16k33 = {
     let expectCommand = true;
     let writingRam = false;
     let cachedFrame = null;
+    let ramRev = 0;
+    let litCache = 0;
+    let litRev = -1;
 
     const resetChip = () => {
       ram.fill(0);
@@ -104,6 +107,7 @@ export const ht16k33 = {
       expectCommand = true;
       writingRam = false;
       cachedFrame = null;
+      ramRev++;
     };
 
     const currentFrame = () => {
@@ -112,9 +116,13 @@ export const ht16k33 = {
     };
 
     const litPixels = () => {
-      let count = 0;
-      for (let i = 0; i < RAM_BYTES; i++) count += popcountByte(ram[i]);
-      return count;
+      if (litRev !== ramRev) {
+        let count = 0;
+        for (let i = 0; i < RAM_BYTES; i++) count += popcountByte(ram[i]);
+        litCache = count;
+        litRev = ramRev;
+      }
+      return litCache;
     };
 
     const handleCommand = (byte) => {
@@ -163,6 +171,7 @@ export const ht16k33 = {
           if (ram[pointer] !== val) {
             ram[pointer] = val;
             cachedFrame = null;
+            ramRev++;
           }
           pointer = (pointer + 1) & 0x0f;
           writes++;
@@ -211,9 +220,24 @@ export const ht16k33 = {
       };
     };
 
+    let hasPublished = false; let pubOsc = false; let pubDisp = false; let pubBlink = -1; let pubBright = -1; let pubRamRev = -1; let pubSha = '';
+
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish() {
+        if (hasPublished && oscillatorOn === pubOsc && displayOn === pubDisp && blinkHz === pubBlink && brightness === pubBright && ramRev === pubRamRev) return null;
+        cachedFrame ??= encodeRamFrame(ram);
+        const sha = cachedFrame.sha256;
+        if (hasPublished && oscillatorOn === pubOsc && displayOn === pubDisp && blinkHz === pubBlink && brightness === pubBright && sha === pubSha) {
+          pubRamRev = ramRev;
+          return null;
+        }
+        hasPublished = true; pubOsc = oscillatorOn; pubDisp = displayOn; pubBlink = blinkHz; pubBright = brightness; pubRamRev = ramRev; pubSha = sha;
+        return {
+          kind: 'display',
+          data: { oscillatorOn, displayOn, on: oscillatorOn && displayOn, blinkHz, brightness, litPixels: litPixels(), frameSha256: sha },
+        };
+      },
       power() {
         resetChip();
         io.mark();

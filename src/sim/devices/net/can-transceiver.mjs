@@ -487,9 +487,21 @@ export const canTransceiver = {
       lastRx: received.at(-1) ?? null,
     });
 
+    const pubState = () => ({
+      effectiveMode: effectiveMode(),
+      bitrate,
+      txEnabled: txEnabled(),
+      rxEnabled: rxEnabled(),
+      sentCount,
+      receivedCount,
+      dropped,
+      lastTx: sent.length ? sent[sent.length - 1] : null,
+      lastRx: received.length ? received[received.length - 1] : null,
+    });
+
     return {
       state,
-      publish: publisher(CAN_OUTPUTS, state),
+      publish: publisher(CAN_OUTPUTS, pubState),
       connectBus,
       transmit(frame, opts) {
         const res = busHandle.transmit(frame, opts);
