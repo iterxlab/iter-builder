@@ -244,10 +244,22 @@ export function parseResponseFile(text) {
   return args;
 }
 
+const RSP_NEWLINE = /[\r\n]/;
+const RSP_NEEDS_ESCAPE = /[\s'"\\]/;
+const RSP_ESCAPE_RE = /[\s'"\\]/g;
+
 /** 参数 → @参数文件文本：特殊字符一律在引号外用反斜杠转义（各版本切分结果相同）；含换行的参数写不出无歧义的形式，返回 null。 */
 export function responseFileText(args) {
-  if (args.some((a) => /[\r\n]/.test(a))) return null;
-  return `${args.map((a) => (a === '' ? "''" : a.replace(/[\s'"\\]/g, (c) => `\\${c}`))).join(' ')}\n`;
+  const len = args.length;
+  if (len === 0) return '\n';
+  const out = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const a = args[i];
+    if (a.length === 0) { out[i] = "''"; continue; }
+    if (RSP_NEWLINE.test(a)) return null;
+    out[i] = RSP_NEEDS_ESCAPE.test(a) ? a.replace(RSP_ESCAPE_RE, '\\$&') : a;
+  }
+  return `${out.join(' ')}\n`;
 }
 
 /* 按 (file, size, mtimeMs, ctimeMs) 记忆已解析的 @参数文件（仍每次 stat 并登记 watch，确保 stale 核对语义不变） */
@@ -297,9 +309,7 @@ const VALUE_FLAGS = ['-iprefix', '-include', '-imacros', '-x'];
 const KNOWN_I = ['-iprefix', '-isysroot', '-imultilib', '-imultiarch', '-iplugindir=', '-include', '-imacros', ...DIR_FLAGS];
 /* 取独立参数值的其他常见选项：值不当作选项或输入文件看 */
 const TAKES_VALUE = new Set(['-D', '-U', '-A', '-isysroot', '-imultilib', '-imultiarch', '-Xlinker', '-Xassembler', '-T', '-L', '-aux-info', '--param', '-e', '-u', '-z']);
-const unprovable = (v) => v === '-' || v === '-remap' || v === '-I-' || v === '-Xpreprocessor' || v.startsWith('-Wp,') || v.startsWith('--include')
-  || v.startsWith('--imacros') || v === '-fmodules-ts' || v === '-fmodules' || v.startsWith('-fmodule-') || v === '-fpreprocessed' || v.startsWith('-F')
-  || v.startsWith('-cxx-isystem') || v.startsWith('-isystem-') || (v.startsWith('-i') && !KNOWN_I.some((k) => v.startsWith(k)));
+const unprovableI = (v) => v.startsWith('-isystem-') || !KNOWN_I.some((k) => v.startsWith(k));
 const LANGS = { '.c': 'c', '.cpp': 'c++', '.cc': 'c++', '.cxx': 'c++', '.c++': 'c++', '.cp': 'c++', '.CPP': 'c++', '.S': 'assembler-with-cpp', '.sx': 'assembler-with-cpp' };
 /* 探测内建目录时去掉：输出、依赖、阶段开关（统一换成 -E -v，输入是空的标准输入） */
 const PROBE_SKIP = new Set(['-c', '-E', '-S', '-M', '-MM', '-MD', '-MMD', '-MG', '-MP', '-H', '-v', '-P', '-C', '-CC']);
@@ -310,9 +320,35 @@ function analyze(flat, source, cwd) {
   const dirs = []; const forced = []; const probe = [];
   for (let i = 0; i < flat.length; i++) {
     const v = flat[i].value;
-    if (unprovable(v)) return null;
-    const dirFlag = DIR_FLAGS.find((f) => v.startsWith(f));
-    const valueFlag = dirFlag ? null : VALUE_FLAGS.find((f) => v.startsWith(f));
+    if (v.charCodeAt(0) !== 45) {
+      if (v !== source || sourceLang !== undefined) return null; // 额外的输入文件
+      sourceLang = lang;
+      continue;
+    }
+    if (v.length === 1) return null; // '-'
+    const c1 = v.charCodeAt(1);
+    let dirFlag = null;
+    let valueFlag = null;
+    if (c1 === 73) { // '-I...'
+      if (v === '-I-') return null;
+      dirFlag = '-I';
+    } else if (c1 === 105) { // '-i...'
+      if (unprovableI(v)) return null;
+      dirFlag = DIR_FLAGS.find((f) => v.startsWith(f)) ?? null;
+      if (!dirFlag) valueFlag = VALUE_FLAGS.find((f) => v.startsWith(f)) ?? null;
+    } else if (c1 === 120) { // '-x...'
+      valueFlag = '-x';
+    } else if (
+      (c1 === 114 && v === '-remap')
+      || (c1 === 88 && v === '-Xpreprocessor')
+      || (c1 === 87 && v.startsWith('-Wp,'))
+      || (c1 === 45 && (v.startsWith('--include') || v.startsWith('--imacros')))
+      || (c1 === 102 && (v === '-fmodules-ts' || v === '-fmodules' || v.startsWith('-fmodule-') || v === '-fpreprocessed'))
+      || c1 === 70 // '-F...'
+      || (c1 === 99 && v.startsWith('-cxx-isystem'))
+    ) {
+      return null;
+    }
     const flag = dirFlag ?? valueFlag;
     if (flag) {
       const separate = v === flag;
@@ -327,17 +363,12 @@ function analyze(flat, source, cwd) {
       else {
         if (flag === '-iprefix') prefix = value;
         else lang = value === 'none' ? null : value;
-        probe.push(...(separate ? [v, value] : [v]));
+        if (separate) probe.push(v, value); else probe.push(v);
       }
       if (separate) i++;
       continue;
     }
-    if (!v.startsWith('-')) {
-      if (v !== source || sourceLang !== undefined) return null; // 额外的输入文件
-      sourceLang = lang;
-      continue;
-    }
-    if (PROBE_SKIP.has(v) || v.startsWith('-save-temps') || /^-(M[FTQ]|o)./.test(v)) continue;
+    if (PROBE_SKIP.has(v) || (c1 === 115 && v.startsWith('-save-temps')) || ((c1 === 77 || c1 === 111) && /^-(M[FTQ]|o)./.test(v))) continue;
     if (PROBE_SKIP_VALUE.has(v)) { i++; continue; }
     probe.push(v);
     if (TAKES_VALUE.has(v)) {

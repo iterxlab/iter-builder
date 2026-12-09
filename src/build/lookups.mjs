@@ -106,9 +106,12 @@ const absoluteName = (n) => path.isAbsolute(n) || /^[a-zA-Z]:/.test(n);
 export function forcedIncludes(argv) {
   const out = [];
   for (let i = 0; i < argv.length; i++) {
-    for (const flag of ['-include', '-imacros']) {
-      if (argv[i] === flag && argv[i + 1] !== undefined) out.push(argv[i + 1]);
-      else if (argv[i].startsWith(flag) && argv[i].length > flag.length) out.push(argv[i].slice(flag.length));
+    const a = argv[i];
+    if (a.length < 8 || a.charCodeAt(0) !== 45 || a.charCodeAt(1) !== 105) continue;
+    if (a === '-include' || a === '-imacros') {
+      if (argv[i + 1] !== undefined) out.push(argv[i + 1]);
+    } else if (a.startsWith('-include') || a.startsWith('-imacros')) {
+      out.push(a.slice(8));
     }
   }
   return out;
@@ -264,10 +267,28 @@ export function createLookups({ mutable: isMutable, normDir, digest: contentDige
     for (const d of appended.map((x) => path.resolve(x))) if (!known.has(fold(d))) { known.add(fold(d)); extra.push(d); }
     if (!extra.length) return true;
     const lists = await Promise.all(extra.map((d) => listing(d)));
-    const inAny = (sets, key) => sets.some((set) => set.has(key));
-    for (const f of files) {
-      const parts = fold(path.resolve(f)).split(/[\\/]+/).filter(Boolean);
-      for (let k = parts.length - 1; k >= 0; k--) if (inAny(lists, parts.slice(k).join('/'))) return false;
+    const listLen = lists.length;
+    const inAny = (sets, key) => {
+      for (let i = 0; i < sets.length; i++) if (sets[i].has(key)) return true;
+      return false;
+    };
+    for (let fi = 0; fi < files.length; fi++) {
+      const resolved = fold(path.resolve(files[fi]));
+      const norm = isWin ? resolved.replace(/\\/g, '/') : resolved;
+      let end = norm.length;
+      while (end > 0 && norm.charCodeAt(end - 1) === 47) end--;
+      let minStart = 0;
+      while (minStart < end && norm.charCodeAt(minStart) === 47) minStart++;
+      let pos = end;
+      while (pos > minStart) {
+        const sep = norm.lastIndexOf('/', pos - 1);
+        const start = sep < minStart ? minStart : sep + 1;
+        if (start < end) {
+          const suffix = norm.slice(start, end);
+          for (let s = 0; s < listLen; s++) if (lists[s].has(suffix)) return false;
+        }
+        pos = sep;
+      }
     }
     let prefixLists = null;
     const all = await Promise.all(files.map((f) => hasIncludesOf(path.resolve(f))));

@@ -85,13 +85,16 @@ export function boardIds(boards) {
 export function menuOptions(boards, id) {
   const menus = new Map();
   const prefix = `${id}.menu.`;
+  const plen = prefix.length;
   for (const [k, v] of boards) {
     if (!k.startsWith(prefix)) continue;
-    const seg = k.slice(prefix.length).split('.');
-    if (seg.length !== 2) continue;
-    const [menu, opt] = seg;
-    if (!menus.has(menu)) menus.set(menu, []);
-    menus.get(menu).push({ id: opt, label: v });
+    const dot = k.indexOf('.', plen);
+    if (dot < 0 || k.indexOf('.', dot + 1) !== -1) continue;
+    const menu = k.slice(plen, dot);
+    const opt = k.slice(dot + 1);
+    let list = menus.get(menu);
+    if (!list) { list = []; menus.set(menu, list); }
+    list.push({ id: opt, label: v });
   }
   return menus;
 }
@@ -105,14 +108,19 @@ export function defaultMenus(boards, id) {
 export function boardProperties(boards, id, menus) {
   const base = new Map(); const chosen = new Map();
   const prefix = `${id}.`;
+  const plen = prefix.length;
+  const menuStart = plen + 5;
   for (const [k, v] of boards) {
     if (!k.startsWith(prefix)) continue;
-    const key = k.slice(prefix.length);
-    if (!key.startsWith('menu.')) { base.set(key, v); continue; }
-    const [, menu, opt, ...rest] = key.split('.');
-    if (rest.length && menus[menu] === opt) chosen.set(rest.join('.'), v);
+    if (!k.startsWith('menu.', plen)) { base.set(k.slice(plen), v); continue; }
+    const d1 = k.indexOf('.', menuStart);
+    if (d1 < 0) continue;
+    const d2 = k.indexOf('.', d1 + 1);
+    if (d2 < 0) continue;
+    if (menus[k.slice(menuStart, d1)] === k.slice(d1 + 1, d2)) chosen.set(k.slice(d2 + 1), v);
   }
-  return new Map([...base, ...chosen]);
+  for (const [k, v] of chosen) base.set(k, v);
+  return base;
 }
 
 /* ------------------------------------------------------------------ *
