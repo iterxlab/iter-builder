@@ -30,6 +30,8 @@ export const AMP_CHIPS = {
   pam8406: { chips: ['PAM8406'], controls: { sd: { active: 0, pull: 1 }, mute: { active: 0, pull: 1 } }, mode: { 1: 'class-d', 0: 'class-ab' }, startupMs: 0 },
   tpa2005d1: { chips: ['TPA2005D1'], controls: { sd: { active: 0, pull: null } }, startupMs: 9 },
   lm4871: { chips: ['LM4871'], controls: { sd: { active: 1, pull: null } }, startupMs: 0 },
+  tpa3116d2: { chips: ['TPA3116D2', 'TPA3116', 'TPA3118', 'TPA3118D2'], controls: { sd: { active: 0, pull: null }, mute: { active: 1, pull: 0 } }, startupMs: 10 },
+  amp8002d: { chips: ['8002D', 'NS8002', 'HT8002', 'MIX8002'], controls: { sd: { active: 1, pull: null } }, startupMs: 0 },
 };
 
 const chipPins = (chip) => [...Object.keys(chip.controls), ...(chip.mode ? ['mode'] : [])];

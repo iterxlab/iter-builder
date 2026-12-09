@@ -6,7 +6,7 @@
  * [POS]: sim/engines 的 ARM 引擎；按板卡档案加载 Renode 1.17.0 自带平台描述或生成描述，把描述里（含 using 引用）的全部 UART 挂到文件，按虚拟仿真时间 RunFor。
  *        STM32F4 / STM32F1 档案带 series，由 renode/session 走 C# 桥接 + McuPort 完整外设世界与同步虚拟时间协议；
  *        其余档案走无头 RunFor 路径（无 McuPort 桥接，运行中读不到仿真时刻，不发 simtime）：含生成描述（SAMD21、SAM3X8E、Wio SAMD51）与 Renode 1.17.0 实测存在的自带 .repl
- *        （UNO R4 WiFi、nRF52840、STM32 非桥接扩展系列 F072/F0/G0/F7/H7/L0）；未收录或无已核实平台描述的 ARM 板诚实返回 null。
+ *        （UNO R4 / RA4M1 系列、nRF52840、STM32 非桥接扩展系列 F072/F0/G0/F7/H7/L0）；未收录或无已核实平台描述的 ARM 板诚实返回 null。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import fs from 'node:fs/promises';
@@ -124,6 +124,14 @@ function matchNrf52840(b) {
   return false;
 }
 
+const RA4M1_HINT_KEYS = ['build.mcu', 'build.board', 'build.variant', 'build.product_line'];
+function matchRa4m1(b) {
+  const arch = String(b.id.arch ?? '').toLowerCase();
+  if (arch === 'renesas_uno') return true;
+  if (arch === 'renesas') return /(?:^|[^a-z0-9])(?:r7f)?(?:ra4m1|a4m1)/i.test(boardHints(b, RA4M1_HINT_KEYS));
+  return false;
+}
+
 /* STM32 非桥接扩展系列（排在带 series 的 stm32f4 / stm32f103 桥接档案之后，绝不覆盖 F1/F4）：
  * 仅映射 Renode 1.17.0 便携包 platforms/cpus/ 已核实存在的真实 .repl；无 C# 桥，只走无头 RunFor 捕获 UART。 */
 const stm32Series = (b) => prop(b, 'build.series') || prop(b, 'build.product_line');
@@ -174,6 +182,8 @@ const PROFILES = [
   { id: 'samd21', render: async () => SAMD21_REPL, match: (b) => b.id.arch === 'samd' && prop(b, 'build.mcu') === 'cortex-m0plus',
     note: 'native-USB Serial is not modelled; Serial1 (SERCOM UART) is captured' },
   { id: 'ra4m1-wifi', repl: 'platforms/boards/arduino_uno_r4_minima.repl', match: (b) => fqbnBase(b) === 'arduino:renesas_uno:unor4wifi' },
+  { id: 'ra4m1', repl: 'platforms/boards/arduino_uno_r4_minima.repl', match: matchRa4m1,
+    note: 'headless RunFor (no device bridge); mapped to stock arduino_uno_r4_minima.repl, SCI UARTs are captured, native-USB and external circuits are not modelled' },
   { id: 'sam3x8e', render: async () => SAM3X8E_REPL, init: ['sysbus WriteDoubleWord 0x400e0668 0x0001004b', 'sysbus WriteDoubleWord 0x400ac804 0x00004000'],
     match: (b) => b.id.arch === 'sam' && prop(b, 'build.mcu') === 'cortex-m3' },
   { id: 'samd51-wio', render: renderWio, match: (b) => fqbnBase(b) === 'Seeeduino:samd:seeed_wio_terminal',

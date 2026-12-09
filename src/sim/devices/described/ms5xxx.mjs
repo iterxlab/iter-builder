@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 ../define 的 inputs、num、observe（ms5611Spi 共享同一套 PROM 与反解系数；五份 I2C 描述文件仍为可 JSON 序列化的纯数据）。
- * [OUTPUT]: 对外提供 ms5611、ms580301ba、ms580314ba、ms583730ba、ms583702ba 五份描述文件（TE / MEAS 一字节命令型气压传感器，I2C）、ms5611Spi（MS5611 四线 SPI 模式 0/3 设备定义）与 crc4(words, layout)，
- *           由 ./engine 的 describedDevice 变成设备定义（type ms5611、ms5803-01ba、ms5803-14ba、ms5837-30ba、ms5837-02ba），ms5611Spi 对应 type ms5611-spi。
+ * [INPUT]: 依赖 ../define 的 inputs、num、observe（ms5611Spi / ms5803_01baSpi / ms5803_14baSpi 共享同一套 PROM 与反解系数；五份 I2C 描述文件仍为可 JSON 序列化的纯数据）。
+ * [OUTPUT]: 对外提供 ms5611、ms580301ba、ms580314ba、ms583730ba、ms583702ba 五份描述文件（TE / MEAS 一字节命令型气压传感器，I2C）、ms5611Spi / ms5803_01baSpi / ms5803_14baSpi（MS5xxx 四线 SPI 模式 0/3 设备定义）与 crc4(words, layout)，
+ *           由 ./engine 的 describedDevice 变成设备定义（type ms5611、ms5803-01ba、ms5803-14ba、ms5837-30ba、ms5837-02ba），SPI 变体对应 type ms5611-spi / ms5803-01ba-spi / ms5803-14ba-spi。
  * [POS]: sim/devices/described 的命令/应答型气压传感器族；五颗芯片接口相同（只有命令表里 OSR 的档数、PROM 字数与 CRC 位置不同），换算公式的系数不同，同一个 family() 产出五份纯数据。依据：
  *        MS5611-01BA03 数据手册（06/2017）、MS5803-01BA 数据手册（08/2017）、MS5803-14BA 数据手册 DA5803-14BA_005（2012-09-07，ECN1703）、
  *        MS5837-30BA 数据手册 REV C6（02/2025）、MS5837-02BA 数据手册（07/2017）、AN520 C-code example（AN520_004，2011-08-09，CRC-4 例题）。
@@ -149,138 +149,175 @@ export const ms5611 = family({
   second: MS5611_SECOND,
 });
 
-/* MS5611 四线 SPI（模式 0/3）：与 I2C 共用同一份 PROM、CRC-4、OSR 时序与一阶/二阶闭式反解 */
-function ms5611Inverse(temperature, pressure) {
-  const [C1, C2, C3, C4, C5, C6] = MS5611_PROM;
+/* MS5xxx 四线 SPI（模式 0/3）：与 I2C 共用同一份 PROM、CRC-4、OSR 时序与一阶/二阶闭式反解 */
+function ms5xxxInverse({ prom, unit, k, second: s }, temperature, pressure) {
+  const [C1, C2, C3, C4, C5, C6] = prom;
   const kT = C6 / 2 ** 23;
-  const s = MS5611_SECOND;
   const t = temperature < 20 ? s.tl : s.th;
   const x = temperature * 100 + (t === 0 ? 0.5 : kT) - 2000;
   const dt = Math.round(t === 0 ? x / kT : (kT - Math.sqrt(kT * kT - 4 * t * x)) / (2 * t));
   const temp = Math.floor((dt * C6) / 2 ** 23) + 2000;
-  const off = Math.floor((dt * C4) / 2 ** 7) + C2 * 2 ** 16;
-  const sens = Math.floor((dt * C3) / 2 ** 8) + C1 * 2 ** 15;
+  const off = Math.floor((dt * C4) / 2 ** k[1]) + C2 * 2 ** k[0];
+  const sens = Math.floor((dt * C3) / 2 ** k[3]) + C1 * 2 ** k[2];
   const sq = (temp - 2000) ** 2;
   const vl = (temp + 1500) ** 2;
   const off2 = temp < 2000 ? sq * s.ol + (temp < -1500 ? vl * s.ovl : 0) : sq * s.oh;
-  const sens2 = temp < 2000 ? sq * s.sl + (temp < -1500 ? vl * s.svl : 0) : 0;
+  const sens2 = temp < 2000 ? sq * s.sl + (temp < -1500 ? vl * s.svl : 0) : sq * s.svh;
   const clamp24 = (v) => Math.min(0xffffff, Math.max(0, v));
-  const d1 = clamp24(Math.round((((pressure * 100 + 0.5) * 2 ** 15) + (off - off2)) * 2 ** 21 / (sens - sens2)));
+  const d1 = clamp24(Math.round((((pressure * unit + 0.5) * 2 ** k[4]) + (off - off2)) * 2 ** 21 / (sens - sens2)));
   const d2 = clamp24(dt + C5 * 256);
   return { d1, d2 };
 }
 
-const MS5611_SPI_SCENE = { temperature: num(-40, 85, 25), pressure: num(10, 1200, 1013.25) };
-const MS5611_SPI_WORDS = promWords(MS5611_PROM, 'word7');
-const MS5611_SPI_PROM_BYTES = MS5611_SPI_WORDS.map((w) => [(w >> 8) & 0xff, w & 0xff]);
 const ZERO_3 = [0, 0, 0];
 
-export const ms5611Spi = {
+function createMs5xxxSpi(cfg) {
+  const sceneParams = {
+    temperature: num(cfg.temperature.min, cfg.temperature.max, cfg.temperature.default),
+    pressure: num(cfg.pressure.min, cfg.pressure.max, cfg.pressure.default),
+  };
+  const words = promWords(cfg.prom, cfg.layout ?? 'word7');
+  const promBytes = words.map((w) => [(w >> 8) & 0xff, w & 0xff]);
+  return {
+    type: cfg.type,
+    chips: cfg.chips,
+    needs: ['spi'],
+    pins: ['mosi', 'sck', 'cs'],
+    optionalPins: ['miso'],
+    actions: ['set'],
+    params: { ...sceneParams },
+    setParams: inputs(sceneParams, {
+      temperature: ['°C', 'Temperature at the sensor.'],
+      pressure: ['mbar', 'Absolute pressure at the sensor port.'],
+    }),
+    observations: observe({
+      number: 'temperature pressure d1 d2 measurements ignored unmodeled',
+      boolean: 'ready converting',
+    }, { temperature: '°C', pressure: 'mbar' }),
+    create(io) {
+      const scene = { temperature: io.params.temperature, pressure: io.params.pressure };
+      let adc = 0; let d1 = 0; let d2 = 0; let ready = false; let loaded = false;
+      let readyAt = 0; let timer = null;
+      let measurements = 0; let ignored = 0; let unmodeled = 0;
+      let selected = false; let gotCmd = false; let reply = null; let offset = 0; let lost = false;
+      const adcReply = [0, 0, 0];
+      let memoT = NaN; let memoP = NaN; let memoCodes = null;
+
+      const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
+      const stopConv = () => { timer?.(); timer = null; };
+      const resetState = () => { stopConv(); adc = 0; d1 = 0; d2 = 0; ready = false; loaded = false; readyAt = 0; };
+
+      const startConv = (kind, osr) => {
+        if (timer) { report('conversion command during a conversion (datasheet: result is incorrect)'); return; }
+        ready = false;
+        timer = io.after(OSR5[osr], () => {
+          timer = null;
+          if (scene.temperature !== memoT || scene.pressure !== memoP) {
+            memoT = scene.temperature;
+            memoP = scene.pressure;
+            memoCodes = ms5xxxInverse(cfg, memoT, memoP);
+          }
+          const code = kind === 'd2' ? memoCodes.d2 : memoCodes.d1;
+          adc = code;
+          if (kind === 'd2') d2 = code; else d1 = code;
+          ready = true;
+          measurements++;
+          io.mark();
+        });
+      };
+
+      const runCommand = (cmd) => {
+        if (io.nowUs() < readyAt) { ignored++; return; }
+        if (cmd === 0x1e) { resetState(); loaded = true; readyAt = io.nowUs() + 2800; io.mark(); return; }
+        if (cmd >= 0x40 && cmd <= 0x48 && (cmd & 1) === 0) { startConv('d1', (cmd - 0x40) >> 1); return; }
+        if (cmd >= 0x50 && cmd <= 0x58 && (cmd & 1) === 0) { startConv('d2', (cmd - 0x50) >> 1); return; }
+        if (cmd === 0x00) {
+          if (timer) { report('ADC read during a conversion (datasheet: reads 0 and the running result will be wrong)'); reply = ZERO_3; return; }
+          if (ready) { adcReply[0] = (adc >> 16) & 0xff; adcReply[1] = (adc >> 8) & 0xff; adcReply[2] = adc & 0xff; reply = adcReply; ready = false; return; }
+          reply = ZERO_3;
+          return;
+        }
+        if (cmd >= 0xa0 && cmd <= 0xae && (cmd & 1) === 0) {
+          if (!loaded) report('PROM read before the reset that loads it');
+          reply = promBytes[(cmd - 0xa0) >> 1];
+          return;
+        }
+        report('command not in the datasheet command table', { command: cmd });
+        lost = true;
+      };
+
+      io.spi({
+        clock: { cpol: 'auto', cpha: 'cpol' },
+        select(on) { selected = on; gotCmd = false; reply = null; offset = 0; lost = false; },
+        next() { return selected && !lost && gotCmd && reply !== null ? (reply[offset] ?? 0x00) : undefined; },
+        byte(b, mode) {
+          if (!selected || lost) return undefined;
+          if (mode !== null && mode !== 0 && mode !== 3) { lost = true; report(`SPI mode ${mode}; MS5xxx requires mode 0 or 3`, { mode }); return undefined; }
+          if (!gotCmd) {
+            if (b === null) { lost = true; report('no data on MOSI for MS5xxx SPI command'); return undefined; }
+            gotCmd = true;
+            runCommand(b);
+            return undefined;
+          }
+          if (reply === null) return undefined;
+          return reply[offset++] ?? 0x00;
+        },
+      });
+      resetState();
+
+      return {
+        state: () => ({
+          temperature: scene.temperature, pressure: scene.pressure,
+          d1, d2, ready, converting: timer !== null,
+          measurements, ignored, unmodeled,
+        }),
+        power(on) {
+          selected = false; gotCmd = false; reply = null; offset = 0; lost = false;
+          if (on) resetState(); else stopConv();
+        },
+        actions: {
+          set(a) {
+            if (a.temperature !== undefined) scene.temperature = Number(a.temperature);
+            if (a.pressure !== undefined) scene.pressure = Number(a.pressure);
+          },
+        },
+      };
+    },
+  };
+}
+
+export const ms5611Spi = createMs5xxxSpi({
   type: 'ms5611-spi',
   chips: ['MS5611-01BA03', 'MS5611-01BA', 'MS5611'],
-  needs: ['spi'],
-  pins: ['mosi', 'sck', 'cs'],
-  optionalPins: ['miso'],
-  actions: ['set'],
-  params: { ...MS5611_SPI_SCENE },
-  setParams: inputs(MS5611_SPI_SCENE, {
-    temperature: ['°C', 'Temperature at the sensor.'],
-    pressure: ['mbar', 'Absolute pressure at the sensor port.'],
-  }),
-  observations: observe({
-    number: 'temperature pressure d1 d2 measurements ignored unmodeled',
-    boolean: 'ready converting',
-  }, { temperature: '°C', pressure: 'mbar' }),
-  create(io) {
-    const scene = { temperature: io.params.temperature, pressure: io.params.pressure };
-    let adc = 0; let d1 = 0; let d2 = 0; let ready = false; let loaded = false;
-    let readyAt = 0; let timer = null;
-    let measurements = 0; let ignored = 0; let unmodeled = 0;
-    let selected = false; let gotCmd = false; let reply = null; let offset = 0; let lost = false;
-    const adcReply = [0, 0, 0];
-    let memoT = NaN; let memoP = NaN; let memoCodes = null;
+  prom: MS5611_PROM,
+  temperature: { min: -40, max: 85, default: 25 },
+  pressure: { min: 10, max: 1200, default: 1013.25 },
+  unit: 100,
+  k: [16, 7, 15, 8, 15],
+  second: MS5611_SECOND,
+});
 
-    const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
-    const stopConv = () => { timer?.(); timer = null; };
-    const resetState = () => { stopConv(); adc = 0; d1 = 0; d2 = 0; ready = false; loaded = false; readyAt = 0; };
+export const ms5803_01baSpi = createMs5xxxSpi({
+  type: 'ms5803-01ba-spi',
+  chips: ['MS5803-01BA', 'MS5803'],
+  prom: [40127, 36924, 23317, 23282, 33464, 28312],
+  temperature: { min: -40, max: 85, default: 25 },
+  pressure: { min: 10, max: 1300, default: 1013.25 },
+  unit: 100,
+  k: [16, 7, 15, 8, 15],
+  second: { tl: 2 ** -31, ol: 3, sl: 7 / 8, ovl: 0, svl: 2, th: 0, oh: 0, svh: -1 / 8 },
+});
 
-    const startConv = (kind, osr) => {
-      if (timer) { report('conversion command during a conversion (datasheet: result is incorrect)'); return; }
-      ready = false;
-      timer = io.after(OSR5[osr], () => {
-        timer = null;
-        if (scene.temperature !== memoT || scene.pressure !== memoP) {
-          memoT = scene.temperature;
-          memoP = scene.pressure;
-          memoCodes = ms5611Inverse(memoT, memoP);
-        }
-        const code = kind === 'd2' ? memoCodes.d2 : memoCodes.d1;
-        adc = code;
-        if (kind === 'd2') d2 = code; else d1 = code;
-        ready = true;
-        measurements++;
-        io.mark();
-      });
-    };
-
-    const runCommand = (cmd) => {
-      if (io.nowUs() < readyAt) { ignored++; return; }
-      if (cmd === 0x1e) { resetState(); loaded = true; readyAt = io.nowUs() + 2800; io.mark(); return; }
-      if (cmd >= 0x40 && cmd <= 0x48 && (cmd & 1) === 0) { startConv('d1', (cmd - 0x40) >> 1); return; }
-      if (cmd >= 0x50 && cmd <= 0x58 && (cmd & 1) === 0) { startConv('d2', (cmd - 0x50) >> 1); return; }
-      if (cmd === 0x00) {
-        if (timer) { report('ADC read during a conversion (datasheet: reads 0 and the running result will be wrong)'); reply = ZERO_3; return; }
-        if (ready) { adcReply[0] = (adc >> 16) & 0xff; adcReply[1] = (adc >> 8) & 0xff; adcReply[2] = adc & 0xff; reply = adcReply; ready = false; return; }
-        reply = ZERO_3;
-        return;
-      }
-      if (cmd >= 0xa0 && cmd <= 0xae && (cmd & 1) === 0) {
-        if (!loaded) report('PROM read before the reset that loads it');
-        reply = MS5611_SPI_PROM_BYTES[(cmd - 0xa0) >> 1];
-        return;
-      }
-      report('command not in the datasheet command table', { command: cmd });
-      lost = true;
-    };
-
-    io.spi({
-      clock: { cpol: 'auto', cpha: 'cpol' },
-      select(on) { selected = on; gotCmd = false; reply = null; offset = 0; lost = false; },
-      next() { return selected && !lost && gotCmd && reply !== null ? (reply[offset] ?? 0x00) : undefined; },
-      byte(b, mode) {
-        if (!selected || lost) return undefined;
-        if (mode !== null && mode !== 0 && mode !== 3) { lost = true; report(`SPI mode ${mode}; MS5611 requires mode 0 or 3`, { mode }); return undefined; }
-        if (!gotCmd) {
-          if (b === null) { lost = true; report('no data on MOSI for MS5611 SPI command'); return undefined; }
-          gotCmd = true;
-          runCommand(b);
-          return undefined;
-        }
-        if (reply === null) return undefined;
-        return reply[offset++] ?? 0x00;
-      },
-    });
-    resetState();
-
-    return {
-      state: () => ({
-        temperature: scene.temperature, pressure: scene.pressure,
-        d1, d2, ready, converting: timer !== null,
-        measurements, ignored, unmodeled,
-      }),
-      power(on) {
-        selected = false; gotCmd = false; reply = null; offset = 0; lost = false;
-        if (on) resetState(); else stopConv();
-      },
-      actions: {
-        set(a) {
-          if (a.temperature !== undefined) scene.temperature = Number(a.temperature);
-          if (a.pressure !== undefined) scene.pressure = Number(a.pressure);
-        },
-      },
-    };
-  },
-};
+export const ms5803_14baSpi = createMs5xxxSpi({
+  type: 'ms5803-14ba-spi',
+  chips: ['MS5803-14BA'],
+  prom: [46546, 42845, 29751, 29457, 32745, 29059],
+  temperature: { min: -40, max: 85, default: 25 },
+  pressure: { min: 0, max: 14000, default: 1013.25 },
+  unit: 10,
+  k: [16, 7, 15, 8, 15],
+  second: { tl: 3 / 2 ** 33, ol: 3 / 2, sl: 5 / 8, ovl: 7, svl: 4, th: 7 / 2 ** 37, oh: 1 / 16, svh: 0 },
+});
 
 export const ms580301ba = family({
   type: 'ms5803-01ba', title: 'TE MS5803-01BA variometer pressure sensor (I2C)', chips: ['MS5803-01BA'],
