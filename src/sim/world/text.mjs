@@ -48,7 +48,14 @@ function joined(runs) {
   return lines.join('\n');
 }
 
-const publicRun = ({ open, cover, ...run }) => run;
+const publicRun = (run, devices = run.devices) => {
+  const out = {};
+  for (const k in run) {
+    if (k !== 'open' && k !== 'cover') out[k] = run[k];
+  }
+  out.devices = devices;
+  return out;
+};
 
 /* 文字框的每个整像素都落在某个擦除矩形里才算完全盖住 */
 function covered(x0, x1, y0, y1, rects) {
@@ -87,6 +94,8 @@ export class TextScreens {
   recent = [];
   draws = 0;
   listeners = [];
+
+  recentHead = 0;
 
   constructor({ nowUs }) { this.nowUs = nowUs; }
 
@@ -182,7 +191,7 @@ export class TextScreens {
     s.buffered = true;
     this.close(s);
     s.shown = s.drawn.map((r) => ({ ...r }));
-    this.emit('text-shown', { surface: s.id, library: s.library, devices: s.devices, runs: s.shown.map(publicRun), text: joined(s.shown) });
+    this.emit('text-shown', { surface: s.id, library: s.library, devices: s.devices, runs: s.shown.map((r) => publicRun(r)), text: joined(s.shown) });
   }
 
   /* 仿真结束：还开着的段落定并发出 */
@@ -225,24 +234,35 @@ export class TextScreens {
   close(s, run = s.open) {
     if (!run) return;
     if (run === s.open) s.open = null;
-    const out = publicRun({ ...run, devices: s.devices });
+    const out = publicRun(run, s.devices);
     this.recent.push(out);
-    if (this.recent.length > RECENT) this.recent.shift();
+    if (this.recent.length - this.recentHead > RECENT) {
+      this.recent[this.recentHead++] = undefined;
+      if (this.recentHead >= 64 && this.recentHead * 2 >= this.recent.length) {
+        this.recent = this.recent.slice(this.recentHead);
+        this.recentHead = 0;
+      }
+    }
     this.emit('text', out);
   }
 
   /** 可断言的视图：selector 为 null 是 MCU 上的全部文字，否则只看归属含该设备的绘图面。 */
   view(selector = null) {
     const surfaces = [...this.surfaces.values()].filter((s) => selector === null || s.devices.includes(selector));
-    const shown = surfaces.flatMap((s) => s.shown.map((r) => publicRun({ ...r, devices: s.devices })));
+    const shown = surfaces.flatMap((s) => s.shown.map((r) => publicRun(r, s.devices)));
+    const recent = [];
+    for (let i = this.recentHead; i < this.recent.length; i++) {
+      const r = this.recent[i];
+      if (selector === null || r.devices.includes(selector)) recent.push(r);
+    }
     return {
       surfaces: surfaces.map((s) => ({
         surface: s.id, library: s.library, devices: s.devices, buffered: s.buffered,
-        drawn: s.drawn.map((r) => publicRun({ ...r, devices: s.devices })), shown: s.shown.map((r) => publicRun({ ...r, devices: s.devices })), text: joined(s.shown),
+        drawn: s.drawn.map((r) => publicRun(r, s.devices)), shown: s.shown.map((r) => publicRun(r, s.devices)), text: joined(s.shown),
       })),
       /* 每块面各自按阅读顺序拼接，面与面之间换行（不同屏的坐标不能混排） */
       shown, text: surfaces.map((s) => joined(s.shown)).filter(Boolean).join('\n'),
-      recent: this.recent.filter((r) => selector === null || r.devices.includes(selector)),
+      recent,
       draws: this.draws,
     };
   }

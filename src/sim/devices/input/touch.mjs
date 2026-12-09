@@ -81,9 +81,10 @@ export const xpt2046 = {
     let reads = 0;
     let lastControl = 0;
     let penirqEnabled = true;
-    let outQueue = [];
+    let outLen = 0; let out0 = 0; let out1 = 0;
+    const hasPenirq = io.has('penirq');
 
-    if (io.has('penirq')) io.wirePull('penirq', 1);
+    if (hasPenirq) io.wirePull('penirq', 1);
 
     const scaleAxis = (pos, span, minVal, maxVal) => clampInt(minVal + (pos / (span - 1)) * (maxVal - minVal), 0, 4095);
     const adcX = () => (pressed ? scaleAxis(x, width, xMin, xMax) : 0);
@@ -99,7 +100,7 @@ export const xpt2046 = {
 
     const penirqActive = () => pressed && penirqEnabled;
     const syncPenirq = () => {
-      if (io.has('penirq')) io.drive('penirq', penirqActive() ? 0 : null);
+      if (hasPenirq) io.drive('penirq', penirqActive() ? 0 : null);
     };
 
     const sampleChannel = (ctrl) => {
@@ -119,16 +120,25 @@ export const xpt2046 = {
     io.spi({
       clock: { cpha: 0, cpol: 0 },
       select(on) {
-        if (!on) outQueue = [];
+        if (!on) outLen = 0;
       },
-      next: () => (outQueue.length ? outQueue[0] : 0x00),
+      next: () => (outLen > 0 ? out0 : 0x00),
       byte(mosi) {
-        const miso = outQueue.length ? outQueue.shift() : 0x00;
+        let miso = 0x00;
+        if (outLen > 0) {
+          miso = out0;
+          out0 = out1;
+          outLen--;
+        }
         if (mosi !== null && mosi !== undefined && (mosi & 0x80)) {
           lastControl = mosi;
           penirqEnabled = (mosi & 0x01) === 0;
           const code = sampleChannel(mosi);
-          outQueue = packAdc12(code, Boolean(mosi & 0x08));
+          const value = (mosi & 0x08) ? (code & 0xff0) : (code & 0xfff);
+          const shifted = value << 3;
+          out0 = (shifted >> 8) & 0x7f;
+          out1 = shifted & 0xf8;
+          outLen = 2;
           reads++;
           syncPenirq();
           io.mark();

@@ -134,18 +134,6 @@ export const keypad = {
       connected = [...groups.values()];
       return connected;
     };
-    /* 网内电平：输出（MCU 输出与接死的行线）按强度档取最强一档，那一档两种电平即冲突；没有输出时内部上下拉弱传递，
-       上拉对下拉是分压，不给读数 */
-    const solve = (net) => {
-      const sides = net.map((line) => ({ line, ...(line.pin ? io.mcu(line.name) : { out: line.tie, pull: null }) }));
-      const sources = sides.filter((s) => s.out !== null);
-      const top = Math.max(...sources.map((s) => s.line.strength));
-      const strong = new Set(sources.filter((s) => s.line.strength === top).map((s) => s.out));
-      if (strong.size > 1) return { sides, level: null, conflict: true };
-      if (strong.size === 1) return { sides, level: [...strong][0], strong: true };
-      const weak = new Set(sides.map((s) => s.pull).filter((v) => v !== null));
-      return { sides, level: weak.size === 1 ? [...weak][0] : null, strong: false };
-    };
     /* short 等驱动落定再计数：逐脚上报的引擎里，中间态的冲突在同一时刻就消失了。定时 0 后与上次落定时的冲突比较：
        与上次任一冲突网共用线的是同一次短接在延续（有键加入或离开、对顶的输出换了人），不重计；其余各计一次。
        落定时消失过的冲突不再在 counted 里，再出现就重新计 */
@@ -157,30 +145,82 @@ export const keypad = {
       }
       counted = shorted;
     };
+    const netOut = new Array(lines.length);
+    const netPull = new Array(lines.length);
     /* 先挂新驱动再撤旧驱动，换档时 MCU 读不到中间态 */
     const apply = (name, ext, wire) => {
-      const was = driven.get(name) ?? { ext: null, wire: null };
-      const setExt = () => { if (was.ext !== ext) io.drive(name, ext); };
-      const setWire = () => { if (was.wire !== wire) io.wirePull(name, wire); };
-      if (ext === null) { setWire(); setExt(); } else { setExt(); setWire(); }
-      if (ext === null && wire === null) driven.delete(name); else driven.set(name, { ext, wire });
+      const was = driven.get(name);
+      const prevExt = was ? was.ext : null;
+      const prevWire = was ? was.wire : null;
+      if (ext === null) {
+        if (prevWire !== wire) io.wirePull(name, wire);
+        if (prevExt !== null) io.drive(name, null);
+        if (wire === null) { if (was) driven.delete(name); }
+        else if (was) { was.ext = null; was.wire = wire; }
+        else driven.set(name, { ext: null, wire });
+      } else {
+        if (prevExt !== ext) io.drive(name, ext);
+        if (prevWire !== wire) io.wirePull(name, wire);
+        if (was) { was.ext = ext; was.wire = wire; }
+        else driven.set(name, { ext, wire });
+      }
     };
     const resolve = () => {
       if (busy || !on || (!down.size && !driven.size && !shorted.length)) return;
       busy = true;
       const conflicts = [];
-      for (const net of nets()) {
-        const s = net.length > 1 ? solve(net) : { sides: net.map((line) => ({ line })), level: null };
-        if (s.conflict) conflicts.push(net.map((l) => l.name));
-        for (const { line, out, pull } of s.sides) {
+      const allNets = nets();
+      for (let ni = 0; ni < allNets.length; ni++) {
+        const net = allNets[ni];
+        const len = net.length;
+        if (len === 1) {
+          const line = net[0];
+          if (line.pin && driven.has(line.name)) apply(line.name, null, null);
+          continue;
+        }
+        /* 网内电平：输出（MCU 输出与接死的行线）按强度档取最强一档，那一档两种电平即冲突；没有输出时内部上下拉弱传递 */
+        let topStrength = -1;
+        let strongLevel = null;
+        let conflict = false;
+        let weakLevel = null;
+        let weakConflict = false;
+        for (let i = 0; i < len; i++) {
+          const line = net[i];
+          let out; let pull;
+          if (line.pin) {
+            const m = io.mcu(line.name);
+            out = m.out; pull = m.pull;
+          } else {
+            out = line.tie; pull = null;
+          }
+          netOut[i] = out; netPull[i] = pull;
+          if (out !== null) {
+            const str = line.strength;
+            if (str > topStrength) { topStrength = str; strongLevel = out; conflict = false; }
+            else if (str === topStrength && out !== strongLevel) conflict = true;
+          }
+          if (pull !== null && !weakConflict) {
+            if (weakLevel === null) weakLevel = pull;
+            else if (pull !== weakLevel) weakConflict = true;
+          }
+        }
+        if (conflict) {
+          const names = new Array(len);
+          for (let i = 0; i < len; i++) names[i] = net[i].name;
+          conflicts.push(names);
+        }
+        const isStrong = !conflict && topStrength >= 0;
+        const level = conflict ? null : isStrong ? strongLevel : (weakConflict ? null : weakLevel);
+        for (let i = 0; i < len; i++) {
+          const line = net[i];
           if (!line.pin) continue;
-          const reaches = s.level !== null && (s.strong ? out === null : pull === null);
-          apply(line.name, reaches && s.strong ? s.level : null, reaches && !s.strong ? s.level : null);
+          const reaches = level !== null && (isStrong ? netOut[i] === null : netPull[i] === null);
+          apply(line.name, reaches && isStrong ? level : null, reaches && !isStrong ? level : null);
         }
       }
       shorted = conflicts;
       busy = false;
-      if (!recheck && signature(shorted) !== signature(counted)) recheck = io.after(0, tally);
+      if (!recheck && (shorted.length > 0 || counted.length > 0) && signature(shorted) !== signature(counted)) recheck = io.after(0, tally);
     };
     /* 只跟 MCU 侧驱动事实走：自己挂的驱动遮住电平时 onPin 不会触发，onMcu 照样通知 */
     for (const line of lines) if (line.pin) io.onMcu(line.name, resolve);
