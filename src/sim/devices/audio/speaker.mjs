@@ -25,29 +25,118 @@ export class PcmSink {
   /* 把当前电平积分到时间 us；跨采样边界时吐出样本。边界由整数下标算出，浮点误差不会让循环停在原地 */
   advance(us) {
     const sampleUs = this.sampleUs;
-    let boundary = (this.index + 1) * sampleUs;
+    let index = this.index;
+    let boundary = (index + 1) * sampleUs;
+    if (us < boundary) {
+      this.area += this.level * (us - this.cursor);
+      this.cursor = us;
+      return;
+    }
+    const level = this.level;
+    const block = this.block;
+    const blockSize = this.blockSize;
+    let fill = this.fill;
+    let blockNonZero = this.blockNonZero;
+    let prevIn = this.prevIn;
+    let prevOut = this.prevOut;
+    let samples = this.samples;
+    let silent = this.silent;
+    let peak = this.peak;
+    let cursor = this.cursor;
+    let area = this.area;
+
     while (us >= boundary) {
-      if (this.fill === 0 && this.level === 0 && this.area === 0 && this.prevIn === 0 && Math.abs(this.prevOut) < 1e-9) {
-        const remaining = Math.floor(us / sampleUs) - this.index;
-        const fullBlocks = Math.floor(remaining / this.blockSize);
+      if (fill === 0 && level === 0 && area === 0 && prevIn === 0 && Math.abs(prevOut) < 1e-9) {
+        const remaining = Math.floor(us / sampleUs) - index;
+        const fullBlocks = Math.floor(remaining / blockSize);
         if (fullBlocks > 0) {
-          const skip = fullBlocks * this.blockSize;
-          this.samples += skip;
-          this.silent += skip;
-          this.index += skip;
-          this.cursor = this.index * sampleUs;
-          this.prevOut *= Math.pow(DC_POLE, skip);
-          boundary = (this.index + 1) * sampleUs;
+          const skip = fullBlocks * blockSize;
+          samples += skip;
+          silent += skip;
+          index += skip;
+          cursor = index * sampleUs;
+          prevOut *= Math.pow(DC_POLE, skip);
+          boundary = (index + 1) * sampleUs;
           continue;
         }
       }
-      this.area += this.level * (boundary - this.cursor);
-      this.push(this.area / sampleUs);
-      this.area = 0; this.cursor = boundary; this.index++;
-      boundary = (this.index + 1) * sampleUs;
+      area += level * (boundary - cursor);
+      const x0 = area / sampleUs;
+      const y0 = x0 - prevIn + DC_POLE * prevOut;
+      prevIn = x0; prevOut = y0;
+      const raw0 = Math.round(y0 * 32767);
+      const s0 = raw0 < -32768 ? -32768 : raw0 > 32767 ? 32767 : raw0;
+      block[fill++] = s0;
+      if (s0 !== 0) {
+        blockNonZero = true;
+        const a0 = s0 < 0 ? -s0 : s0;
+        if (a0 > peak) peak = a0;
+      }
+      samples++;
+      area = 0; cursor = boundary; index++;
+      if (fill === blockSize) {
+        if (!blockNonZero) {
+          silent += blockSize;
+          fill = 0;
+        } else {
+          this.index = index; this.cursor = cursor; this.area = 0;
+          this.fill = 0; this.blockNonZero = false;
+          this.prevIn = prevIn; this.prevOut = prevOut;
+          this.samples = samples; this.silent = silent; this.peak = peak;
+          this.onBlock(block.subarray(0, blockSize));
+          index = this.index; cursor = this.cursor; area = this.area;
+          fill = this.fill; blockNonZero = this.blockNonZero;
+          prevIn = this.prevIn; prevOut = this.prevOut;
+          samples = this.samples; silent = this.silent; peak = this.peak;
+        }
+      }
+      boundary = (index + 1) * sampleUs;
+      /* 剩余整采样点均为常电平 level：免去每点面积加乘与闭包分配 */
+      while (us >= boundary) {
+        if (fill === 0 && level === 0 && area === 0 && prevIn === 0 && Math.abs(prevOut) < 1e-9) break;
+        if (area !== 0) break;
+        const y = level - prevIn + DC_POLE * prevOut;
+        prevIn = level; prevOut = y;
+        const raw = Math.round(y * 32767);
+        const s = raw < -32768 ? -32768 : raw > 32767 ? 32767 : raw;
+        block[fill++] = s;
+        if (s !== 0) {
+          blockNonZero = true;
+          const a = s < 0 ? -s : s;
+          if (a > peak) peak = a;
+        }
+        samples++;
+        cursor = boundary; index++;
+        if (fill === blockSize) {
+          if (!blockNonZero) {
+            silent += blockSize;
+            fill = 0;
+          } else {
+            this.index = index; this.cursor = cursor; this.area = 0;
+            this.fill = 0; this.blockNonZero = false;
+            this.prevIn = prevIn; this.prevOut = prevOut;
+            this.samples = samples; this.silent = silent; this.peak = peak;
+            this.onBlock(block.subarray(0, blockSize));
+            index = this.index; cursor = this.cursor; area = this.area;
+            fill = this.fill; blockNonZero = this.blockNonZero;
+            prevIn = this.prevIn; prevOut = this.prevOut;
+            samples = this.samples; silent = this.silent; peak = this.peak;
+          }
+        }
+        boundary = (index + 1) * sampleUs;
+      }
     }
-    this.area += this.level * (us - this.cursor);
+    area += level * (us - cursor);
+    this.index = index;
     this.cursor = us;
+    this.area = area;
+    this.fill = fill;
+    this.blockNonZero = blockNonZero;
+    this.prevIn = prevIn;
+    this.prevOut = prevOut;
+    this.samples = samples;
+    this.silent = silent;
+    this.peak = peak;
   }
 
   edge(level, us) { this.advance(us); this.level = level === 1 ? 1 : 0; }

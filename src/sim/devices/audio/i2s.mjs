@@ -28,20 +28,23 @@ export function listenI2s(io, { bits, onSample, onRate }) {
     }
   });
   if (io.has('din')) {
+    let dinVal = io.level('din') === 1 ? 1 : 0;
+    let wsVal = io.level('ws') === 1 ? 1 : 0;
+    io.onPin('din', (level) => { dinVal = level === 1 ? 1 : 0; });
+    io.onPin('ws', (level) => { wsVal = level === 1 ? 1 : 0; });
     io.onPin('bclk', (level, us) => {
       if (level !== 1) return;
       const n = bits();
-      const bit = io.level('din') === 1 ? 1 : 0; const now = io.level('ws') === 1 ? 1 : 0;
-      if (count < n) shift = (shift << 1) | bit;
+      if (count < n) shift = (shift << 1) | dinVal;
       count++;
-      if (now === ws) return;
+      if (wsVal === ws) return;
       /* WS 变化：这一拍是上一字的最低位，下一拍开始新字的最高位 */
       if (word !== null && count >= 8) {
-        const aligned = n >= 16 ? shift >> (Math.min(count, n) - 16) : shift << (16 - n);
+        const aligned = n >= 16 ? shift >> ((count < n ? count : n) - 16) : shift << (16 - n);
         onSample((aligned << 16) >> 16, word, 2);
       }
-      if (now === 1 && ws === 0) { if (wsRiseUs !== null) onRate(Math.round(1e6 / (us - wsRiseUs))); wsRiseUs = us; }
-      ws = now; word = now; shift = 0; count = 0;
+      if (wsVal === 1 && ws === 0) { if (wsRiseUs !== null) onRate(Math.round(1e6 / (us - wsRiseUs))); wsRiseUs = us; }
+      ws = wsVal; word = wsVal; shift = 0; count = 0;
     });
   }
   return { reset() { count = 0; ws = null; word = null; } };
@@ -97,8 +100,9 @@ export const i2sAmp = {
       if (fill >= blockSamples) flush();
     };
     /* 声道选择（单声道配置的样本给哪一声道都是它）；(左 + 右)/2：右字到达时与同一帧的左字合成 */
+    const isMix = channel === 'mix';
     const onSample = (value, slot, channels) => {
-      if (channel !== 'mix') { if (slot === Math.min(wanted, channels - 1)) take(value); return; }
+      if (!isMix) { if (slot === (channels === 1 ? 0 : wanted)) take(value); return; }
       if (channels === 1) { take(value); return; }
       if (slot === 0) left = value; else if (left !== null) { take((left + value) >> 1); left = null; }
     };
@@ -143,6 +147,9 @@ export const i2sMic = {
   create(io) {
     const { bits } = io.params; const mine = CHANNELS[io.params.channel];
     const queue = []; let head = 0; let ws = null; let pending = false; let word = 0; let index = bits; let sent = 0;
+    let wsVal = io.level('ws') === 1 ? 1 : 0;
+    let lastDout;
+    const driveDout = (v) => { if (v !== lastDout) { lastDout = v; io.drive('dout', v); } };
     const take = () => {
       if (head === queue.length) return 0;
       const sample = queue[head++] ?? 0;
@@ -150,18 +157,18 @@ export const i2sMic = {
       return sample;
     };
     const nextWord = () => { const s = take(); if (queue.length - head || s) sent++; return bits >= 16 ? s << (bits - 16) : s >> (16 - bits); };
+    io.onPin('ws', (level) => { wsVal = level === 1 ? 1 : 0; });
     io.onPin('bclk', (level) => {
-      const now = io.level('ws') === 1 ? 1 : 0;
-      if (level === 1) { if (now !== ws) { ws = now; pending = true; } return; }
+      if (level === 1) { if (wsVal !== ws) { ws = wsVal; pending = true; } return; }
       if (pending) { pending = false; index = 0; word = ws === mine ? nextWord() : 0; }
-      if (ws !== mine || index >= bits) { io.drive('dout', null); return; }
-      io.drive('dout', (word >> (bits - 1 - index)) & 1);
+      if (ws !== mine || index >= bits) { driveDout(null); return; }
+      driveDout((word >> (bits - 1 - index)) & 1);
       index++;
     });
-    io.i2sHub()?.onRead((n) => { const out = []; for (let i = 0; i < n; i++) out.push(take()); sent += n; return out; }, mine);
+    io.i2sHub()?.onRead((n) => { const out = new Array(n); for (let i = 0; i < n; i++) out[i] = take(); sent += n; return out; }, mine);
     return {
       state: () => ({ queued: queue.length - head, sent }),
-      power: (on) => { if (!on) { queue.length = 0; head = 0; ws = null; } },
+      power: (on) => { if (!on) { queue.length = 0; head = 0; ws = null; lastDout = undefined; } },
       actions: { samples: ({ data }) => {
         if (head >= 4096 && head * 2 >= queue.length) { queue.splice(0, head); head = 0; }
         for (const s of data) queue.push(s);

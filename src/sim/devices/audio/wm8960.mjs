@@ -50,6 +50,11 @@ const RESERVED_FIELDS = [
   [0x09, 3, 3, [1], 'DACCOMP'], [0x09, 1, 3, [1], 'ADCCOMP'], [0x17, 6, 3, [0], 'VSEL'], [0x30, 4, 7, [1], 'GPIOSEL'],
   [0x1b, 0, 7, [6, 7], 'ADC_ALC_SR'], [0x33, 3, 7, [6, 7], 'DCGAIN'], [0x33, 0, 7, [6, 7], 'ACGAIN'],
 ];
+const RESERVED_FIELDS_BY_REG = new Array(LAST_REGISTER + 1).fill(null);
+for (const entry of RESERVED_FIELDS) {
+  const reg = entry[0];
+  (RESERVED_FIELDS_BY_REG[reg] ??= []).push(entry);
+}
 
 const RATE_DIV = [1, 1.5, 2, 3, 4, 5.5, 6, null];
 const BCLK_DIV = [1, 1.5, 2, 3, 4, 5.5, 6, 8, 11, 12, 16, 22, 24, 32, 32, 32];
@@ -157,7 +162,7 @@ export const wm8960 = {
     const regs = DEFAULTS.slice(); const applied = DEFAULTS.slice();
     let writes = 0; let readAttempts = 0; let ignored = 0; let unmodeled = 0;
     let index = 0; let first = 0;
-    let reportedCapture = new Set();
+    const reportedCapture = new Set();
     const audio = { received: 0, rateHz: null, left: { samples: 0, peak: 0 }, right: { samples: 0, peak: 0 } };
     let cachedCaptureProblem = null;
     let cachedSwap = false;
@@ -178,7 +183,7 @@ export const wm8960 = {
     };
     syncAudioCache();
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
-    const reset = () => { for (let i = 0; i < DEFAULTS.length; i++) { regs[i] = DEFAULTS[i]; applied[i] = DEFAULTS[i]; } reportedCapture = new Set(); syncAudioCache(); };
+    const reset = () => { for (let i = 0; i < DEFAULTS.length; i++) { regs[i] = DEFAULTS[i]; applied[i] = DEFAULTS[i]; } reportedCapture.clear(); syncAudioCache(); };
 
     const write = (reg, value) => {
       if (reg === RESET_REGISTER) { reset(); return; }
@@ -189,11 +194,16 @@ export const wm8960 = {
       regs[reg] = value;
       const pair = PAIR_OF.get(reg);
       if (pair && value & VU) for (const r of pair) applied[r] = regs[r];
-      for (const [r, shift, mask, values, name] of RESERVED_FIELDS) {
-        if (r === reg && values.includes(field(value, shift, mask))) report('reserved field value', { register: reg, field: name, value: field(value, shift, mask) });
+      const checks = RESERVED_FIELDS_BY_REG[reg];
+      if (checks) {
+        for (let i = 0; i < checks.length; i++) {
+          const [, shift, mask, values, name] = checks[i];
+          const v = field(value, shift, mask);
+          if (values.includes(v)) report('reserved field value', { register: reg, field: name, value: v });
+        }
       }
       if (reg === 0x34 && (field(value, 0, 15) <= 5 || field(value, 0, 15) >= 13)) report('PLLN outside the datasheet range 6..12', { register: reg, field: 'PLLN', value: field(value, 0, 15) });
-      reportedCapture = new Set();
+      reportedCapture.clear();
       syncAudioCache();
     };
 
