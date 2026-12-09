@@ -76,29 +76,12 @@ export function encodeLength(n) {
 
 const EMPTY_BUF = Buffer.alloc(0);
 
-function packet(type, flags, body = EMPTY_BUF) {
-  const bodyLen = body.length;
-  if (bodyLen > MAX_REMAINING) throw new RangeError(`MQTT remaining length ${bodyLen} is outside 0..${MAX_REMAINING}`);
-  const out = Buffer.allocUnsafe(1 + remainingLengthSize(bodyLen) + bodyLen);
-  out[0] = (type << 4) | flags;
-  const pos = writeRemainingLength(out, 1, bodyLen);
-  if (bodyLen) body.copy(out, pos);
-  return out;
-}
-
-const u16 = (n) => { const b = Buffer.allocUnsafe(2); b.writeUInt16BE(n, 0); return b; };
 /* §1.5.3 UTF-8 编码字符串：2 字节长度 + 字节 */
 export function utf8String(s) {
   const byteLen = Buffer.byteLength(s, 'utf8');
   const out = Buffer.allocUnsafe(2 + byteLen);
   out.writeUInt16BE(byteLen, 0);
   out.write(s, 2, byteLen, 'utf8');
-  return out;
-}
-function binary(b) {
-  const out = Buffer.allocUnsafe(2 + b.length);
-  out.writeUInt16BE(b.length, 0);
-  b.copy(out, 2);
   return out;
 }
 
@@ -152,28 +135,36 @@ function decodeConnect(body) {
 }
 
 /* §3.3 PUBLISH：标志 DUP(3) QoS(2–1) RETAIN(0) */
-function decodePublish(flags, body) {
+function decodePublish(flags, bytes, start, end) {
   const qos = (flags >> 1) & 3; const dup = Boolean(flags & 8); const retain = Boolean(flags & 1);
   if (qos === 3) return violation('PUBLISH QoS is 3', '§3.3.1.2');
   if (qos === 0 && dup) return violation('DUP is set on a QoS 0 PUBLISH', '§3.3.1.1');
-  if (body.length < 2) return violation('the packet is shorter than its fields', '§2.2.3');
-  const topicLen = body.readUInt16BE(0);
-  let at = 2 + topicLen;
-  if (at > body.length) return violation('the packet is shorter than its fields', '§2.2.3');
-  const rawTopic = body.subarray(2, at);
+  if (end - start < 2) return violation('the packet is shorter than its fields', '§2.2.3');
+  const topicLen = (bytes[start] << 8) | bytes[start + 1];
+  const topicStart = start + 2;
+  let at = topicStart + topicLen;
+  if (at > end) return violation('the packet is shorter than its fields', '§2.2.3');
+  const rawTopic = bytes.subarray(topicStart, at);
   if (!isUtf8(rawTopic)) return violation('a UTF-8 string field is not well-formed UTF-8', '§1.5.3');
-  const topic = rawTopic.toString('utf8');
+  const isBuf = Buffer.isBuffer(bytes);
+  const topic = isBuf ? bytes.toString('utf8', topicStart, at) : Buffer.from(rawTopic.buffer, rawTopic.byteOffset, rawTopic.byteLength).toString('utf8');
   if (topic.includes('\u0000')) return violation('a UTF-8 string field contains U+0000', '§1.5.3');
   let packetId = null;
   if (qos > 0) {
-    if (at + 2 > body.length) return violation('the packet is shorter than its fields', '§2.2.3');
-    packetId = body.readUInt16BE(at);
+    if (at + 2 > end) return violation('the packet is shorter than its fields', '§2.2.3');
+    packetId = (bytes[at] << 8) | bytes[at + 1];
     at += 2;
   }
   const p = topicNameProblem(topic);
   if (p) return violation(`Topic Name: ${p}`, '§3.3.2.1');
   if (packetId === 0) return violation('Packet Identifier is 0', '§2.3.1');
-  return { type: PACKET.PUBLISH, dup, qos, retain, topic, packetId, payload: Buffer.from(body.subarray(at)) };
+  const payloadLen = end - at;
+  const payload = Buffer.allocUnsafe(payloadLen);
+  if (payloadLen) {
+    if (isBuf) bytes.copy(payload, 0, at, end);
+    else payload.set(bytes.subarray(at, end), 0);
+  }
+  return { type: PACKET.PUBLISH, dup, qos, retain, topic, packetId, payload };
 }
 
 function decodeSubscribe(body) {
@@ -202,38 +193,50 @@ function decodeUnsubscribe(body) {
 }
 
 /* 只带报文标识符的确认报文：剩余长度恰好 2（§3.4–3.7） */
-function decodeAck(type, body) {
-  if (body.length !== 2) return violation(`${packetName(type)} must have a remaining length of 2`, '§3.4–3.7');
-  const packetId = body.readUInt16BE(0);
+function decodeAck(type, bytes, start, end) {
+  if (end - start !== 2) return violation(`${packetName(type)} must have a remaining length of 2`, '§3.4–3.7');
+  const packetId = (bytes[start] << 8) | bytes[start + 1];
   return packetId === 0 ? violation('Packet Identifier is 0', '§2.3.1') : { type, packetId };
 }
 
 const NAMES = Object.fromEntries(Object.entries(PACKET).map(([k, v]) => [v, k]));
 export const packetName = (type) => NAMES[type] ?? `type ${type}`;
+const finish = (p, length) => (p.violation ? p : { packet: p, length });
 
 /**
  * 字节流开头的一个完整控制报文（服务器视角：解码客户端可以发的报文）：{packet, length}；未收全返回 null；违反规范返回 {violation, section}。
  * 只有客户端到服务器方向的报文会被接受：CONNACK、SUBACK、UNSUBACK、PINGRESP 与保留类型 0 / 15 都是违规（§2.2.1）。
  */
 export function decodePacket(bytes) {
-  if (!bytes.length) return null;
-  const len = remainingLength(bytes, 1);
-  if (len === null) return null;
-  if (len.malformed) return violation('Remaining Length uses more than four bytes', '§2.2.3');
-  const total = 1 + len.bytes + len.value;
-  if (bytes.length < total) return null;
-  const type = bytes[0] >> 4; const flags = bytes[0] & 0x0f;
-  const body = bytes.subarray(1 + len.bytes, total);
-  const done = (p) => (p.violation ? p : { packet: p, length: total });
-  if (type !== PACKET.PUBLISH && flags !== (RESERVED_FLAGS[type] ?? 0)) return violation(`${packetName(type)} has invalid fixed-header flags`, '§2.2.2');
+  const blen = bytes.length;
+  if (blen < 2) return null;
+  const b1 = bytes[1];
+  let bodyStart;
+  let total;
+  if (b1 < 0x80) {
+    bodyStart = 2;
+    total = 2 + b1;
+  } else {
+    const len = remainingLength(bytes, 1);
+    if (len === null) return null;
+    if (len.malformed) return violation('Remaining Length uses more than four bytes', '§2.2.3');
+    bodyStart = 1 + len.bytes;
+    total = bodyStart + len.value;
+  }
+  if (blen < total) return null;
+  const b0 = bytes[0];
+  const type = b0 >> 4;
+  const flags = b0 & 0x0f;
+  if (type === PACKET.PUBLISH) return finish(decodePublish(flags, bytes, bodyStart, total), total);
+  if (flags !== (RESERVED_FLAGS[type] ?? 0)) return violation(`${packetName(type)} has invalid fixed-header flags`, '§2.2.2');
   switch (type) {
-    case PACKET.CONNECT: return done(decodeConnect(body));
-    case PACKET.PUBLISH: return done(decodePublish(flags, body));
-    case PACKET.PUBACK: case PACKET.PUBREC: case PACKET.PUBREL: case PACKET.PUBCOMP: return done(decodeAck(type, body));
-    case PACKET.SUBSCRIBE: return done(decodeSubscribe(body));
-    case PACKET.UNSUBSCRIBE: return done(decodeUnsubscribe(body));
+    case PACKET.PUBACK: case PACKET.PUBREC: case PACKET.PUBREL: case PACKET.PUBCOMP:
+      return finish(decodeAck(type, bytes, bodyStart, total), total);
     case PACKET.PINGREQ: case PACKET.DISCONNECT:
-      return body.length ? violation(`${packetName(type)} must have a remaining length of 0`, '§3.12 / §3.14') : done({ type });
+      return total !== bodyStart ? violation(`${packetName(type)} must have a remaining length of 0`, '§3.12 / §3.14') : { packet: { type }, length: total };
+    case PACKET.CONNECT: return finish(decodeConnect(bytes.subarray(bodyStart, total)), total);
+    case PACKET.SUBSCRIBE: return finish(decodeSubscribe(bytes.subarray(bodyStart, total)), total);
+    case PACKET.UNSUBSCRIBE: return finish(decodeUnsubscribe(bytes.subarray(bodyStart, total)), total);
     default: return violation(`a client must not send ${packetName(type)}`, '§2.2.1');
   }
 }
@@ -289,31 +292,123 @@ export function publishPacket({ topic, payload, qos, retain, dup = false, packet
 }
 
 /* ---------------- 客户端发出的报文（对端模型与测试用） ---------------- */
+function writeUtf8Field(out, pos, s, byteLen) {
+  out.writeUInt16BE(byteLen, pos);
+  if (byteLen) out.write(s, pos + 2, byteLen, 'utf8');
+  return pos + 2 + byteLen;
+}
+
 export function connectPacket({ protocolName = 'MQTT', level = 4, clientId = '', cleanSession = true, keepAlive = 60, will = null, username = null, password = null }) {
   const flags = (cleanSession ? 2 : 0) | (will ? 4 | (will.qos << 3) | (will.retain ? 0x20 : 0) : 0) | (password !== null ? 0x40 : 0) | (username !== null ? 0x80 : 0);
-  const body = Buffer.concat([
-    utf8String(protocolName), Buffer.from([level, flags]), u16(keepAlive), utf8String(clientId),
-    ...(will ? [utf8String(will.topic), binary(Buffer.from(will.payload))] : []),
-    ...(username !== null ? [utf8String(username)] : []), ...(password !== null ? [binary(Buffer.from(password))] : []),
-  ]);
-  return packet(PACKET.CONNECT, 0, body);
+  const protoLen = Buffer.byteLength(protocolName, 'utf8');
+  const idLen = Buffer.byteLength(clientId, 'utf8');
+  let willTopicLen = 0;
+  let willPayload = null;
+  if (will) {
+    willTopicLen = Buffer.byteLength(will.topic, 'utf8');
+    willPayload = Buffer.isBuffer(will.payload) ? will.payload : Buffer.from(will.payload);
+  }
+  const userLen = username !== null ? Buffer.byteLength(username, 'utf8') : 0;
+  const passBuf = password !== null ? (Buffer.isBuffer(password) ? password : Buffer.from(password)) : null;
+  const bodyLen = 2 + protoLen + 4 + 2 + idLen
+    + (will ? 2 + willTopicLen + 2 + willPayload.length : 0)
+    + (username !== null ? 2 + userLen : 0)
+    + (passBuf !== null ? 2 + passBuf.length : 0);
+  if (bodyLen > MAX_REMAINING) throw new RangeError(`MQTT remaining length ${bodyLen} is outside 0..${MAX_REMAINING}`);
+  const out = Buffer.allocUnsafe(1 + remainingLengthSize(bodyLen) + bodyLen);
+  out[0] = PACKET.CONNECT << 4;
+  let pos = writeRemainingLength(out, 1, bodyLen);
+  pos = writeUtf8Field(out, pos, protocolName, protoLen);
+  out[pos++] = level;
+  out[pos++] = flags;
+  out.writeUInt16BE(keepAlive, pos); pos += 2;
+  pos = writeUtf8Field(out, pos, clientId, idLen);
+  if (will) {
+    pos = writeUtf8Field(out, pos, will.topic, willTopicLen);
+    out.writeUInt16BE(willPayload.length, pos); pos += 2;
+    if (willPayload.length) { willPayload.copy(out, pos); pos += willPayload.length; }
+  }
+  if (username !== null) pos = writeUtf8Field(out, pos, username, userLen);
+  if (passBuf !== null) {
+    out.writeUInt16BE(passBuf.length, pos); pos += 2;
+    if (passBuf.length) passBuf.copy(out, pos);
+  }
+  return out;
 }
-export const subscribePacket = (packetId, filters) => packet(PACKET.SUBSCRIBE, 2, Buffer.concat([u16(packetId), ...filters.flatMap(({ filter, qos }) => [utf8String(filter), Buffer.from([qos])])]));
-export const unsubscribePacket = (packetId, filters) => packet(PACKET.UNSUBSCRIBE, 2, Buffer.concat([u16(packetId), ...filters.map(utf8String)]));
-export const pingreq = () => packet(PACKET.PINGREQ, 0);
-export const disconnect = () => packet(PACKET.DISCONNECT, 0);
+
+export function subscribePacket(packetId, filters) {
+  const n = filters.length;
+  const lens = new Array(n);
+  let bodyLen = 2;
+  for (let i = 0; i < n; i++) {
+    const flen = Buffer.byteLength(filters[i].filter, 'utf8');
+    lens[i] = flen;
+    bodyLen += 2 + flen + 1;
+  }
+  if (bodyLen > MAX_REMAINING) throw new RangeError(`MQTT remaining length ${bodyLen} is outside 0..${MAX_REMAINING}`);
+  const out = Buffer.allocUnsafe(1 + remainingLengthSize(bodyLen) + bodyLen);
+  out[0] = (PACKET.SUBSCRIBE << 4) | 2;
+  let pos = writeRemainingLength(out, 1, bodyLen);
+  out.writeUInt16BE(packetId, pos); pos += 2;
+  for (let i = 0; i < n; i++) {
+    pos = writeUtf8Field(out, pos, filters[i].filter, lens[i]);
+    out[pos++] = filters[i].qos;
+  }
+  return out;
+}
+
+export function unsubscribePacket(packetId, filters) {
+  const n = filters.length;
+  const lens = new Array(n);
+  let bodyLen = 2;
+  for (let i = 0; i < n; i++) {
+    const flen = Buffer.byteLength(filters[i], 'utf8');
+    lens[i] = flen;
+    bodyLen += 2 + flen;
+  }
+  if (bodyLen > MAX_REMAINING) throw new RangeError(`MQTT remaining length ${bodyLen} is outside 0..${MAX_REMAINING}`);
+  const out = Buffer.allocUnsafe(1 + remainingLengthSize(bodyLen) + bodyLen);
+  out[0] = (PACKET.UNSUBSCRIBE << 4) | 2;
+  let pos = writeRemainingLength(out, 1, bodyLen);
+  out.writeUInt16BE(packetId, pos); pos += 2;
+  for (let i = 0; i < n; i++) pos = writeUtf8Field(out, pos, filters[i], lens[i]);
+  return out;
+}
+
+export function pingreq() {
+  const out = Buffer.allocUnsafe(2);
+  out[0] = PACKET.PINGREQ << 4; out[1] = 0;
+  return out;
+}
+export function disconnect() {
+  const out = Buffer.allocUnsafe(2);
+  out[0] = PACKET.DISCONNECT << 4; out[1] = 0;
+  return out;
+}
 
 /* 服务器发给客户端的报文的解码（测试与对端模型读 broker 的输出）：PUBLISH 用同一套规则，其余按固定格式 */
 export function decodeServerPacket(bytes) {
-  const len = remainingLength(bytes, 1);
-  if (!bytes.length || len === null || len.malformed || bytes.length < 1 + len.bytes + len.value) return null;
-  const type = bytes[0] >> 4; const flags = bytes[0] & 0x0f; const body = bytes.subarray(1 + len.bytes, 1 + len.bytes + len.value);
-  const length = 1 + len.bytes + len.value;
-  if (type === PACKET.PUBLISH) return { packet: decodePublish(flags, body), length };
-  if (type === PACKET.CONNACK) return { packet: { type, sessionPresent: Boolean(body[0] & 1), returnCode: body[1] }, length };
-  if (type === PACKET.SUBACK) return { packet: { type, packetId: body.readUInt16BE(0), codes: [...body.subarray(2)] }, length };
+  const blen = bytes.length;
+  if (blen < 2) return null;
+  const b1 = bytes[1];
+  let bodyStart;
+  let length;
+  if (b1 < 0x80) {
+    bodyStart = 2;
+    length = 2 + b1;
+  } else {
+    const len = remainingLength(bytes, 1);
+    if (len === null || len.malformed) return null;
+    bodyStart = 1 + len.bytes;
+    length = bodyStart + len.value;
+  }
+  if (blen < length) return null;
+  const type = bytes[0] >> 4; const flags = bytes[0] & 0x0f;
+  if (type === PACKET.PUBLISH) return { packet: decodePublish(flags, bytes, bodyStart, length), length };
+  if (type === PACKET.CONNACK) return { packet: { type, sessionPresent: Boolean(bytes[bodyStart] & 1), returnCode: bytes[bodyStart + 1] }, length };
+  if (type === PACKET.SUBACK) return { packet: { type, packetId: (bytes[bodyStart] << 8) | bytes[bodyStart + 1], codes: [...bytes.subarray(bodyStart + 2, length)] }, length };
   if (type === PACKET.PINGRESP) return { packet: { type }, length };
-  return { packet: { type, packetId: body.length >= 2 ? body.readUInt16BE(0) : null }, length };
+  return { packet: { type, packetId: length - bodyStart >= 2 ? (bytes[bodyStart] << 8) | bytes[bodyStart + 1] : null }, length };
 }
 
 /* ---------------- 主题（§4.7） ---------------- */

@@ -113,8 +113,18 @@ export const BR_EDR_NAMES = {
   0x0c5b: 'Write_Default_Erroneous_Data_Reporting', 0x0c7a: 'Write_Secure_Connections_Host_Support',
 };
 
-const addressKey = (type, bytes) => `${type & 1}:${Buffer.from(bytes).toString('hex')}`;
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const addressKey = (type, bytes) => {
+  if (bytes.length === 6) {
+    return `${type & 1}:${HEX_BYTE[bytes[0]]}${HEX_BYTE[bytes[1]]}${HEX_BYTE[bytes[2]]}${HEX_BYTE[bytes[3]]}${HEX_BYTE[bytes[4]]}${HEX_BYTE[bytes[5]]}`;
+  }
+  let hex = `${type & 1}:`;
+  for (let i = 0; i < bytes.length; i++) hex += HEX_BYTE[bytes[i]];
+  return hex;
+};
 const inWindow = (now, start, interval, window) => window >= interval || ((now - start) % interval) < window;
+const LE_META_MASK = 1n << 61n;
+const LE_SUB_MASK = [0n, 1n, 2n, 4n, 8n];
 
 const EMPTY_EVENT = Buffer.alloc(0);
 const event = (code, params) => {
@@ -215,17 +225,22 @@ export class BleController {
   emit(code, params) {
     const bit = EVENT_MASK_BIT[code];
     if (bit !== undefined && !((this.eventMask >> bit) & 1n)) return;
-    if (code === EVENT.LE_META && !((this.leEventMask >> BigInt(params[0] - 1)) & 1n)) return;
+    if (code === EVENT.LE_META) {
+      const sub = params[0];
+      const subMask = sub < LE_SUB_MASK.length ? LE_SUB_MASK[sub] : (1n << BigInt(sub - 1));
+      if (!(this.leEventMask & subMask)) return;
+    }
     this.queue.push(event(code, params));
   }
 
   fromHost(packet) {
-    if (packet[0] === H4.COMMAND) this.command(packet.readUInt16LE(1), packet.subarray(4));
-    if (packet[0] === H4.ACL) this.acl(packet);
+    const t = packet[0];
+    if (t === H4.COMMAND) this.command(packet.readUInt16LE(1), packet.subarray(4));
+    else if (t === H4.ACL) this.acl(packet);
   }
 
   command(opcode, params) {
-    for (const peer of this.peers) peer.onCommand?.(opcode, params);
+    for (let i = 0; i < this.peers.length; i++) this.peers[i].onCommand?.(opcode, params);
     const async = ASYNC[opcode];
     if (async) {
       const out = async.run(this, params);
@@ -236,13 +251,17 @@ export class BleController {
     const known = COMMANDS[opcode];
     if (!known) {
       this.refused.set(opcode, (this.refused.get(opcode) ?? 0) + 1);
-      this.queue.push(statusShaped(opcode) ? commandStatus(opcode, STATUS.UNKNOWN_COMMAND) : commandComplete(opcode, STATUS.UNKNOWN_COMMAND, []));
+      this.queue.push(statusShaped(opcode) ? commandStatus(opcode, STATUS.UNKNOWN_COMMAND) : commandComplete(opcode, STATUS.UNKNOWN_COMMAND, EMPTY_EVENT));
       return;
     }
     const r = typeof known.returns === 'function' ? known.returns(this, params) : known.returns;
-    const { status = STATUS.OK, params: out = r, after = [] } = Array.isArray(r) ? {} : r;
-    this.queue.push(commandComplete(opcode, status, out));
-    for (const e of after) this.emit(...e);
+    if (Array.isArray(r)) {
+      this.queue.push(commandComplete(opcode, STATUS.OK, r));
+      return;
+    }
+    this.queue.push(commandComplete(opcode, r.status ?? STATUS.OK, r.params));
+    const after = r.after;
+    if (after) for (let i = 0; i < after.length; i++) this.emit(...after[i]);
   }
 
   /* 针对已有连接的异步命令：句柄不存在时 Command Status 报 Unknown Connection Identifier */
@@ -265,7 +284,19 @@ export class BleController {
     while (this.links.has(handle)) handle++;
     this.links.set(handle, { peer, role });
     this.peerHandles.set(peer, handle);
-    this.emit(EVENT.LE_META, [LE_EVENT.CONNECTION_COMPLETE, STATUS.OK, ...u16(handle), role, addressType, ...address, ...u16(intervalSlots), ...u16(latency), ...u16(timeout), 0x00]);
+    if ((this.eventMask & LE_META_MASK) && (this.leEventMask & LE_SUB_MASK[LE_EVENT.CONNECTION_COMPLETE])) {
+      const out = Buffer.allocUnsafe(22);
+      out[0] = H4.EVENT; out[1] = EVENT.LE_META; out[2] = 19;
+      out[3] = LE_EVENT.CONNECTION_COMPLETE; out[4] = STATUS.OK;
+      out[5] = handle & 0xff; out[6] = (handle >> 8) & 0xff;
+      out[7] = role; out[8] = addressType;
+      for (let i = 0; i < 6; i++) out[9 + i] = address[i];
+      out[15] = intervalSlots & 0xff; out[16] = (intervalSlots >> 8) & 0xff;
+      out[17] = latency & 0xff; out[18] = (latency >> 8) & 0xff;
+      out[19] = timeout & 0xff; out[20] = (timeout >> 8) & 0xff;
+      out[21] = 0x00;
+      this.queue.push(out);
+    }
     return handle;
   }
 
@@ -338,16 +369,30 @@ export class BleController {
     }
     if (!s.enabled || !inWindow(now, s.startUs, s.intervalUs, s.windowUs)) return { connected: false, reported: false, scanned: false };
     if ((s.filter & 1) && !this.acceptList.has(key)) return { connected: false, reported: false, scanned: false };
-    const report = (type, data, seenKey) => {
+    const emitReport = (type, data, seenKey) => {
       if (s.filterDuplicates && s.seen.has(seenKey)) return false;
       s.seen.add(seenKey);
-      this.emit(EVENT.LE_META, [LE_EVENT.ADVERTISING_REPORT, 1, type, adv.addressType, ...adv.address, data.length, ...data, adv.rssi & 0xff]);
+      if ((this.eventMask & LE_META_MASK) && (this.leEventMask & LE_SUB_MASK[LE_EVENT.ADVERTISING_REPORT])) {
+        const dlen = data.length;
+        const out = Buffer.allocUnsafe(15 + dlen);
+        out[0] = H4.EVENT; out[1] = EVENT.LE_META; out[2] = 12 + dlen;
+        out[3] = LE_EVENT.ADVERTISING_REPORT; out[4] = 1; out[5] = type; out[6] = adv.addressType;
+        const addr = adv.address;
+        out[7] = addr[0]; out[8] = addr[1]; out[9] = addr[2]; out[10] = addr[3]; out[11] = addr[4]; out[12] = addr[5];
+        out[13] = dlen;
+        if (dlen) {
+          if (Buffer.isBuffer(data)) data.copy(out, 14);
+          else out.set(data, 14);
+        }
+        out[14 + dlen] = adv.rssi & 0xff;
+        this.queue.push(out);
+      }
       return true;
     };
-    const reported = report(ADV_TYPE[adv.type], adv.data, `adv:${key}`);
+    const reported = emitReport(ADV_TYPE[adv.type], adv.data, `adv:${key}`);
     const scannable = adv.type === 'ADV_IND' || adv.type === 'ADV_SCAN_IND';
     const scanned = s.type === 1 && scannable;
-    if (scanned) report(ADV_TYPE.SCAN_RSP, adv.scanResponse, `rsp:${key}`);
+    if (scanned) emitReport(ADV_TYPE.SCAN_RSP, adv.scanResponse, `rsp:${key}`);
     return { connected: false, reported, scanned };
   }
 }

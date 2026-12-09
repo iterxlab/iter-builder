@@ -22,22 +22,67 @@ const PROTO_VERSION = 1;
 /* 心跳周期（模拟时间，µs）：这里没有需要时间通知的部件，取 1 s，每秒一条，网格点上取走 */
 const QUANTUM_US = 1_000_000;
 
-const varint = (value) => {
-  const out = []; let v = value >>> 0;
-  do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
-  return out;
+const varintLen = (value) => {
+  const v = value >>> 0;
+  if (v < 0x80) return 1;
+  if (v < 0x4000) return 2;
+  if (v < 0x200000) return 3;
+  if (v < 0x10000000) return 4;
+  return 5;
 };
-const field = (no, wire, payload) => [...varint((no << 3) | wire), ...payload];
-const uint = (no, v) => field(no, 0, varint(v));
-const bytes = (no, b) => field(no, 2, [...varint(b.length), ...b]);
-const text = (no, s) => bytes(no, [...Buffer.from(s, 'utf8')]);
+const writeVarint = (buf, pos, value) => {
+  let v = value >>> 0;
+  do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; buf[pos++] = b; } while (v);
+  return pos;
+};
+
+/* Register{protoVersion 1, name 2, claims 3: Claim{analog 5: AnalogClaim{pin 1}}} 装进 EmulatorMessage 字段 4 */
+function encodeRegister(name, gpio) {
+  const nameBytes = Buffer.from(name, 'utf8');
+  const analogClaimLen = 1 + varintLen(gpio);
+  const claimLen = 1 + varintLen(analogClaimLen) + analogClaimLen;
+  const regLen = 2 /* field 1: PROTO_VERSION=1 */
+    + 1 + varintLen(nameBytes.length) + nameBytes.length
+    + 1 + varintLen(claimLen) + claimLen;
+  const out = new Uint8Array(1 + varintLen(regLen) + regLen);
+  let pos = 0;
+  out[pos++] = (4 << 3) | 2;
+  pos = writeVarint(out, pos, regLen);
+  out[pos++] = (1 << 3) | 0;
+  out[pos++] = PROTO_VERSION;
+  out[pos++] = (2 << 3) | 2;
+  pos = writeVarint(out, pos, nameBytes.length);
+  out.set(nameBytes, pos);
+  pos += nameBytes.length;
+  out[pos++] = (3 << 3) | 2;
+  pos = writeVarint(out, pos, claimLen);
+  out[pos++] = (5 << 3) | 2;
+  pos = writeVarint(out, pos, analogClaimLen);
+  out[pos++] = (1 << 3) | 0;
+  writeVarint(out, pos, gpio);
+  return out;
+}
+
+/* AnalogDrive{pin 1, millivolts 2} 装进 EmulatorMessage 字段 13 */
+function encodeAnalogDrive(gpio, millivolts) {
+  const innerLen = 1 + varintLen(gpio) + 1 + varintLen(millivolts);
+  const out = new Uint8Array(1 + varintLen(innerLen) + innerLen);
+  let pos = 0;
+  out[pos++] = (13 << 3) | 2;
+  pos = writeVarint(out, pos, innerLen);
+  out[pos++] = (1 << 3) | 0;
+  pos = writeVarint(out, pos, gpio);
+  out[pos++] = (2 << 3) | 0;
+  writeVarint(out, pos, millivolts);
+  return out;
+}
 
 /* 只解码需要的一层：字段号 → 值（varint 为数，长度前缀为字节），其余线型跳过 */
 function fields(buf) {
   const out = new Map(); let i = 0;
-  const readVarint = () => { let v = 0; let shift = 0; let b; do { b = buf[i++]; v += (b & 0x7f) * 2 ** shift; shift += 7; } while (b & 0x80); return v; };
+  const readVarint = () => { let v = 0; let mult = 1; let b; do { b = buf[i++]; v += (b & 0x7f) * mult; mult *= 128; } while (b & 0x80); return v; };
   while (i < buf.length) {
-    const key = readVarint(); const no = Math.floor(key / 8); const wire = key & 7;
+    const key = readVarint(); const no = key >>> 3; const wire = key & 7;
     if (wire === 0) out.set(no, readVarint());
     else if (wire === 2) { const n = readVarint(); out.set(no, buf.subarray(i, i + n)); i += n; }
     else if (wire === 1) i += 8;
@@ -45,11 +90,6 @@ function fields(buf) {
     else throw new Error(`esp-emu co-sim frame with unknown wire type ${wire}`);
   }
   return out;
-}
-
-function unpack(frame) {
-  const n = frame[0] | (frame[1] << 8);
-  return { topic: Buffer.from(frame.subarray(2, 2 + n)).toString('utf8'), message: frame.subarray(2 + n) };
 }
 
 export function createPadAnalog({ chip, version }) {
@@ -61,18 +101,22 @@ export function createPadAnalog({ chip, version }) {
     for (;;) {
       const frame = emu.cosim_take_outbound();
       if (!frame || !frame.length) return;
-      const { topic, message } = unpack(frame);
-      if (!topic.startsWith('@')) continue; // 广播：时钟心跳，没有部件需要它
-      const ack = fields(message).get(5);
-      if (ack) { const f = fields(ack); acks.set(topic.slice(1), { accepted: f.get(5) === 1, reason: f.has(6) ? Buffer.from(f.get(6)).toString('utf8') : '' }); }
+      const n = frame[0] | (frame[1] << 8);
+      if (n === 0 || frame[2] !== 64 /* '@' */) continue; // 广播：时钟心跳，没有部件需要它
+      const ack = fields(frame.subarray(2 + n)).get(5);
+      if (ack) {
+        const f = fields(ack);
+        const target = Buffer.from(frame.subarray(3, 2 + n)).toString('utf8');
+        acks.set(target, { accepted: f.get(5) === 1, reason: f.has(6) ? Buffer.from(f.get(6)).toString('utf8') : '' });
+      }
     }
   };
-  const send = (name, message) => { emu.cosim_push_inbound(name, new Uint8Array(message)); emu.cosim_service(); take(); };
+  const send = (name, message) => { emu.cosim_push_inbound(name, message); emu.cosim_service(); take(); };
   const claim = (gpio) => {
     const name = `iterb-adc-${gpio}`;
     if (!attached) { emu.cosim_attach(QUANTUM_US); attached = true; }
     acks.delete(name);
-    send(name, bytes(4, [...uint(1, PROTO_VERSION), ...text(2, name), ...bytes(3, bytes(5, uint(1, gpio)))]));
+    send(name, encodeRegister(name, gpio));
     const ack = acks.get(name);
     if (!ack) {
       throw fail('SIM_ENGINE_BROKEN', `esp-emu ${version} did not answer the analog claim on GPIO${gpio} (${chip})`, { exit: EXIT.ENV, details: { engine: 'esp-emu', engineVersion: version, chip, pin: `GPIO${gpio}` } });
@@ -92,7 +136,7 @@ export function createPadAnalog({ chip, version }) {
       if (!(volts >= 0)) throw new Error(`invalid pad voltage ${volts} V on GPIO${gpio}`);
       if (!emu) return;
       const name = parts.get(gpio) ?? claim(gpio);
-      send(name, bytes(13, [...uint(1, gpio), ...uint(2, Math.round(volts * 1000))]));
+      send(name, encodeAnalogDrive(gpio, Math.round(volts * 1000)));
     },
     /* 网格点：取走心跳等广播（不取会在模拟器里堆着） */
     drain() { if (emu && attached) take(); },

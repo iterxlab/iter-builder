@@ -25,46 +25,94 @@ export function nvsCrc32(data, prev = 0xffffffff) {
   return crc32(ArrayBuffer.isView(data) ? data : Uint8Array.from(data), prev);
 }
 
-function entry({ ns, type, span = 1, chunk = CHUNK_ANY, key, data }) {
-  const e = Buffer.alloc(ENTRY, 0xff);
-  e[0] = ns; e[1] = type; e[2] = span; e[3] = chunk;
-  const k = Buffer.alloc(KEY_BYTES, 0);
-  if (Buffer.byteLength(key) >= KEY_BYTES) throw new Error(`NVS key "${key}" is longer than ${KEY_BYTES - 1} bytes`);
-  k.write(key, 'utf8'); k.copy(e, 8);
-  data.copy(e, 24);
-  e.writeUInt32LE(nvsCrc32(e.subarray(8, 32), nvsCrc32(e.subarray(0, 4))), 4);
-  return e;
+function writeEntryHeader(out, idx, ns, type, span, chunk, key, keyLen) {
+  const off = FIRST_ENTRY + idx * ENTRY;
+  out[off] = ns; out[off + 1] = type; out[off + 2] = span; out[off + 3] = chunk;
+  out.fill(0, off + 8, off + 24);
+  if (keyLen) out.write(key, off + 8, keyLen, 'utf8');
+  return off;
 }
 
-function primitive(ns, key, type, value) {
-  const data = Buffer.alloc(8, 0xff);
-  const bytes = PRIMITIVE_BYTES[type];
-  data.writeUIntLE(bytes === 4 ? value >>> 0 : value & ((1 << (bytes * 8)) - 1), 0, bytes);
-  return [entry({ ns, type, key, data })];
+function finishEntry(out, idx, off) {
+  out.writeUInt32LE(nvsCrc32(out.subarray(off + 8, off + 32), nvsCrc32(out.subarray(off, off + 4))), off + 4);
+  out[32 + (idx >> 2)] &= ~(1 << ((idx & 3) * 2));
 }
 
-/* 变长数据：头条目 + ceil(n/32) 个原始数据条目（不足补 0xFF） */
-function spanned(ns, key, type, chunk, bytes) {
-  const data = Buffer.alloc(8, 0xff);
-  data.writeUInt16LE(bytes.length, 0); data.writeUInt32LE(nvsCrc32(bytes), 4);
-  const raw = Buffer.alloc(Math.ceil(bytes.length / ENTRY) * ENTRY, 0xff); bytes.copy(raw);
-  const span = 1 + raw.length / ENTRY;
-  return [entry({ ns, type, span, chunk, key, data }), ...Array.from({ length: span - 1 }, (_, i) => raw.subarray(i * ENTRY, (i + 1) * ENTRY))];
+function writePrimitive(out, idx, ns, key, type, value) {
+  const keyLen = Buffer.byteLength(key);
+  if (keyLen >= KEY_BYTES) throw new Error(`NVS key "${key}" is longer than ${KEY_BYTES - 1} bytes`);
+  if (idx < ENTRIES_PER_PAGE) {
+    const off = writeEntryHeader(out, idx, ns, type, 1, CHUNK_ANY, key, keyLen);
+    const bytes = PRIMITIVE_BYTES[type];
+    out.writeUIntLE(bytes === 4 ? value >>> 0 : value & ((1 << (bytes * 8)) - 1), off + 24, bytes);
+    finishEntry(out, idx, off);
+  }
+  return idx + 1;
+}
+
+/* 变长数据：直接写入 out 的头条目 + ceil(n/32) 个原始数据条目（不足已为 0xFF） */
+function writeSpannedBytes(out, idx, ns, key, type, chunk, bytes) {
+  const keyLen = Buffer.byteLength(key);
+  if (keyLen >= KEY_BYTES) throw new Error(`NVS key "${key}" is longer than ${KEY_BYTES - 1} bytes`);
+  const dataEntries = Math.ceil(bytes.length / ENTRY);
+  const span = 1 + dataEntries;
+  if (idx + span <= ENTRIES_PER_PAGE) {
+    const off = writeEntryHeader(out, idx, ns, type, span, chunk, key, keyLen);
+    out.writeUInt16LE(bytes.length, off + 24);
+    out.writeUInt32LE(nvsCrc32(bytes), off + 28);
+    finishEntry(out, idx, off);
+    if (bytes.length) bytes.copy(out, FIRST_ENTRY + (idx + 1) * ENTRY);
+    for (let s = 1; s < span; s++) {
+      const slot = idx + s;
+      out[32 + (slot >> 2)] &= ~(1 << ((slot & 3) * 2));
+    }
+  }
+  return idx + span;
+}
+
+function writeSpannedStr(out, idx, ns, key, value) {
+  const keyLen = Buffer.byteLength(key);
+  if (keyLen >= KEY_BYTES) throw new Error(`NVS key "${key}" is longer than ${KEY_BYTES - 1} bytes`);
+  const byteLen = Buffer.byteLength(value, 'utf8');
+  const totalLen = byteLen + 1;
+  const span = 1 + Math.ceil(totalLen / ENTRY);
+  if (idx + span <= ENTRIES_PER_PAGE) {
+    const dataOff = FIRST_ENTRY + (idx + 1) * ENTRY;
+    if (byteLen) out.write(value, dataOff, byteLen, 'utf8');
+    out[dataOff + byteLen] = 0;
+    const off = writeEntryHeader(out, idx, ns, NVS_TYPE.STR, span, CHUNK_ANY, key, keyLen);
+    out.writeUInt16LE(totalLen, off + 24);
+    out.writeUInt32LE(nvsCrc32(out.subarray(dataOff, dataOff + totalLen)), off + 28);
+    finishEntry(out, idx, off);
+    for (let s = 1; s < span; s++) {
+      const slot = idx + s;
+      out[32 + (slot >> 2)] &= ~(1 << ((slot & 3) * 2));
+    }
+  }
+  return idx + span;
 }
 
 /* version 2 的 blob：一个数据块（chunk 0）+ 索引条目 */
-function blob(ns, key, bytes) {
-  const index = Buffer.alloc(8, 0xff);
-  index.writeUInt32LE(bytes.length, 0); index[4] = 1; index[5] = 0;
-  return [...spanned(ns, key, NVS_TYPE.BLOB_DATA, 0, bytes), entry({ ns, type: NVS_TYPE.BLOB_IDX, key, data: index })];
+function writeBlob(out, idx, ns, key, value) {
+  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(value);
+  idx = writeSpannedBytes(out, idx, ns, key, NVS_TYPE.BLOB_DATA, 0, bytes);
+  if (idx < ENTRIES_PER_PAGE) {
+    const keyLen = Buffer.byteLength(key);
+    const off = writeEntryHeader(out, idx, ns, NVS_TYPE.BLOB_IDX, 1, CHUNK_ANY, key, keyLen);
+    out.writeUInt32LE(bytes.length, off + 24);
+    out[off + 28] = 1;
+    out[off + 29] = 0;
+    finishEntry(out, idx, off);
+  }
+  return idx + 1;
 }
 
-function encode(ns, key, { type, value }) {
-  if (type === 'blob') return blob(ns, key, Buffer.from(value));
-  if (type === 'str') return spanned(ns, key, NVS_TYPE.STR, CHUNK_ANY, Buffer.concat([Buffer.from(value, 'utf8'), Buffer.from([0])]));
+function writeItem(out, idx, ns, key, { type, value }) {
+  if (type === 'blob') return writeBlob(out, idx, ns, key, value);
+  if (type === 'str') return writeSpannedStr(out, idx, ns, key, value);
   const code = NVS_TYPE[type.toUpperCase()];
   if (!PRIMITIVE_BYTES[code]) throw new Error(`NVS type ${type} is not supported`);
-  return primitive(ns, key, code, value);
+  return writePrimitive(out, idx, ns, key, code, value);
 }
 
 /**
@@ -73,20 +121,17 @@ function encode(ns, key, { type, value }) {
  */
 export function nvsPartition(size, namespaces) {
   if (size < 2 * PAGE || size % PAGE) throw new Error(`NVS partition size ${size} is not a multiple of ${PAGE} with at least two pages`);
-  const entries = [];
-  Object.entries(namespaces).forEach(([name, keys], i) => {
-    const ns = i + 1;
-    entries.push(...primitive(0, name, NVS_TYPE.U8, ns));
-    for (const [key, item] of Object.entries(keys)) entries.push(...encode(ns, key, item));
-  });
-  if (entries.length > ENTRIES_PER_PAGE) throw new Error(`NVS seed needs ${entries.length} entries, more than one page (${ENTRIES_PER_PAGE})`);
   const out = Buffer.alloc(size, 0xff);
   out.writeUInt32LE(PAGE_ACTIVE, 0); out.writeUInt32LE(0, 4); out[8] = FORMAT_V2;
   out.writeUInt32LE(nvsCrc32(out.subarray(4, 28)), 28);
-  /* 状态位图：每条目 2 位，11 = 空，10 = 已写 */
-  entries.forEach((e, i) => {
-    out[32 + (i >> 2)] &= ~(1 << ((i & 3) * 2)) & 0xff;
-    e.copy(out, FIRST_ENTRY + i * ENTRY);
-  });
+  let idx = 0;
+  let ns = 0;
+  for (const name of Object.keys(namespaces)) {
+    ns++;
+    idx = writePrimitive(out, idx, 0, name, NVS_TYPE.U8, ns);
+    const keys = namespaces[name];
+    for (const key of Object.keys(keys)) idx = writeItem(out, idx, ns, key, keys[key]);
+  }
+  if (idx > ENTRIES_PER_PAGE) throw new Error(`NVS seed needs ${idx} entries, more than one page (${ENTRIES_PER_PAGE})`);
   return out;
 }
