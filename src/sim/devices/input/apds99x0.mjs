@@ -36,15 +36,19 @@ const CHIPS = {
   },
 };
 const CMD = 0x80; const TYPE = { repeated: 0x00, increment: 0x20, reserved: 0x40, special: 0x60 };
-const SPECIAL = new Set([0x00, 0x05, 0x06, 0x07]);
 const PON = 0x01; const AEN = 0x02; const PEN = 0x04; const WEN = 0x08; const AIEN = 0x10; const PIEN = 0x20; const SAI = 0x40;
 const GAINS = [1, 8, 16, 120];
-const READ_ONLY = new Set([0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19]);
 const SCENE = { ch0: num(0, 65535, 200), ch1: num(0, 65535, 60), proximity: num(0, 1023, 80) };
 
 const define = (type) => {
   const chip = CHIPS[type];
-  const writable = new Set(chip.regs);
+  const is9930 = type === 'apds9930';
+  const stepUs = chip.stepUs;
+  const pulseUs = chip.pulseUs;
+  const proxInit = chip.proxInit;
+  const enableMask = chip.enableMask;
+  const configMask = chip.configMask;
+  const isWritable = (reg) => reg <= 0x0f || (is9930 && reg === 0x1e);
   return {
     type, ...chipsByParam('part', chip.parts), needs: ['i2c'], pins: ['sda', 'scl'], actions: ['set'],
     observations: observe({ number: 'ch0 ch1 proximity data0 data1 pdata status enable cycles ignored unmodeled', string: 'part' }, { ch0: 'counts/cycle', ch1: 'counts/cycle', proximity: 'counts' }),
@@ -56,71 +60,88 @@ const define = (type) => {
     params: { ...SCENE, part: oneOf(Object.keys(chip.parts), Object.keys(chip.parts)[0]), revision: int(0, 255, 0) },
     create(io) {
       const part = chip.parts[io.params.part];
+      const revision = io.params.revision;
+      const partId = part.id;
       const scene = { ch0: io.params.ch0, ch1: io.params.ch1, proximity: io.params.proximity };
-      let regs; let command = 0; let first = true; let shadow = 0; let timer = null; let cycles = 0; let ignored = 0; let unmodeled = 0;
-      let data = { c0: 0, c1: 0, p: 0 }; let status = 0;
+      const regs = new Uint8Array(32);
+      let command = 0; let first = true; let shadow = 0; let timer = null; let cycles = 0; let ignored = 0; let unmodeled = 0;
+      let c0 = 0; let c1 = 0; let p = 0; let status = 0;
+      let cycleEn = 0; let cycleWaitUs = 0; let cycleAlsN = 0; let cycleAlsUs = 0;
       const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
-      const cancel = () => { timer?.(); timer = null; };
-      const fresh = () => { const r = new Uint8Array(256); r[0x01] = 0xff; r[0x02] = 0xff; r[0x03] = 0xff; return r; };
+      const cancel = () => { if (timer) { timer(); timer = null; } };
       const gain = () => {
         const g = GAINS[regs[0x0f] & 3];
-        return type === 'apds9930' && (regs[0x0d] & 0x04) && g <= 8 ? g * 0.16 : g;
+        return is9930 && (regs[0x0d] & 0x04) && g <= 8 ? g * 0.16 : g;
       };
-      const step = (n) => n * chip.stepUs;
 
-      /* 一个状态机周期：按使能位排出各段，段末写结果；最后回到开头 */
+      const finishCycle = () => { cycles++; io.mark(); cycle(); };
+      const onAlsDone = () => {
+        timer = null;
+        const n = cycleAlsN;
+        const max = Math.min(65535, 1024 * n - 1); const g = gain();
+        c0 = Math.min(max, Math.floor(scene.ch0 * g * n + 1e-9));
+        c1 = Math.min(max, Math.floor(scene.ch1 * g * n + 1e-9));
+        status |= 0x01;
+        finishCycle();
+      };
+      const onWaitDone = () => {
+        timer = null;
+        if (cycleEn & AEN) timer = io.after(cycleAlsUs, onAlsDone);
+        else finishCycle();
+      };
+      const onProxDone = () => {
+        timer = null;
+        if (is9930 && regs[0x1e]) report('POFFSET (proximity offset) is not modeled', { value: regs[0x1e] });
+        if (((regs[0x0f] >> 4) & 3) !== 2) report('PDIODE is not 10 (only the Ch1 diode is defined for proximity)', { pdiode: (regs[0x0f] >> 4) & 3 });
+        p = Math.min(1023, Math.round(scene.proximity));
+        status = (status & ~0x40) | 0x02 | (is9930 && p >= 1023 ? 0x40 : 0);
+        if (cycleEn & WEN) timer = io.after(cycleWaitUs, onWaitDone);
+        else if (cycleEn & AEN) timer = io.after(cycleAlsUs, onAlsDone);
+        else finishCycle();
+      };
+
+      /* 一个状态机周期：按使能位排出各段，段末写结果；最后回到开头（零分配状态机） */
       const cycle = () => {
         cancel();
         const en = regs[0x00];
         if (!(en & PON) || !(en & (AEN | PEN | WEN))) return;
-        const phases = [];
-        if (en & PEN) {
-          const us = (chip.proxInit ? step(1) : 0) + regs[0x0e] * chip.pulseUs + (chip.proxInit ? step(1) : 0) + step(256 - regs[0x02]);
-          phases.push([us, () => {
-            if (type === 'apds9930' && regs[0x1e]) report('POFFSET (proximity offset) is not modeled', { value: regs[0x1e] });
-            if (((regs[0x0f] >> 4) & 3) !== 2) report('PDIODE is not 10 (only the Ch1 diode is defined for proximity)', { pdiode: (regs[0x0f] >> 4) & 3 });
-            data.p = Math.min(1023, Math.round(scene.proximity));
-            status = (status & ~0x40) | 0x02 | (type === 'apds9930' && data.p >= 1023 ? 0x40 : 0);
-          }]);
-        }
-        if (en & WEN) phases.push([step(256 - regs[0x03]) * ((regs[0x0d] & 0x02) ? 12 : 1), () => {}]);
+        cycleEn = en;
+        if (en & WEN) cycleWaitUs = (256 - regs[0x03]) * stepUs * ((regs[0x0d] & 0x02) ? 12 : 1);
         if (en & AEN) {
-          const n = 256 - regs[0x01];
-          phases.push([(chip.proxInit ? step(1) : 0) + step(n), () => {
-            const max = Math.min(65535, 1024 * n - 1); const g = gain();
-            data.c0 = Math.min(max, Math.floor(scene.ch0 * g * n + 1e-9)); data.c1 = Math.min(max, Math.floor(scene.ch1 * g * n + 1e-9));
-            status |= 0x01;
-          }]);
+          cycleAlsN = 256 - regs[0x01];
+          cycleAlsUs = (proxInit ? stepUs : 0) + cycleAlsN * stepUs;
         }
-        let i = 0;
-        const next = () => {
-          if (i === phases.length) { cycles++; io.mark(); cycle(); return; }
-          const [us, done] = phases[i++];
-          timer = io.after(us, () => { timer = null; done(); next(); });
-        };
-        next();
+        if (en & PEN) {
+          const us = (proxInit ? stepUs * 2 : 0) + regs[0x0e] * pulseUs + (256 - regs[0x02]) * stepUs;
+          timer = io.after(us, onProxDone);
+        } else if (en & WEN) timer = io.after(cycleWaitUs, onWaitDone);
+        else timer = io.after(cycleAlsUs, onAlsDone);
       };
-      const reset = () => { cancel(); regs = fresh(); command = 0; data = { c0: 0, c1: 0, p: 0 }; status = 0; shadow = 0; };
+      const reset = () => {
+        cancel();
+        regs.fill(0); regs[0x01] = 0xff; regs[0x02] = 0xff; regs[0x03] = 0xff;
+        command = 0; c0 = 0; c1 = 0; p = 0; status = 0; shadow = 0;
+      };
 
       const readReg = (reg) => {
         switch (reg) {
-          case 0x11: return io.params.revision;
-          case 0x12: return part.id;
+          case 0x11: return revision;
+          case 0x12: return partId;
           case 0x13: return status;
-          case 0x14: shadow = data.c0 >> 8; return data.c0 & 0xff;
-          case 0x16: shadow = data.c1 >> 8; return data.c1 & 0xff;
-          case 0x18: shadow = data.p >> 8; return data.p & 0xff;
+          case 0x14: shadow = c0 >> 8; return c0 & 0xff;
+          case 0x16: shadow = c1 >> 8; return c1 & 0xff;
+          case 0x18: shadow = p >> 8; return p & 0xff;
           case 0x15: case 0x17: case 0x19: return shadow;
           default:
-            if (!writable.has(reg)) { report('reserved register', { register: reg }); return 0; }
+            if (!isWritable(reg)) { report('reserved register', { register: reg }); return 0; }
             return regs[reg];
         }
       };
       const writeReg = (reg, value) => {
-        if (READ_ONLY.has(reg)) { ignored++; return; }
-        if (!writable.has(reg)) { report('reserved register', { register: reg }); return; }
+        if (reg >= 0x11 && reg <= 0x19) { ignored++; return; }
+        if (!isWritable(reg)) { report('reserved register', { register: reg }); return; }
         if (reg === 0x00) {
-          const v = value & chip.enableMask;
+          const v = value & enableMask;
           if (v & (AIEN | PIEN)) report('ALS / proximity interrupt engine (AIEN / PIEN) is not modeled', { value: v });
           if (v & SAI) report('sleep after interrupt (SAI) is not modeled', { value: v });
           const was = regs[0x00];
@@ -129,10 +150,8 @@ const define = (type) => {
           if ((was & (PON | AEN | PEN | WEN)) !== (v & (PON | AEN | PEN | WEN))) cycle();
           return;
         }
-        regs[reg] = reg === 0x0d ? value & chip.configMask : value;
+        regs[reg] = reg === 0x0d ? value & configMask : value;
       };
-      const addr = () => command & 0x1f;
-      const type6 = () => command & 0x60;
       let index = 0;
 
       io.i2c(0x39, {
@@ -142,17 +161,21 @@ const define = (type) => {
             first = false;
             if (!(byte & CMD)) { report('first byte without the CMD bit'); return true; }
             command = byte; index = 0;
-            if (type6() === TYPE.special) { if (!SPECIAL.has(addr())) report('reserved special function', { code: addr() }); }
-            else if (type6() === TYPE.reserved) report('TYPE = 10 (reserved)');
+            const t = byte & 0x60;
+            if (t === TYPE.special) {
+              const a = byte & 0x1f;
+              if (a !== 0 && (a < 5 || a > 7)) report('reserved special function', { code: a });
+            } else if (t === TYPE.reserved) report('TYPE = 10 (reserved)');
             return true;
           }
-          if (type6() === TYPE.special) { report('data byte after a special function'); return true; }
-          writeReg((addr() + (type6() === TYPE.increment ? index : 0)) & 0x1f, byte);
+          const t = command & 0x60;
+          if (t === TYPE.special) { report('data byte after a special function'); return true; }
+          writeReg(((command & 0x1f) + (t === TYPE.increment ? index : 0)) & 0x1f, byte);
           index++;
           return true;
         },
         read() {
-          const v = readReg((addr() + (type6() === TYPE.increment ? index : 0)) & 0x1f);
+          const v = readReg(((command & 0x1f) + ((command & 0x60) === TYPE.increment ? index : 0)) & 0x1f);
           index++;
           return v;
         },
@@ -160,9 +183,9 @@ const define = (type) => {
       reset();
 
       return {
-        state: () => ({ part: io.params.part, ...scene, data0: data.c0, data1: data.c1, pdata: data.p, status, enable: regs[0x00], cycles, ignored, unmodeled }),
+        state: () => ({ part: io.params.part, ...scene, data0: c0, data1: c1, pdata: p, status, enable: regs[0x00], cycles, ignored, unmodeled }),
         power: (on) => { reset(); if (!on) cancel(); },
-        actions: { set: (a) => { for (const k of Object.keys(SCENE)) if (a[k] !== undefined) scene[k] = Number(a[k]); } },
+        actions: { set: (a) => { if (a.ch0 !== undefined) scene.ch0 = Number(a.ch0); if (a.ch1 !== undefined) scene.ch1 = Number(a.ch1); if (a.proximity !== undefined) scene.proximity = Number(a.proximity); } },
       };
     },
   };

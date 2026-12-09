@@ -66,16 +66,20 @@ export const qmc5883l = {
   create(io) {
     const scene = Object.fromEntries(Object.keys(SCENE).map((k) => [k, io.params[k]]));
     const { toutOffset } = io.params;
-    const out = [0, 0, 0];
+    const out = new Int16Array(3);
     let tout = 0; let status = 0; let ctrl1 = 0; let ctrl2 = 0; let setReset = 0; let locked = false;
     let start = 0; let pointer = 0; let roll = false; let expectAddress = false;
-    let timer = null; let current = null; let anchor = 0; let ticks = 0;
-    let measurements = 0; let dropped = 0; let reads = 0;
+    let timer = null; let current = null; let anchor = 0; let ticks = 0; let periodUs = 0;
+    let measurements = 0; let dropped = 0; let reads = 0; let drdyLevel = -1;
 
     const hasDrdy = io.has('drdy');
     const settings = () => ({ mode: MODES[ctrl1 & 3], odr: ODR_HZ[(ctrl1 >> 2) & 3], range: RANGES[(ctrl1 >> 4) & 3], osr: OSR[ctrl1 >> 6] });
-    /* DRDY 脚推挽输出：中断使能（INT_ENB = 0）时跟随 DRDY 位，否则保持低 */
-    const pin = () => { if (hasDrdy) io.drive('drdy', !(ctrl2 & INT_ENB) && status & DRDY ? 1 : 0); };
+    /* DRDY 脚推挽输出：中断使能（INT_ENB = 0）时跟随 DRDY 位，否则保持低；按电平缓存去重 */
+    const pin = () => {
+      if (!hasDrdy) return;
+      const next = !(ctrl2 & INT_ENB) && (status & DRDY) ? 1 : 0;
+      if (next !== drdyLevel) { drdyLevel = next; io.drive('drdy', next); }
+    };
     const raw = () => ({ x: out[0], y: out[1], z: out[2] });
 
     /* 一次连续测量结束：温度总会更新；保留量程不出数据，保护期间数据被挡（置 DOR），否则放入并按手册置 DRDY/OVL/DOR */
@@ -98,25 +102,25 @@ export const qmc5883l = {
       pin();
     };
 
-    const cancel = () => { timer?.(); timer = null; };
+    const cancel = () => { if (timer) { timer(); timer = null; } };
+    const onTick = () => { measure(); schedule(); };
     /* 数据落在以进入连续模式（或改 ODR）时刻为原点的周期网格上 */
-    const schedule = (periodUs) => {
+    const schedule = () => {
       ticks++;
-      timer = io.after(Math.max(0, anchor + ticks * periodUs - io.nowUs()), () => { measure(); schedule(periodUs); });
+      timer = io.after(Math.max(0, anchor + ticks * periodUs - io.nowUs()), onTick);
     };
     const retime = () => {
-      const { mode, odr } = settings();
-      const key = mode === 'continuous' ? odr : null;
+      const key = (ctrl1 & 3) === 1 ? ODR_HZ[(ctrl1 >> 2) & 3] : null;
       if (key === current) return;
       current = key; cancel();
       if (key === null) return;
-      anchor = io.nowUs(); ticks = 0;
-      schedule(1e6 / key);
+      anchor = io.nowUs(); ticks = 0; periodUs = 1e6 / key;
+      schedule();
     };
 
     const reset = () => {
       cancel(); current = null;
-      out.fill(0); tout = 0; status = 0; ctrl1 = 0; ctrl2 = 0; setReset = 0; locked = false;
+      out[0] = 0; out[1] = 0; out[2] = 0; tout = 0; status = 0; ctrl1 = 0; ctrl2 = 0; setReset = 0; locked = false;
       pin();
     };
 
@@ -129,9 +133,9 @@ export const qmc5883l = {
     /* 读任一数据寄存器：开始数据保护、清 DRDY 与 DOR；读到 05H 解除保护 */
     const readData = (reg) => {
       locked = reg !== DATA_LAST;
-      status &= ~(DRDY | DOR); pin();
+      if (status & (DRDY | DOR)) { status &= ~(DRDY | DOR); pin(); }
       const word = out[reg >> 1] & 0xffff;
-      if (reg === DATA_LAST) { reads++; io.emit('read', { raw: raw(), reads }); }
+      if (reg === DATA_LAST) { reads++; io.emit('read', { raw: { x: out[0], y: out[1], z: out[2] }, reads }); }
       return reg & 1 ? word >> 8 : word & 0xff;
     };
     const readRegister = (reg) => {
@@ -176,7 +180,7 @@ export const qmc5883l = {
           rollPointer: Boolean(ctrl2 & ROL_PNT), interrupt: !(ctrl2 & INT_ENB), setResetPeriod: setReset, measurements, dropped, reads,
         };
       },
-      power: (on) => { if (on) { reset(); start = 0; pointer = 0; } else cancel(); },
+      power: (on) => { if (on) { reset(); start = 0; pointer = 0; } else { drdyLevel = -1; cancel(); } },
       actions: {
         set: (a) => Object.assign(scene, Object.fromEntries(Object.keys(SCENE).filter((k) => a[k] !== undefined).map((k) => [k, value(k, a[k])]))),
       },

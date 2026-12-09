@@ -25,7 +25,7 @@ const REG = { partId: 0x00, opmode: 0x10, config: 0x11, command: 0x12, tempIn: 0
 const MODE = { deepSleep: 0x00, idle: 0x01, standard: 0x02, reset: 0xf0 };
 const MODE_NAMES = { 0: 'deep-sleep', 1: 'idle', 2: 'standard' };
 const NEWDAT = 0x02; const NEWGPR = 0x01; const STATAS = 0x80; const STATER = 0x40;
-const WARMUP_US = 180e6; const INITIAL_HOURS = 1; const NVM_HOURS = 24;
+const WARMUP_US = 180e6; const INITIAL_US = 3.6e9; const NVM_HOURS = 24;
 const POLY = 0x1d;
 
 const SCENE = { aqi: int(1, 5, 1), tvoc: num(0, 65000, 50), eco2: num(400, 65000, 450) };
@@ -47,6 +47,8 @@ const SHARED_PARAMS = {
 function createEns160(io, typeName) {
   const scene = Object.fromEntries(Object.keys(SCENE).map((k) => [k, io.params[k]]));
   const version = io.params.appVersion.split('.').map(Number);
+  const periodUs = io.params.periodMs * 1000;
+  const hasInt = io.has('int');
   const regs = new Uint8Array(0x50);
   let misr = 0; let timer = null; let updates = 0; let unmodeled = 0; let driven;
   let poweredAt = io.nowUs() - io.params.uptimeS * 1e6; let conditioned = io.params.conditioned;
@@ -54,8 +56,9 @@ function createEns160(io, typeName) {
 
   const sessionHours = () => (io.nowUs() - poweredAt) / 3.6e9;
   const validity = () => {
-    if (io.nowUs() - poweredAt < WARMUP_US) return 1;
-    if (!conditioned && sessionHours() < INITIAL_HOURS) return 2;
+    const elapsed = io.nowUs() - poweredAt;
+    if (elapsed < WARMUP_US) return 1;
+    if (!conditioned && elapsed < INITIAL_US) return 2;
     return 0;
   };
   const statusReg = () => (regs[REG.status] & (STATER | NEWDAT | NEWGPR)) | (regs[REG.opmode] === MODE.standard ? STATAS : 0) | (validity() << 2);
@@ -64,7 +67,7 @@ function createEns160(io, typeName) {
     return Boolean(c & 1) && Boolean((c & 2 && regs[REG.status] & NEWDAT) || (c & 8 && regs[REG.status] & NEWGPR));
   };
   const updateInt = () => {
-    if (!io.has('int')) return;
+    if (!hasInt) return;
     const c = regs[REG.config]; const activeHigh = Boolean(c & 0x40); const pushPull = Boolean(c & 0x20);
     const level = asserted() === activeHigh ? 1 : 0;
     const next = !pushPull && level === 1 ? null : level;
@@ -72,17 +75,19 @@ function createEns160(io, typeName) {
   };
   const put16 = (a, v) => { regs[a] = v & 0xff; regs[a + 1] = (v >> 8) & 0xff; };
   const publishData = () => {
+    const tvoc = Math.round(scene.tvoc);
+    const eco2 = Math.round(scene.eco2);
     regs[REG.aqi] = scene.aqi & 0x07;
-    put16(REG.tvoc, Math.round(scene.tvoc)); put16(REG.eco2, Math.round(scene.eco2));
+    put16(REG.tvoc, tvoc); put16(REG.eco2, eco2);
     regs[REG.status] |= NEWDAT; updates++;
-    io.emit('air', { aqi: scene.aqi, tvoc: Math.round(scene.tvoc), eco2: Math.round(scene.eco2), validity: validity(), updates });
+    io.emit('air', { aqi: scene.aqi, tvoc, eco2, validity: validity(), updates });
     updateInt(); io.mark();
   };
-  const stop = () => { timer?.(); timer = null; };
+  const stop = () => { if (timer) { timer(); timer = null; } };
+  const onTick = () => { publishData(); timer = io.after(periodUs, onTick); };
   const startStandard = () => {
     stop();
-    const tick = () => { publishData(); timer = io.after(io.params.periodMs * 1000, tick); };
-    timer = io.after(io.params.periodMs * 1000, tick);
+    timer = io.after(periodUs, onTick);
   };
   const reset = () => {
     stop(); regs.fill(0); put16(REG.partId, 0x0160); regs[REG.opmode] = MODE.idle; regs[REG.aqi] = 0x01;
@@ -117,11 +122,20 @@ function createEns160(io, typeName) {
   const misrUpdate = (data) => { const x = ((misr << 1) ^ data) & 0xff; misr = misr & 0x80 ? x ^ POLY : x; };
   const peekRegister = (a) => (a === REG.status ? statusReg() : a === REG.misr ? misr : a < 0x50 ? regs[a] : 0);
   const readRegister = (a) => {
-    const v = peekRegister(a);
-    if (a >= REG.aqi && a <= 0x37 && regs[REG.status] & NEWDAT) { regs[REG.status] &= ~NEWDAT; updateInt(); }
-    if (a >= REG.gprRead && a < REG.gprRead + 8 && regs[REG.status] & NEWGPR) { regs[REG.status] &= ~NEWGPR; updateInt(); }
-    if (a >= 0x20 && a <= 0x37) misrUpdate(v);
-    return v;
+    if (a === REG.status) { const v = statusReg(); misrUpdate(v); return v; }
+    if (a >= REG.aqi && a <= 0x37) {
+      const v = regs[a];
+      if (regs[REG.status] & NEWDAT) { regs[REG.status] &= ~NEWDAT; updateInt(); }
+      misrUpdate(v);
+      return v;
+    }
+    if (a === REG.misr) return misr;
+    if (a >= REG.gprRead && a < REG.gprRead + 8) {
+      const v = regs[a];
+      if (regs[REG.status] & NEWGPR) { regs[REG.status] &= ~NEWGPR; updateInt(); }
+      return v;
+    }
+    return a < 0x50 ? regs[a] : 0;
   };
   reset();
 
