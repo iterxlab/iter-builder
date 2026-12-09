@@ -66,9 +66,12 @@ for (const [gas, code, decimals] of [['co', 0x04, 0], ['h2s', 0x03, 0], ['nh3', 
   };
 }
 
-const checksum = (frame) => -frame.slice(1, 8).reduce((a, b) => a + b, 0) & 0xff;
+const checksum = (f) => (-(f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7])) & 0xff;
 /** 补上校验和：bytes 是前 8 个字节（含 0xFF）。 */
-export const winsenFrame = (bytes) => [...bytes, checksum([...bytes, 0])];
+export const winsenFrame = (bytes) => [
+  bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+  checksum(bytes),
+];
 
 const OUTPUTS = publishes('status', {
   mode: ['string', 'Output mode: active (frames on its own interval) or qa (one answer per 0x86 read), set by the mode command or the automatic switch.'],
@@ -105,30 +108,40 @@ export const winsenGas = {
 
     const scale = 10 ** m.decimals;
     const limit = m.full ?? Math.floor((m.faultBit ? 0x1fff : 0xffff));
+    const unitByte = UNIT[m.unit];
+    const fullHi = m.full === null ? 0 : m.full >> 8;
+    const fullLo = m.full === null ? 0 : m.full & 0xff;
     const code = () => Math.min(limit, Math.max(0, Math.round(concentration * scale)));
-    const field = (name) => {
+    const buildFrame = (secondByte, names) => {
+      const out = new Array(FRAME);
+      let pos = 0;
+      out[pos++] = START;
+      if (secondByte !== null) out[pos++] = secondByte;
       const value = code();
       const hi = (value >> 8) | (m.faultBit && fault ? 0x80 : 0);
-      switch (name) {
-        case 'code': return [hi, value & 0xff];
-        case 'full': return [m.full >> 8, m.full & 0xff];
-        case 'ug': { const ug = Math.min(0xffff, Math.round((value / scale) * m.ugPerUnit)); return [ug >> 8, ug & 0xff]; }
-        case 'gas': return [m.gas];
-        case 'unit': return [UNIT[m.unit]];
-        case 'dec': return [m.decimals];
-        default: return [name];
+      const lo = value & 0xff;
+      for (let i = 0; i < names.length; i++) {
+        const name = names[i];
+        if (name === 'code') { out[pos++] = hi; out[pos++] = lo; }
+        else if (name === 'full') { out[pos++] = fullHi; out[pos++] = fullLo; }
+        else if (name === 'ug') { const ug = Math.min(0xffff, Math.round((value / scale) * m.ugPerUnit)); out[pos++] = ug >> 8; out[pos++] = ug & 0xff; }
+        else if (name === 'gas') out[pos++] = m.gas;
+        else if (name === 'unit') out[pos++] = unitByte;
+        else if (name === 'dec') out[pos++] = m.decimals;
+        else out[pos++] = name;
       }
+      out[8] = checksum(out);
+      return out;
     };
-    const layout = (names) => names.flatMap(field);
     const send = (bytes) => wire(winsenFrame(bytes));
     const unknown = (command, reason) => { unmodeled++; io.emit('unmodeled', { reason, command }); };
 
-    const tick = () => { k++; later(t0 + k * m.intervalMs * 1000 - io.nowUs(), () => { if (!qa) { frames++; io.mark(); send([START, ...layout(m.active)]); } tick(); }); };
+    const tick = () => { k++; later(t0 + k * m.intervalMs * 1000 - io.nowUs(), () => { if (!qa) { frames++; io.mark(); wire(buildFrame(null, m.active)); } tick(); }); };
     const setMode = (toQa) => { qa = toQa; io.mark(); io.emit('mode', { mode: qa ? 'qa' : 'active' }); };
 
     const execute = (f) => {
       const command = f[2];
-      io.emit('command', { command, args: f.slice(3, 8) });
+      io.emit('command', { command, args: [f[3], f[4], f[5], f[6], f[7]] });
       if (f[1] !== m.address || (!m.reply && !m.autoQa)) { unknown(command, m.reply ? 'address byte not in the manual' : 'the manual documents active upload only'); return; }
       if (command === READ) {
         if (m.autoQa) {
@@ -137,7 +150,7 @@ export const winsenGas = {
         } else if (!qa) { ignored++; return; }
         reads++; io.mark();
         io.emit('read', { concentration, code: code() });
-        wire.whenQuiet(() => send([START, READ, ...layout(m.reply)]));
+        wire.whenQuiet(() => wire(buildFrame(READ, m.reply)));
         return;
       }
       if (command === MODE_CMD && m.modes) {
@@ -150,16 +163,22 @@ export const winsenGas = {
       unknown(command, 'command not in the module manual');
     };
     const receive = (byte) => {
+      if (rx.length === 0) {
+        if (byte === START) rx.push(byte);
+        return;
+      }
       rx.push(byte);
+      if (rx.length < FRAME) return;
       for (;;) {
-        const at = rx.indexOf(START);
-        if (at < 0) { rx = []; return; }
-        rx = rx.slice(at);
+        const at = rx[0] === START ? 0 : rx.indexOf(START);
+        if (at < 0) { rx.length = 0; return; }
+        if (at > 0) rx = rx.slice(at);
         if (rx.length < FRAME) return;
-        const f = rx.slice(0, FRAME);
+        const f = rx.length === FRAME ? rx : rx.slice(0, FRAME);
         if (checksum(f) !== f[8]) { badFrames++; io.emit('bad-frame', { bytes: f }); rx = rx.slice(1); continue; }
-        rx = rx.slice(FRAME);
+        rx = f === rx ? [] : rx.slice(FRAME);
         execute(f);
+        if (rx.length < FRAME) return;
       }
     };
 

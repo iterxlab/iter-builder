@@ -27,8 +27,9 @@ const TIME_REGS = 7;
 const HOUR12 = 0x40; const PM = 0x20; const CENTURY = 0x80; const MASK_BIT = 0x80; const DY_DT = 0x40;
 
 const bcd = (v) => (v >> 4) * 10 + (v & 0x0f);
-const toBcd = (n) => (Math.floor(n / 10) << 4) | (n % 10);
+const toBcd = (n) => (((n / 10) | 0) << 4) | (n % 10);
 const DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DS1307_RATES = [1, 4096, 8192, 32768];
 /* 两颗芯片的闰年补偿都只到 2100 年：年寄存器能被 4 整除就是闰年 */
 const monthDays = (month, yy) => (month === 2 && yy % 4 === 0 ? 29 : DAYS[month - 1] ?? 31);
 const hour24 = (v) => (v & HOUR12 ? (bcd(v & 0x1f) % 12) + (v & PM ? 12 : 0) : bcd(v & 0x3f));
@@ -45,7 +46,7 @@ const CHIPS = {
     century: false,
     resyncOnWrap: false,
     pointerResetOnPowerFail: true, // VCC 跌到 1.25 × VBAT 以下复位地址计数器
-    square: { enabled: (r) => r[0x07] & 0x10, rate: (r) => [1, 4096, 8192, 32768][r[0x07] & 0x03], idle: (r) => (r[0x07] & 0x80 ? 1 : 0) },
+    square: { enabled: (r) => r[0x07] & 0x10, rate: (r) => DS1307_RATES[r[0x07] & 0x03], idle: (r) => (r[0x07] & 0x80 ? 1 : 0) },
     alarms: [],
     thermometer: null,
     flags: { ch: [0x00, 0x80], out: [0x07, 0x80], sqwe: [0x07, 0x10] },
@@ -75,12 +76,13 @@ function tick(r, century) {
 
 /* 屏蔽位为 1 的字段不参与比较；DY/DT=1 比星期，否则比日期 */
 function alarmMatch(r, a) {
-  const masked = (reg) => (r[reg] & MASK_BIT) !== 0;
-  const sec = a.seconds === null ? (r[SEC] & 0x7f) === 0 : masked(a.seconds) || (r[a.seconds] & 0x7f) === (r[SEC] & 0x7f);
-  const min = masked(a.minutes) || (r[a.minutes] & 0x7f) === (r[MIN] & 0x7f);
-  const hour = masked(a.hours) || hour24(r[a.hours] & 0x7f) === hour24(r[HOUR]);
-  const day = masked(a.day) || (r[a.day] & DY_DT ? (r[a.day] & 0x0f) === (r[DAY] & 0x07) : (r[a.day] & 0x3f) === (r[DATE] & 0x3f));
-  return sec && min && hour && day;
+  const sec = a.seconds === null ? (r[SEC] & 0x7f) === 0 : (r[a.seconds] & MASK_BIT) !== 0 || (r[a.seconds] & 0x7f) === (r[SEC] & 0x7f);
+  if (!sec) return false;
+  if ((r[a.minutes] & MASK_BIT) === 0 && (r[a.minutes] & 0x7f) !== (r[MIN] & 0x7f)) return false;
+  if ((r[a.hours] & MASK_BIT) === 0 && hour24(r[a.hours] & 0x7f) !== hour24(r[HOUR])) return false;
+  const rd = r[a.day];
+  if ((rd & MASK_BIT) !== 0) return true;
+  return rd & DY_DT ? (rd & 0x0f) === (r[DAY] & 0x07) : (rd & 0x3f) === (r[DATE] & 0x3f);
 }
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -110,6 +112,8 @@ const tempValue = (msb, lsb) => (msb << 24 >> 24) + (lsb >> 6) * 0.25;
 function createRtc(io, type, chip, params) {
   const { battery } = io.params;
   const therm = chip.thermometer;
+  const hasSqw = io.has('sqw');
+  const hasAlarms = chip.alarms.length > 0;
   const regs = new Uint8Array(chip.size);
   const user = new Uint8Array(TIME_REGS);
   let celsius = io.params.celsius ?? null;
@@ -173,27 +177,27 @@ function createRtc(io, type, chip, params) {
       stoppedAt = null; chainAt = now;
     }
   };
-  const syncUser = () => { advance(); user.set(regs.subarray(0, TIME_REGS)); };
+  const syncUser = () => { advance(); for (let i = 0; i < TIME_REGS; i++) user[i] = regs[i]; };
 
   /* ---------------- SQW/OUT、INT/SQW：开漏，0 = 拉低，1 = 释放 ---------------- */
   const output = (level) => { sqw = level; io.drive('sqw', level === 0 ? 0 : null); };
   /* 每秒更新时比较闹钟：按时置标志、发事件，INTCN=1 时同步 INT/SQW */
   const armTick = () => {
     tickTimer?.(); tickTimer = null;
-    if (!chip.alarms.length || !vcc || !running()) return;
+    if (!hasAlarms || !vcc || !running()) return;
     tickTimer = io.after(Math.max(0, chainAt + SECOND_US - io.nowUs()), () => {
       tickTimer = null;
       advance();
-      if (io.has('sqw') && !chip.square.enabled(regs)) output(chip.square.idle(regs));
+      if (hasSqw && !chip.square.enabled(regs)) output(chip.square.idle(regs));
       armTick();
     });
   };
-  const refreshPin = () => {
+  const refreshPin = (skipAdvance = false) => {
     pinTimer?.(); pinTimer = null;
     if (!vcc) return;
-    advance();
+    if (!skipAdvance) advance();
     armTick();
-    if (!io.has('sqw')) return;
+    if (!hasSqw) return;
     const now = io.nowUs();
     if (chip.square.enabled(regs)) {
       if (!running()) { output(sqw ?? 1); return; } // 停振：方波停在当前电平
@@ -233,9 +237,19 @@ function createRtc(io, type, chip, params) {
       if (addressing) { pointer = byte % chip.size; addressing = false; return true; }
       pending ??= { register: pointer, length: 0 };
       pending.length++; writes++;
-      transition(() => store(pointer, byte));
+      advance();
+      const was = running();
+      store(pointer, byte);
+      const isRunning = running();
+      if (was && !isRunning) stoppedAt = io.nowUs();
+      else if (!was && isRunning) {
+        const now = io.nowUs();
+        noteStop(now);
+        if (therm && stoppedAt !== null) delayThermometer(now - stoppedAt);
+        stoppedAt = null; chainAt = now;
+      }
       step();
-      refreshPin();
+      refreshPin(true);
       return true;
     },
     read() {
@@ -280,7 +294,7 @@ function createRtc(io, type, chip, params) {
     return value;
   };
 
-  if (io.has('sqw')) io.wirePull('sqw', 1); // 模块板上的上拉电阻
+  if (hasSqw) io.wirePull('sqw', 1); // 模块板上的上拉电阻
   firstPower(io.params.time === null ? null : parseTime(io.params.time));
   refreshPin();
 

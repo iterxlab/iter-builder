@@ -51,8 +51,7 @@ const MODELS = {
 };
 
 /* (NOT(Byte1..Byte7)) + 1 即和的补码 */
-const checksum = (frame) => -frame.slice(1, 8).reduce((a, b) => a + b, 0) & 0xff;
-const withChecksum = (bytes) => [...bytes, checksum(bytes)];
+const checksum = (f) => (-(f[1] + f[2] + f[3] + f[4] + f[5] + f[6] + f[7])) & 0xff;
 
 const CONCENTRATION = num(0, 1_000_000, 400);
 
@@ -92,10 +91,14 @@ export const mhz19 = {
     };
     const cancelAll = () => { for (const cancel of [...timers]) cancel(); wire.cancel(); hdTimer = null; };
 
+    const hasPwm = io.has('pwm');
+    const hasHd = io.has('hd');
     const unclamped = () => Math.round(ZERO_PPM + span * (ppm - zero - ZERO_PPM));
     const reading = () => Math.min(range, Math.max(chip.floor, unclamped()));
     const wire = replyPort(io, BAUD, (byte) => receive(byte), later);
-    const reply = (cmd, data) => wire.afterSent(withChecksum([START, cmd, ...data]));
+    const reply = (cmd, b2, b3, b4, b5, b6, b7) => wire.afterSent([
+      START, cmd, b2, b3, b4, b5, b6, b7, (-(cmd + b2 + b3 + b4 + b5 + b6 + b7)) & 0xff,
+    ]);
 
     const zeroCalibrate = (source) => {
       zero = ppm - ZERO_PPM; zeroCalibrations++; io.mark();
@@ -111,14 +114,14 @@ export const mhz19 = {
       [CMD.read]: () => {
         const value = reading(); reads++; io.mark();
         io.emit('read', { ppm, reading: value, reads });
-        reply(CMD.read, [value >> 8, value & 0xff, 0, 0, 0, 0]);
+        reply(CMD.read, value >> 8, value & 0xff, 0, 0, 0, 0);
       },
       /* 0x85（MH-Z19B，手册未列，依据见文件头）：d2..d3 原始字、d4..d5 钳位前读数、d6..d7 原始字 */
       [CMD.unlimited]: () => {
         const value = Math.min(0xffff, Math.max(0, unclamped())); const a = io.params.raw85TemperatureAdc; const b = io.params.raw85LightAdc;
         reads++; io.mark();
         io.emit('read', { ppm, reading: value, unlimited: true, reads });
-        reply(CMD.unlimited, [a >> 8, a & 0xff, value >> 8, value & 0xff, b >> 8, b & 0xff]);
+        reply(CMD.unlimited, a >> 8, a & 0xff, value >> 8, value & 0xff, b >> 8, b & 0xff);
       },
       [CMD.zero]: () => zeroCalibrate('command'),
       [CMD.span]: (f) => spanCalibrate((f[3] << 8) | f[4]),
@@ -134,22 +137,28 @@ export const mhz19 = {
     };
     const execute = (f) => {
       const known = handled.has(f[2]);
-      io.emit('command', { command: f[2], args: f.slice(3, 8), handled: known });
+      io.emit('command', { command: f[2], args: [f[3], f[4], f[5], f[6], f[7]], handled: known });
       /* 本型号手册没列的命令：模型不知道真片怎样应答，不应答，计 unmodeled（HOST_CONTRACT §9.1） */
       if (known) run[f[2]](f); else { unmodeled++; io.emit('unmodeled', { reason: 'command not in the module manual', command: f[2] }); }
     };
     /* 以 0xFF 对齐收满 9 字节；校验和不符丢掉这个起始字节，从下一个 0xFF 再试 */
     const receive = (byte) => {
+      if (rx.length === 0) {
+        if (byte === START) rx.push(byte);
+        return;
+      }
       rx.push(byte);
+      if (rx.length < FRAME) return;
       for (;;) {
-        const at = rx.indexOf(START);
-        if (at < 0) { rx = []; return; }
-        rx = rx.slice(at);
+        const at = rx[0] === START ? 0 : rx.indexOf(START);
+        if (at < 0) { rx.length = 0; return; }
+        if (at > 0) rx = rx.slice(at);
         if (rx.length < FRAME) return;
-        const f = rx.slice(0, FRAME);
+        const f = rx.length === FRAME ? rx : rx.slice(0, FRAME);
         if (checksum(f) !== f[8]) { badFrames++; io.emit('bad-frame', { bytes: f }); rx = rx.slice(1); continue; }
-        rx = rx.slice(FRAME);
+        rx = f === rx ? [] : rx.slice(FRAME);
         execute(f);
+        if (rx.length < FRAME) return;
       }
     };
 
@@ -169,10 +178,10 @@ export const mhz19 = {
     const powerUp = () => {
       poweredAt = io.nowUs(); preheated = false; rx = [];
       later(chip.preheatS * 1e6, () => { preheated = true; io.mark(); io.emit('preheated', { seconds: chip.preheatS }); });
-      if (io.has('pwm')) pwmCycle(0);
-      if (io.has('hd')) hd(io.level('hd'));
+      if (hasPwm) pwmCycle(0);
+      if (hasHd) hd(io.level('hd'));
     };
-    if (io.has('hd')) io.onPin('hd', hd);
+    if (hasHd) io.onPin('hd', hd);
     powerUp();
 
     /* set 与参数同一规格：非法值在改动前就失败 */

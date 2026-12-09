@@ -23,9 +23,10 @@ const WRITE_MASK = [0x7f, 0x7f, 0x7f, 0x07, 0x3f, 0x9f, 0xff, 0xff, 0xff, 0xff, 
 const POR_CONTROL = CTRL.RS | CTRL.INTCN;
 const SQW_HZ = [1, 1024, 4096, 8192];
 
-const bcd = (v) => ((Math.floor(v / 10) << 4) | (v % 10));
+const bcd = (v) => ((((v / 10) | 0) << 4) | (v % 10));
 const unbcd = (b) => (b >> 4) * 10 + (b & 0x0f);
 const pad = (v, n = 2) => String(v).padStart(n, '0');
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 /* 小时寄存器：bit6=1 为 12 小时制，bit5 为 PM；24 小时制时 bit5 是 20 小时位 */
 function hour24(reg) {
@@ -40,7 +41,7 @@ function encodeHour(h24, twelve) {
 }
 
 /* 闰年补偿到 2100：年寄存器能被 4 整除即闰年（手册的计数链行为，2100 年不例外） */
-const daysIn = (month, year) => [31, year % 4 === 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+const daysIn = (month, year) => (month === 2 && (year & 3) === 0 ? 29 : MONTH_DAYS[month - 1]);
 
 /* ISO 8601 星期：周一 = 1 … 周日 = 7；星期寄存器的取值由用户约定，这里给一个可预期的默认 */
 function isoWeekday(year, month, date) {
@@ -69,15 +70,19 @@ const PARAMS = {
 
 /* 闹钟屏蔽规则（Table 2）：屏蔽位为 1 的字段不参与比较；DY/DT 选择比星期还是比日期 */
 function alarmMatches(regs, base, withSeconds) {
-  const field = (i) => regs[base + i];
-  const masked = (i) => Boolean(field(i) & 0x80);
-  const offset = withSeconds ? 0 : -1;
-  if (withSeconds && !masked(0) && unbcd(field(0) & 0x7f) !== unbcd(regs[R.SEC])) return false;
-  if (!withSeconds && unbcd(regs[R.SEC]) !== 0) return false;
-  if (!masked(1 + offset) && unbcd(field(1 + offset) & 0x7f) !== unbcd(regs[R.MIN])) return false;
-  if (!masked(2 + offset) && hour24(field(2 + offset) & 0x7f) !== hour24(regs[R.HOUR])) return false;
-  const dd = field(3 + offset);
-  if (masked(3 + offset)) return true;
+  if (withSeconds) {
+    const f0 = regs[base];
+    if (!(f0 & 0x80) && unbcd(f0 & 0x7f) !== unbcd(regs[R.SEC])) return false;
+  } else if (unbcd(regs[R.SEC]) !== 0) {
+    return false;
+  }
+  const off = withSeconds ? base + 1 : base;
+  const f1 = regs[off];
+  if (!(f1 & 0x80) && unbcd(f1 & 0x7f) !== unbcd(regs[R.MIN])) return false;
+  const f2 = regs[off + 1];
+  if (!(f2 & 0x80) && hour24(f2 & 0x7f) !== hour24(regs[R.HOUR])) return false;
+  const dd = regs[off + 2];
+  if (dd & 0x80) return true;
   return dd & 0x40 ? (dd & 0x0f) === regs[R.DAY] : unbcd(dd & 0x3f) === unbcd(regs[R.DATE]);
 }
 
@@ -144,9 +149,12 @@ export const ds3231 = {
   }),
   create(io) {
     const regs = new Uint8Array(REG_COUNT);
+    const snapshot = new Uint8Array(7);
+    const hasInt = io.has('int');
     const p = io.params;
     let ambient = p.temperature;
-    let snapshot = null; let pointer = 0; let got = false;
+    let pointer = 0; let got = false;
+    const takeSnapshot = () => { for (let i = 0; i < 7; i++) snapshot[i] = regs[i]; };
     let phaseUs = io.nowUs(); let frozenUs = null; let powered = true;
     let cancelTick = null; let cancelTcxo = null; let cancelSqw = null; let busyUntil = 0;
     let reads = 0; let writes = 0;
@@ -178,7 +186,7 @@ export const ds3231 = {
 
     /* INT/SQW：INTCN=1 时是闹钟中断（低有效开漏），INTCN=0 时是方波 */
     const updateInt = () => {
-      if (!io.has('int')) return;
+      if (!hasInt) return;
       const ctrl = regs[R.CONTROL]; const st = regs[R.STATUS];
       if (ctrl & CTRL.INTCN) {
         cancelSqw?.(); cancelSqw = null;
@@ -254,7 +262,7 @@ export const ds3231 = {
       regs[R.CONTROL] = POR_CONTROL; regs[R.STATUS] = STAT.OSF | STAT.EN32KHZ;
     };
 
-    if (io.has('int')) io.wirePull('int', 1);
+    if (hasInt) io.wirePull('int', 1);
     regs[R.CONTROL] = POR_CONTROL;
     regs[R.STATUS] = STAT.EN32KHZ | (p.osf ? STAT.OSF : 0);
     loadTime(regs, parseRtcTime(p.time), p.hour12, p.dayOfWeek);
@@ -263,7 +271,7 @@ export const ds3231 = {
 
     io.i2c(p.address, {
       /* 读缓冲在 START 时与内部计数同步 */
-      begin(write) { sync(); snapshot = regs.slice(0, 7); if (write) got = false; },
+      begin(write) { sync(); takeSnapshot(); if (write) got = false; },
       write(byte) {
         if (!got) { pointer = byte % REG_COUNT; got = true; return true; }
         writeRegister(pointer, byte);
@@ -275,7 +283,7 @@ export const ds3231 = {
         sync();
         const value = pointer < 7 ? snapshot[pointer] : regs[pointer];
         pointer = (pointer + 1) % REG_COUNT;
-        if (pointer === 0) snapshot = regs.slice(0, 7);
+        if (pointer === 0) takeSnapshot();
         return value;
       },
     });
