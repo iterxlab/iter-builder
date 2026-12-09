@@ -50,13 +50,14 @@ export const tm1650 = {
   create(io) {
     const { digits, points } = io.params;
     const wiring = POINTS[points];
+    const hasKp = io.has('kp');
     let chip = fresh(); let unmodeled = 0; let first = true;
     const on = () => Boolean(chip.system & 1);
     const standby = () => Boolean(chip.system & 4);
     const scanning = () => on() && !standby();
     const seven = () => Boolean(chip.system & 8);
     /* 4 节：七段模式开显示时 DP/KP 是按键标志（低 = 有键），否则是段输出（不在此建模电平） */
-    const driveFlag = () => { if (io.has('kp')) io.drive('kp', seven() && scanning() ? (chip.flag ? 0 : 1) : null); };
+    const driveFlag = () => { if (hasKp) io.drive('kp', seven() && scanning() ? (chip.flag ? 0 : 1) : null); };
 
     const attach = (address, which) => io.i2c(address, {
       begin: () => { first = true; },
@@ -85,15 +86,30 @@ export const tm1650 = {
     for (let i = 0; i < DIGITS; i++) attach(DISPLAY + i, 'display');
 
     const view = () => {
-      const segments = chip.ram.slice(0, digits);
-      const shown = seven() ? segments.map((s) => s & 0x7f) : segments;
-      const glyphs = shown.map(glyph);
-      const marks = segments.map((s, i) => !seven() && wiring.lit(i) && Boolean(s & DP));
-      const text = glyphs.map((g, i) => g + (marks[i] ? wiring.mark : '')).join('');
+      const ram = chip.ram;
+      const isSeven = (chip.system & 8) !== 0;
+      const segments = new Array(digits);
+      const glyphs = new Array(digits);
+      const marks = points === 'none' ? null : new Array(digits);
+      const mark = wiring.mark;
+      let text = '';
+      for (let i = 0; i < digits; i++) {
+        const s = ram[i];
+        const g = glyph(s);
+        const lit = !isSeven && wiring.lit(i) && (s & DP) !== 0;
+        segments[i] = s;
+        glyphs[i] = g;
+        if (marks) marks[i] = lit;
+        text += lit ? g + mark : g;
+      }
       const level = (chip.system >> 4) & 7;
-      return { on: on(), standby: standby(), sevenSegment: seven(), brightness: level, level: level === 0 ? 8 : level, segments, glyphs, ...(points === 'none' ? {} : { dots: marks }), text };
+      const out = { on: (chip.system & 1) !== 0, standby: (chip.system & 4) !== 0, sevenSegment: isSeven, brightness: level, level: level === 0 ? 8 : level, segments, glyphs };
+      if (marks) out.dots = marks;
+      out.text = text;
+      return out;
     };
-    let published = null;
+    let hasPublished = false; let pubSys = -1;
+    const pubRam = new Uint8Array(digits);
     const setKey = ({ dig, ki }, pressed) => {
       if (!scanning()) return;
       chip.key = keyCode(dig, ki, pressed);
@@ -104,11 +120,16 @@ export const tm1650 = {
     return {
       state: () => ({ ...view(), key: chip.key, keyFlag: chip.flag, writes: chip.writes, keyReads: chip.keyReads, unmodeled }),
       publish() {
-        const data = view();
-        const key = JSON.stringify(data);
-        if (key === published) return null;
-        published = key;
-        return { kind: 'segments', data };
+        const ram = chip.ram;
+        const sys = chip.system & 0x7d;
+        let changed = !hasPublished || sys !== pubSys;
+        if (!changed) {
+          for (let i = 0; i < digits; i++) if (ram[i] !== pubRam[i]) { changed = true; break; }
+        }
+        if (!changed) return null;
+        hasPublished = true; pubSys = sys;
+        for (let i = 0; i < digits; i++) pubRam[i] = ram[i];
+        return { kind: 'segments', data: view() };
       },
       power: (powered) => { chip = fresh(); if (powered) driveFlag(); },
       actions: { press: (a) => setKey(a, true), release: (a) => setKey(a, false) },

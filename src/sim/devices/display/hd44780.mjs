@@ -39,47 +39,70 @@ function exec(s, rs, value) {
 }
 
 function nibble(s, rs, n) {
-  if (!s.fourBit) { exec(s, rs, n << 4); return; }
-  if (s.high === null) { s.high = n; return; }
+  if (!s.fourBit) { exec(s, rs, n << 4); return true; }
+  if (s.high === null) { s.high = n; return false; }
   const value = (s.high << 4) | n;
   s.high = null;
   exec(s, rs, value);
+  return true;
 }
 
 /* 字符码：可打印 ASCII 原样，自定义字符 0..7 → U+E000 起，其余不做映射、原码放进私有区，上层自己决定怎么解读 */
-const toChar = (code) => (code >= 0x20 && code < 0x7f ? String.fromCharCode(code) : String.fromCharCode(0xe000 + code));
+const CHAR_LUT = Array.from({ length: 256 }, (_, code) => (code >= 0x20 && code < 0x7f ? String.fromCharCode(code) : String.fromCharCode(0xe000 + code)));
 
 function linesOf(s, columns, rows) {
-  const offsets = [0, 0x40, columns, 0x40 + columns];
   const lineLength = s.twoLine ? 40 : 80;
-  return Array.from({ length: rows }, (_, row) => {
-    const base = s.twoLine ? offsets[row] : row === 0 ? 0 : -1;
-    if (base < 0) return ' '.repeat(columns);
+  const ddram = s.ddram;
+  const shift = s.shift;
+  const lines = new Array(rows);
+  for (let row = 0; row < rows; row++) {
+    const base = s.twoLine ? (row === 0 ? 0 : row === 1 ? 0x40 : row === 2 ? columns : 0x40 + columns) : (row === 0 ? 0 : -1);
+    if (base < 0) { lines[row] = ' '.repeat(columns); continue; }
     const start = base & 0x40; const col = base - start;
     let text = '';
-    for (let i = 0; i < columns; i++) text += toChar(s.ddram[start + ((col + i - s.shift) % lineLength + lineLength) % lineLength]);
-    return text;
-  });
+    for (let i = 0; i < columns; i++) {
+      let idx = (col + i - shift) % lineLength;
+      if (idx < 0) idx += lineLength;
+      text += CHAR_LUT[ddram[start + idx]];
+    }
+    lines[row] = text;
+  }
+  return lines;
 }
 
+const sameLines = (a, b) => {
+  if (!b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
+
 function makeLcd(io) {
-  let s = fresh(); let published = null;
-  const state = (extra = {}) => ({ lines: linesOf(s, io.params.columns, io.params.rows), on: s.on, cursor: s.cursor, blink: s.blink, cgram: [...s.cgram], ...extra });
+  const { columns, rows } = io.params;
+  let s = fresh(); let rev = 0;
+  let hasPublished = false; let pubRev = -1; let pubOn = false; let pubBacklight = undefined; let pubLines = null;
+  const state = (extra = {}) => ({ lines: linesOf(s, columns, rows), on: s.on, cursor: s.cursor, blink: s.blink, cgram: [...s.cgram], ...extra });
   return {
-    latch: (rs, n) => { nibble(s, rs, n); io.mark(); },
+    latch: (rs, n) => { if (nibble(s, rs, n)) rev++; io.mark(); },
     state,
     publish(extra) {
-      const now = state(extra); const key = JSON.stringify([now.lines, now.on, now.backlight]);
-      if (key === published) return null;
-      published = key;
-      return { kind: 'text', data: { lines: now.lines, on: now.on, ...extra } };
+      const backlight = extra?.backlight;
+      if (hasPublished && rev === pubRev && backlight === pubBacklight) return null;
+      const lines = linesOf(s, columns, rows);
+      if (hasPublished && s.on === pubOn && backlight === pubBacklight && sameLines(lines, pubLines)) {
+        pubRev = rev;
+        return null;
+      }
+      hasPublished = true; pubRev = rev; pubOn = s.on; pubBacklight = backlight; pubLines = lines;
+      return { kind: 'text', data: { lines, on: s.on, ...extra } };
     },
-    reset: () => { s = fresh(); },
+    reset: () => { s = fresh(); rev++; },
   };
 }
 
 const lcdParams = { columns: int(8, 40, 16), rows: int(1, 4, 2) };
 const BACKLIGHT_MASK = 1 << 3;
+const BACKLIGHT_ON = { backlight: true };
+const BACKLIGHT_OFF = { backlight: false };
 
 export const hd44780 = {
   type: 'hd44780', needs: ['gpio-out'], pins: ['rs', 'e', 'd4', 'd5', 'd6', 'd7'], params: lcdParams,
@@ -111,7 +134,7 @@ export const hd44780I2c = {
       // PCF8574 读取实际针脚；NPN 基极把弱上拉的 P3 拉低，不能返回输出锁存。
       read: () => last & ~BACKLIGHT_MASK,
     });
-    const extra = () => ({ backlight: Boolean(last & BACKLIGHT_MASK) });
+    const extra = () => (last & BACKLIGHT_MASK ? BACKLIGHT_ON : BACKLIGHT_OFF);
     return { state: () => lcd.state(extra()), publish: () => lcd.publish(extra()), power: (on) => { if (!on) { lcd.reset(); last = 0; } } };
   },
 };

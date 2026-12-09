@@ -35,7 +35,8 @@ const GLYPHS = new Map([
   [0x3e, 'U'], [0x1c, 'u'], [0x6e, 'y'], [0x58, 'c'], [0x63, '°'],
   [0x00, ' '], [0x40, '-'], [0x08, '_'], [0x01, '‾'], [0x48, '='],
 ]);
-export const glyph = (pattern) => GLYPHS.get(pattern & 0x7f) ?? String.fromCharCode(0xe000 + (pattern & 0x7f));
+const GLYPH_LUT = Array.from({ length: 128 }, (_, i) => GLYPHS.get(i) ?? String.fromCharCode(0xe000 + i));
+export const glyph = (pattern) => GLYPH_LUT[pattern & 0x7f];
 
 /* SEG8 的模块接法：哪些位的 SEG8 有灯、在文字里写成什么 */
 const POINTS = {
@@ -116,14 +117,29 @@ export const tm1637 = {
     pull();
 
     const view = () => {
-      const segments = chip.ram.slice(0, digits);
-      const glyphs = segments.map(glyph);
-      const marks = segments.map((s, i) => wiring.lit(i) && Boolean(s & SEG8));
-      const text = glyphs.map((g, i) => g + (marks[i] ? wiring.mark : '')).join('');
-      const pointFacts = points === 'colon' ? { colon: marks[COLON_GRID] ?? false } : points === 'decimal' ? { dots: marks } : {};
-      return { on: chip.on, brightness: chip.pulse, pulse: `${PULSE_SIXTEENTHS[chip.pulse]}/16`, segments, glyphs, ...pointFacts, text };
+      const ram = chip.ram;
+      const segments = new Array(digits);
+      const glyphs = new Array(digits);
+      const marks = points === 'decimal' ? new Array(digits) : null;
+      const mark = wiring.mark;
+      let text = '';
+      for (let i = 0; i < digits; i++) {
+        const s = ram[i];
+        const g = GLYPH_LUT[s & 0x7f];
+        const lit = wiring.lit(i) && (s & SEG8) !== 0;
+        segments[i] = s;
+        glyphs[i] = g;
+        if (marks) marks[i] = lit;
+        text += lit ? g + mark : g;
+      }
+      const out = { on: chip.on, brightness: chip.pulse, pulse: `${PULSE_SIXTEENTHS[chip.pulse]}/16`, segments, glyphs };
+      if (points === 'colon') out.colon = digits > COLON_GRID && (ram[COLON_GRID] & SEG8) !== 0;
+      else if (marks) out.dots = marks;
+      out.text = text;
+      return out;
     };
-    let published = null;
+    let hasPublished = false; let pubOn = false; let pubPulse = -1;
+    const pubRam = new Uint8Array(digits);
     return {
       state: () => ({
         ...view(),
@@ -131,11 +147,15 @@ export const tm1637 = {
         address: 0xc0 + chip.address, writes: chip.writes, acks: chip.acks,
       }),
       publish() {
-        const data = view();
-        const key = JSON.stringify(data);
-        if (key === published) return null;
-        published = key;
-        return { kind: 'segments', data };
+        const ram = chip.ram;
+        let changed = !hasPublished || chip.on !== pubOn || chip.pulse !== pubPulse;
+        if (!changed) {
+          for (let i = 0; i < digits; i++) if (ram[i] !== pubRam[i]) { changed = true; break; }
+        }
+        if (!changed) return null;
+        hasPublished = true; pubOn = chip.on; pubPulse = chip.pulse;
+        for (let i = 0; i < digits; i++) pubRam[i] = ram[i];
+        return { kind: 'segments', data: view() };
       },
       power: (on) => {
         powered = on;

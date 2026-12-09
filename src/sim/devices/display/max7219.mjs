@@ -23,11 +23,16 @@ function applyWord(m, reg, value) {
 
 /* 段码输出：测试模式全亮，关断全灭，超过扫描上限的位灭，译码位查 Code B */
 function segments(m) {
-  return m.digits.map((value, i) => {
-    if (m.test) return 0xff;
-    if (m.shutdown || i > m.scanLimit) return 0;
-    return (m.decode >> i) & 1 ? CODE_B[value & 0x0f] | (value & 0x80) : value;
-  });
+  const out = new Array(8);
+  if (m.test) { out.fill(0xff); return out; }
+  if (m.shutdown) { out.fill(0); return out; }
+  const d = m.digits; const limit = m.scanLimit; const dec = m.decode;
+  for (let i = 0; i < 8; i++) {
+    if (i > limit) { out[i] = 0; continue; }
+    const v = d[i];
+    out[i] = (dec >> i) & 1 ? CODE_B[v & 0x0f] | (v & 0x80) : v;
+  }
+  return out;
 }
 
 export const max7219 = {
@@ -55,13 +60,26 @@ export const max7219 = {
     });
     /* on：这片此刻是否在点亮（显示测试越过关断，关断时不亮），与 segments 同源；宿主不必自己组合 shutdown 与 test */
     const state = () => ({ loads, modules: modules.map((m) => ({ ...m, digits: [...m.digits], on: m.test || !m.shutdown, segments: segments(m) })) });
-    let published = null;
+    let hasPublished = false;
+    const lastPub = new Uint8Array(count * 10);
     return {
       state,
       publish() {
-        const key = JSON.stringify(state().modules.map((m) => [m.on, m.segments, m.intensity]));
-        if (key === published) return null;
-        published = key;
+        let changed = !hasPublished;
+        for (let i = 0; i < count; i++) {
+          const m = modules[i];
+          const base = i * 10;
+          const on = m.test || !m.shutdown ? 1 : 0;
+          if (lastPub[base] !== on) { lastPub[base] = on; changed = true; }
+          if (lastPub[base + 1] !== m.intensity) { lastPub[base + 1] = m.intensity; changed = true; }
+          const d = m.digits; const limit = m.scanLimit; const dec = m.decode;
+          for (let j = 0; j < 8; j++) {
+            const seg = m.test ? 0xff : (m.shutdown || j > limit) ? 0 : ((dec >> j) & 1 ? CODE_B[d[j] & 0x0f] | (d[j] & 0x80) : d[j]);
+            if (lastPub[base + 2 + j] !== seg) { lastPub[base + 2 + j] = seg; changed = true; }
+          }
+        }
+        if (!changed) return null;
+        hasPublished = true;
         return { kind: 'segments', data: state() };
       },
       power: (on) => { if (!on) { modules = Array.from({ length: count }, freshModule); shift.fill(0); head = 0; } },
