@@ -34,18 +34,20 @@ const INPUTS = inputs({
   shortVcc: [null, 'Thermocouple shorted to VCC: SCV fault, D2.'],
 });
 
-const code = (value, lsb, bits) => {
-  const half = 2 ** (bits - 1);
-  const n = Math.min(half - 1, Math.max(-half, Math.round(value / lsb)));
-  return n < 0 ? n + 2 ** bits : n;
-};
-const signed = (n, bits) => (n & 2 ** (bits - 1) ? n - 2 ** bits : n);
+const signed = (n, bits) => (n & (1 << (bits - 1)) ? n - (1 << bits) : n);
 
 /* 一次转换的 32 位结果（表 2）；开路时 D31 = 0、D[30:18] 全 1（Serial Interface 节） */
 function frameOf(q) {
-  const tc = q.open ? 0x1fff : code(q.temperature, 0.25, 14);
+  let tc;
+  if (q.open) tc = 0x1fff;
+  else {
+    const n = Math.min(0x1fff, Math.max(-0x2000, Math.round(q.temperature * 4)));
+    tc = n < 0 ? n + 0x4000 : n;
+  }
+  const cjN = Math.min(0x7ff, Math.max(-0x800, Math.round(q.coldJunction * 16)));
+  const cj = cjN < 0 ? cjN + 0x1000 : cjN;
   const faults = (q.shortVcc ? 4 : 0) | (q.shortGnd ? 2 : 0) | (q.open ? 1 : 0);
-  return ((tc * 2 ** 18) + (faults ? 2 ** 16 : 0) + (code(q.coldJunction, 0.0625, 12) << 4) + faults) >>> 0;
+  return (((tc << 18) | (faults ? 0x10000 : 0) | (cj << 4) | faults) >>> 0);
 }
 
 export const max31855 = {
@@ -56,63 +58,63 @@ export const max31855 = {
     ...observe({ number: 'raw conversions reads unmodeled', boolean: 'selected', object: 'reading' }),
   ],
   create(io) {
-    const q = Object.fromEntries(Object.keys(INPUTS).map((k) => [k, io.params[k]]));
-    let result = null; let timer = null; let conversions = 0; let reads = 0; let unmodeled = 0;
-    let selected = false; let sent = 0; let frame = null;
+    const q = { temperature: io.params.temperature, coldJunction: io.params.coldJunction, open: io.params.open, shortGnd: io.params.shortGnd, shortVcc: io.params.shortVcc };
+    let hasResult = false; let resultFrame = 0; let resultShort = false;
+    let timer = null; let conversions = 0; let reads = 0; let unmodeled = 0;
+    let selected = false; let sent = 0; let hasFrame = false; let frameVal = 0;
     const report = (reason) => { unmodeled++; io.emit('unmodeled', { reason }); };
 
     /* 后台转换：上电满 tCONV_PU 出第一次结果，之后每 tCONV 一次；CS 为低时完成的那次不更新输出 */
-    const convert = (delay) => {
-      timer = io.after(delay, () => {
-        conversions++;
-        if (!selected) { result = { frame: frameOf(q), short: q.shortGnd || q.shortVcc }; io.mark(); }
-        convert(CONVERSION_US);
-      });
+    const onConverted = () => {
+      conversions++;
+      if (!selected) { hasResult = true; resultFrame = frameOf(q); resultShort = q.shortGnd || q.shortVcc; io.mark(); }
+      timer = io.after(CONVERSION_US, onConverted);
     };
-    const byteAt = (n) => (frame.frame >>> (24 - 8 * n)) & 0xff;
 
     io.spi({
       clock: { cpha: 0, cpol: 0 },
       select(on) {
         selected = on; sent = 0;
         if (on) {
-          frame = result;
-          if (frame === null) report('read before tCONV_PU after power-up: the datasheet guarantees no valid result yet');
-          else { reads++; if (frame.short) report('D[31:18] while the thermocouple is shorted to GND or VCC are not defined by the datasheet'); }
-        } else frame = null;
+          hasFrame = hasResult;
+          if (!hasFrame) report('read before tCONV_PU after power-up: the datasheet guarantees no valid result yet');
+          else { frameVal = resultFrame; reads++; if (resultShort) report('D[31:18] while the thermocouple is shorted to GND or VCC are not defined by the datasheet'); }
+        } else hasFrame = false;
         io.mark();
       },
-      next() { return frame === null || sent >= 4 ? undefined : byteAt(sent); },
+      next() { return !hasFrame || sent >= 4 ? undefined : (frameVal >>> (24 - (sent << 3))) & 0xff; },
       byte() {
-        if (frame === null) return undefined;
+        if (!hasFrame) return undefined;
         if (sent >= 4) { if (sent++ === 4) report('clocks beyond the 32-bit reading'); return undefined; }
-        return byteAt(sent++);
+        return (frameVal >>> (24 - (sent++ << 3))) & 0xff;
       },
     });
-    convert(POWER_UP_US);
+    timer = io.after(POWER_UP_US, onConverted);
 
-    const state = () => {
-      const f = result?.frame;
-      return {
-        ...q,
-        raw: f ?? null,
-        reading: f === undefined ? null : {
-          celsius: signed(f >>> 18, 14) * 0.25, fault: Boolean(f & 0x10000),
-          internal: signed((f >>> 4) & 0xfff, 12) * 0.0625, oc: Boolean(f & 1), scg: Boolean(f & 2), scv: Boolean(f & 4),
-        },
-        selected, conversions, reads, unmodeled,
-      };
-    };
+    const state = () => ({
+      ...q,
+      raw: hasResult ? resultFrame : null,
+      reading: !hasResult ? null : {
+        celsius: signed(resultFrame >>> 18, 14) * 0.25, fault: Boolean(resultFrame & 0x10000),
+        internal: signed((resultFrame >>> 4) & 0xfff, 12) * 0.0625, oc: Boolean(resultFrame & 1), scg: Boolean(resultFrame & 2), scv: Boolean(resultFrame & 4),
+      },
+      selected, conversions, reads, unmodeled,
+    });
     return {
       state,
       power(on) {
-        timer?.(); timer = null; result = null; frame = null; selected = false;
-        if (on) convert(POWER_UP_US);
+        if (timer) { timer(); timer = null; }
+        hasResult = false; hasFrame = false; selected = false;
+        if (on) timer = io.after(POWER_UP_US, onConverted);
         io.mark();
       },
       actions: {
         set(args) {
-          for (const k of Object.keys(INPUTS)) if (args[k] !== undefined) q[k] = typeof INPUTS[k].min === 'number' ? Number(args[k]) : Boolean(args[k]);
+          if (args.temperature !== undefined) q.temperature = Number(args.temperature);
+          if (args.coldJunction !== undefined) q.coldJunction = Number(args.coldJunction);
+          if (args.open !== undefined) q.open = Boolean(args.open);
+          if (args.shortGnd !== undefined) q.shortGnd = Boolean(args.shortGnd);
+          if (args.shortVcc !== undefined) q.shortVcc = Boolean(args.shortVcc);
           io.mark();
         },
       },

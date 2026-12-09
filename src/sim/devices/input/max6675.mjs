@@ -28,7 +28,7 @@ const INPUTS = inputs({ temperature: num(0, 1023.75, 25), open: flag(false) }, {
 });
 
 /* 一次转换的 16 位结果：D15 = 0、D14..D3 温度码、D2 开路、D1 = 0；D0 高阻另算 */
-const frameOf = (temperature, open) => ((Math.min(0xfff, Math.max(0, Math.round(temperature / LSB_C))) << 3) | (open ? 0x4 : 0)) & 0x7ffe;
+const frameOf = (temperature, open) => ((Math.min(0xfff, Math.max(0, Math.round(temperature * 4))) << 3) | (open ? 0x4 : 0)) & 0x7ffe;
 
 export const max6675 = {
   type: 'max6675', needs: ['spi'], pins: ['sck', 'cs'], optionalPins: ['miso'], actions: ['set'],
@@ -39,48 +39,46 @@ export const max6675 = {
   ],
   create(io) {
     const q = { temperature: io.params.temperature, open: io.params.open };
-    let result = null; let converting = null; let conversions = 0; let reads = 0; let unmodeled = 0;
-    let selected = false; let sent = 0; let frame = null;
+    let hasResult = false; let resultFrame = 0; let resultOpen = false;
+    let converting = null; let conversions = 0; let reads = 0; let unmodeled = 0;
+    let selected = false; let sent = 0; let hasFrame = false; let frameVal = 0;
     const report = (reason) => { unmodeled++; io.emit('unmodeled', { reason }); };
 
-    const stopConversion = () => { converting?.(); converting = null; };
+    const stopConversion = () => { if (converting) { converting(); converting = null; } };
+    const onConverted = () => {
+      converting = null;
+      hasResult = true; resultFrame = frameOf(q.temperature, q.open); resultOpen = q.open;
+      conversions++;
+      io.mark();
+      converting = io.after(CONVERSION_US, onConverted);
+    };
     const startConversion = () => {
       stopConversion();
-      converting = io.after(CONVERSION_US, () => {
-        converting = null;
-        result = { frame: frameOf(q.temperature, q.open), open: q.open };
-        conversions++;
-        io.mark();
-        startConversion();
-      });
+      converting = io.after(CONVERSION_US, onConverted);
     };
-    /* 第 n 个字节：先高后低，D0 高阻 */
-    const byteAt = (n) => (n === 0 ? { value: frame.frame >> 8, hiz: 0 } : { value: frame.frame & 0xff, hiz: 0x01 });
 
     io.spi({
       clock: { cpha: 0, cpol: 0 },
       select(on) {
         if (on) {
           selected = true; sent = 0; stopConversion();
-          frame = result;
-          if (frame === null) report('read before the first conversion after power-up completed');
-          else { reads++; if (frame.open) report('D14..D3 while the thermocouple is open are not defined by the datasheet'); }
+          hasFrame = hasResult;
+          if (!hasFrame) report('read before the first conversion after power-up completed');
+          else { frameVal = resultFrame; reads++; if (resultOpen) report('D14..D3 while the thermocouple is open are not defined by the datasheet'); }
         } else {
-          selected = false; frame = null;
+          selected = false; hasFrame = false;
           startConversion();
         }
         io.mark();
       },
       next() {
-        if (frame === null) return undefined;
-        if (sent >= 2) return undefined;
-        return byteAt(sent);
+        if (!hasFrame || sent >= 2) return undefined;
+        return sent === 0 ? { value: frameVal >> 8, hiz: 0 } : { value: frameVal & 0xff, hiz: 0x01 };
       },
       byte() {
-        if (frame === null) return undefined;
+        if (!hasFrame) return undefined;
         if (sent >= 2) { if (sent++ === 2) report('clocks beyond the 16-bit reading'); return undefined; }
-        const { value, hiz } = byteAt(sent++);
-        return value | hiz;
+        return sent++ === 0 ? frameVal >> 8 : (frameVal & 0xff) | 0x01;
       },
     });
 
@@ -88,14 +86,14 @@ export const max6675 = {
 
     const state = () => ({
       temperature: q.temperature, open: q.open,
-      raw: result?.frame ?? null,
-      reading: result === null ? null : { celsius: (result.frame >> 3) * LSB_C, open: result.open },
+      raw: hasResult ? resultFrame : null,
+      reading: !hasResult ? null : { celsius: (resultFrame >> 3) * LSB_C, open: resultOpen },
       converting: converting !== null, selected, conversions, reads, unmodeled,
     });
     return {
       state,
       power(on) {
-        stopConversion(); result = null; frame = null; selected = false;
+        stopConversion(); hasResult = false; hasFrame = false; selected = false;
         if (on && io.level('cs') !== 0) startConversion();
         io.mark();
       },

@@ -24,8 +24,8 @@ const PARTS = { TSL2561: { chips: ['TSL2561', 'TSL2561T', 'TSL2561FN', 'TSL2561C
 const CMD = 0x80; const WORD = 0x20; const BLOCK = 0x10;
 /* 表 6 与注 5/6：积分时长、相对 402 ms 的比例、满量程 */
 const INTEG = [{ us: 13_700, scale: 11 / 322, full: 5047 }, { us: 101_000, scale: 81 / 322, full: 37177 }, { us: 402_000, scale: 1, full: 65535 }];
-const RESERVED = new Set([0x7, 0x8, 0x9, 0xb]);
-const READ_ONLY = new Set([0xa, 0xc, 0xd, 0xe, 0xf]);
+const RESERVED_MASK = (1 << 0x7) | (1 << 0x8) | (1 << 0x9) | (1 << 0xb);
+const READ_ONLY_MASK = (1 << 0xa) | (1 << 0xc) | (1 << 0xd) | (1 << 0xe) | (1 << 0xf);
 const SCENE = { ch0: num(0, 65535, 800), ch1: num(0, 65535, 200) };
 const ADDRESSES = [0x29, 0x39, 0x49];
 
@@ -39,59 +39,65 @@ export const tsl2561 = {
   params: { address: { ...address(0x39), check: (v) => ADDRESSES.includes(v), hint: '0x29 (ADDR SEL GND) | 0x39 (float) | 0x49 (VDD)' }, ...SCENE, part: oneOf(Object.keys(PARTS), 'TSL2561'), revision: int(0, 15, 0) },
   create(io) {
     const part = PARTS[io.params.part];
+    const idByte = (part.partNo << 4) | io.params.revision;
     let { ch0, ch1 } = io.params;
-    let regs; let command = 0; let index = 0; let shadow = [0, 0]; let pending = null; let conversions = 0; let ignored = 0; let unmodeled = 0;
+    const regs = new Uint8Array(16);
+    let command = 0; let index = 0; let shadow0 = 0; let shadow1 = 0;
+    let pending = null; let activeInteg = INTEG[0]; let conversions = 0; let ignored = 0; let unmodeled = 0;
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
-    const fresh = () => { const r = new Uint8Array(16); r[0x1] = 0x02; return r; };
-    const cancel = () => { pending?.(); pending = null; };
+    const cancel = () => { if (pending) { pending(); pending = null; } };
     const powered = () => (regs[0x0] & 0x03) === 0x03;
-    const counts = (value, integ) => Math.min(integ.full, Math.floor(value * ((regs[0x1] & 0x10) ? 16 : 1) * integ.scale + 1e-9));
+    const onConverted = () => {
+      pending = null;
+      const gain = (regs[0x1] & 0x10) ? 16 : 1;
+      const full = activeInteg.full;
+      const scale = activeInteg.scale;
+      const d0 = Math.min(full, Math.floor(ch0 * gain * scale + 1e-9));
+      const d1 = Math.min(full, Math.floor(ch1 * gain * scale + 1e-9));
+      regs[0xc] = d0 & 0xff; regs[0xd] = d0 >> 8; regs[0xe] = d1 & 0xff; regs[0xf] = d1 >> 8;
+      conversions++; io.mark();
+      start();
+    };
     const start = () => {
       cancel();
       if (!powered()) return;
       const field = regs[0x1] & 0x03;
       if (field === 3) { report('manual integration (INTEG = 11) is not modeled'); return; }
-      const integ = INTEG[field];
-      pending = io.after(integ.us, () => {
-        pending = null;
-        const d0 = counts(ch0, integ); const d1 = counts(ch1, integ);
-        regs[0xc] = d0 & 0xff; regs[0xd] = d0 >> 8; regs[0xe] = d1 & 0xff; regs[0xf] = d1 >> 8;
-        conversions++; io.mark();
-        start();
-      });
+      activeInteg = INTEG[field];
+      pending = io.after(activeInteg.us, onConverted);
     };
-    const reset = () => { cancel(); regs = fresh(); command = 0; shadow = [0, 0]; };
+    const reset = () => { cancel(); regs.fill(0); regs[0x1] = 0x02; command = 0; shadow0 = 0; shadow1 = 0; };
 
     const writeData = (reg, value) => {
-      if (RESERVED.has(reg)) { report('reserved or factory-test register', { register: reg }); return; }
-      if (READ_ONLY.has(reg)) { ignored++; return; }
+      if ((RESERVED_MASK >> reg) & 1) { report('reserved or factory-test register', { register: reg }); return; }
+      if ((READ_ONLY_MASK >> reg) & 1) { ignored++; return; }
       const was = powered();
       regs[reg] = value;
       if (reg === 0x0 && powered() !== was) start();
       if (reg === 0x6 && (value & 0x30)) report('interrupt output (INTR != 00) is not modeled', { value });
     };
     const readData = (reg) => {
-      if (RESERVED.has(reg)) { report('reserved or factory-test register', { register: reg }); return 0; }
-      if (reg === 0xa) return (part.partNo << 4) | io.params.revision;
-      if (reg === 0xc || reg === 0xe) { shadow[(reg - 0xc) / 2] = regs[reg + 1]; return regs[reg]; }
-      if (reg === 0xd || reg === 0xf) return shadow[(reg - 0xd) / 2];
+      if (reg === 0xc) { shadow0 = regs[0xd]; return regs[0xc]; }
+      if (reg === 0xd) return shadow0;
+      if (reg === 0xe) { shadow1 = regs[0xf]; return regs[0xe]; }
+      if (reg === 0xf) return shadow1;
+      if (reg === 0xa) return idByte;
+      if ((RESERVED_MASK >> reg) & 1) { report('reserved or factory-test register', { register: reg }); return 0; }
       return regs[reg];
     };
-    const multi = () => Boolean(command & (WORD | BLOCK));
-    const addr = () => command & 0x0f;
 
     io.i2c(io.params.address, {
       begin: () => { index = 0; },
       write(byte) {
         if (byte & CMD) { command = byte; index = 0; return true; }
-        if (index > 0 && !multi()) { report('second data byte without WORD/BLOCK', { register: addr() }); return true; }
-        writeData((addr() + index) & 0x0f, byte);
+        if (index > 0 && !(command & (WORD | BLOCK))) { report('second data byte without WORD/BLOCK', { register: command & 0x0f }); return true; }
+        writeData(((command & 0x0f) + index) & 0x0f, byte);
         index++;
         return true;
       },
       read() {
-        if (index > 0 && !multi()) { report('second byte of a Receive Byte without WORD/BLOCK', { register: addr() }); return readData(addr()); }
-        const v = readData((addr() + index) & 0x0f);
+        if (index > 0 && !(command & (WORD | BLOCK))) { report('second byte of a Receive Byte without WORD/BLOCK', { register: command & 0x0f }); return readData(command & 0x0f); }
+        const v = readData(((command & 0x0f) + index) & 0x0f);
         index++;
         return v;
       },
