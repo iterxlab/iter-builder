@@ -38,7 +38,9 @@ export function buildJobs(configured, probe) {
 export function jobLimit(n) {
   const size = Math.max(1, Math.floor(Number(n)) || os.availableParallelism());
   let active = 0;
-  const waiting = [];
+  let waiting = [];
+  let head = 0;
+  let count = 0;
   const grant = () => {
     active++;
     let released = false;
@@ -50,25 +52,40 @@ export function jobLimit(n) {
     };
   };
   const pump = () => {
-    while (active < size && waiting.length) waiting.shift().admit(grant());
+    while (active < size && count > 0) {
+      const next = waiting[head];
+      waiting[head++] = undefined;
+      if (head === waiting.length) { waiting.length = 0; head = 0; }
+      else if (head >= 64 && head * 2 >= waiting.length) { waiting = waiting.slice(head); head = 0; }
+      if (!next.admit) continue;
+      count--;
+      next.admit(grant());
+    }
   };
   return {
     size,
     get active() { return active; },
-    get waiting() { return waiting.length; },
+    get waiting() { return count; },
     /** 拿到槽 → release()；signal 取消时排队的请求移出队列并以 ABORTED 拒绝。 */
     acquire(signal, what = 'command') {
       if (signal?.aborted) return Promise.reject(abortError(signal, what));
-      if (active < size && !waiting.length) return Promise.resolve(grant());
+      if (active < size && count === 0) return Promise.resolve(grant());
       return new Promise((resolve, reject) => {
+        const entry = {
+          admit: (release) => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve(release);
+          },
+        };
         const onAbort = () => {
-          const i = waiting.indexOf(entry);
-          if (i >= 0) waiting.splice(i, 1);
+          if (!entry.admit) return;
+          entry.admit = null;
+          count--;
           reject(abortError(signal, what));
         };
-        const entry = { admit: (release) => { signal?.removeEventListener('abort', onAbort); resolve(release); } };
-        signal?.addEventListener('abort', onAbort, { once: true });
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
         waiting.push(entry);
+        count++;
       });
     },
   };

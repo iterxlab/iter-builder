@@ -21,10 +21,14 @@ export async function readJson(p, fallback) {
   catch (e) { if (fallback !== undefined && e.code === 'ENOENT') return fallback; throw e; }
 }
 
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const TOUCH_IGNORE_CODES = new Set(['ENOENT', 'EPERM', 'EBUSY']);
+let tmpSeq = 0;
+
 /* 原子写：先写同目录临时文件再 rename，读者永远看不到半截内容 */
 export async function writeFileAtomic(p, data) {
   await fs.mkdir(path.dirname(p), { recursive: true });
-  const tmp = `${p}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const tmp = `${p}.${process.pid}.${(++tmpSeq).toString(36)}.tmp`;
   await fs.writeFile(tmp, data);
   await renameRetry(tmp, p);
 }
@@ -38,7 +42,7 @@ export async function renameRetry(from, to) {
   for (let i = 0; ; i++) {
     try { return await fs.rename(from, to); }
     catch (e) {
-      if (i >= 20 || !['EPERM', 'EACCES', 'EBUSY'].includes(e.code)) throw e;
+      if (i >= 20 || !RENAME_RETRY_CODES.has(e.code)) throw e;
       await new Promise((r) => setTimeout(r, 50 * (i + 1)));
     }
   }
@@ -50,7 +54,7 @@ export async function renameRetry(from, to) {
  */
 export async function touch(p) {
   const now = new Date();
-  return fs.utimes(p, now, now).then(() => true, (e) => { if (['ENOENT', 'EPERM', 'EBUSY'].includes(e.code)) return false; throw e; });
+  return fs.utimes(p, now, now).then(() => true, (e) => { if (TOUCH_IGNORE_CODES.has(e.code)) return false; throw e; });
 }
 
 export function sha256(data) {
@@ -60,7 +64,7 @@ export function sha256(data) {
 export function sha256File(p) {
   return new Promise((resolve, reject) => {
     const h = createHash('sha256');
-    createReadStream(p).on('error', reject).on('data', (c) => h.update(c)).on('end', () => resolve(h.digest('hex')));
+    createReadStream(p, { highWaterMark: 256 * 1024 }).on('error', reject).on('data', (c) => h.update(c)).on('end', () => resolve(h.digest('hex')));
   });
 }
 
@@ -71,19 +75,48 @@ export function sha256File(p) {
  */
 export async function walkFiles(root, opts = {}) {
   const recursive = opts.recursive ?? true;
+  const skipDirs = opts.skipDirs;
   async function visit(dir) {
     let entries;
     try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return []; }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    const parts = await Promise.all(entries.map(async (e) => {
-      if (e.name.startsWith('.')) return [];
+    const slots = [];
+    let pending = null;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.name.charCodeAt(0) === 46 /* '.' */) continue;
       const full = path.join(dir, e.name);
-      const isDir = e.isDirectory() || (e.isSymbolicLink() && (await isDirectory(full)));
-      if (!isDir) return [full];
-      if (recursive && !opts.skipDirs?.(e.name)) return visit(full);
-      return [];
-    }));
-    return parts.flat();
+      if (e.isDirectory()) {
+        if (recursive && (!skipDirs || !skipDirs(e.name))) {
+          const idx = slots.length;
+          slots.push(null);
+          const p = visit(full).then((sub) => { slots[idx] = sub; });
+          (pending ??= []).push(p);
+        }
+      } else if (e.isSymbolicLink()) {
+        const idx = slots.length;
+        slots.push(null);
+        const name = e.name;
+        const p = isDirectory(full).then((isDir) => {
+          if (!isDir) { slots[idx] = full; return; }
+          if (!recursive || skipDirs?.(name)) return;
+          return visit(full).then((sub) => { slots[idx] = sub; });
+        });
+        (pending ??= []).push(p);
+      } else {
+        slots.push(full);
+      }
+    }
+    if (!pending) return slots;
+    await Promise.all(pending);
+    const out = [];
+    for (let i = 0; i < slots.length; i++) {
+      const item = slots[i];
+      if (item === null) continue;
+      if (typeof item === 'string') out.push(item);
+      else for (let j = 0; j < item.length; j++) out.push(item[j]);
+    }
+    return out;
   }
   return visit(root);
 }

@@ -56,13 +56,24 @@ async function rootEntries(root) {
   if (root.entries) return root.entries;
   const raw = await fs.readdir(root.dir, { withFileTypes: true }).catch(() => []);
   raw.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  const checked = await Promise.all(raw.map(async (e) => {
-    if (e.name.startsWith('.')) return null;
-    const dir = path.join(root.dir, e.name);
-    const isDir = e.isDirectory() || (e.isSymbolicLink() && (await fs.stat(dir).then((s) => s.isDirectory(), () => false)));
-    return isDir ? { dir, folder: e.name } : null;
-  }));
-  return checked.filter(Boolean);
+  const out = [];
+  let symlinks = null;
+  for (let i = 0; i < raw.length; i++) {
+    const e = raw[i];
+    if (e.name.charCodeAt(0) === 46 /* '.' */) continue;
+    if (e.isDirectory()) {
+      out.push({ dir: path.join(root.dir, e.name), folder: e.name });
+    } else if (e.isSymbolicLink()) {
+      const idx = out.length;
+      const dir = path.join(root.dir, e.name);
+      const folder = e.name;
+      out.push(null);
+      (symlinks ??= []).push(fs.stat(dir).then((s) => { if (s.isDirectory()) out[idx] = { dir, folder }; }, () => {}));
+    }
+  }
+  if (!symlinks) return out;
+  await Promise.all(symlinks);
+  return out.filter(Boolean);
 }
 
 /** 扫描全部库根（按根的顺序、根内按目录名）；同一头文件的多个候选由 createResolver 裁决。库对象带 root（来自哪个根）。 */
