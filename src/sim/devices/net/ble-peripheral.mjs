@@ -58,21 +58,32 @@ function gattProblem(gatt) {
 }
 
 /* 属性表（Vol 3 Part G §3）：服务声明 → 每个特征的声明、值、CCCD（有 notify / indicate 时）、声明的描述符；句柄从 1 连续分配 */
+const CCCD_VALS = [Buffer.from([0, 0]), Buffer.from([1, 0]), Buffer.from([2, 0]), Buffer.from([3, 0])];
+const PRIMARY_UUID_STR = GATT_UUID.PRIMARY.toString(16).padStart(4, '0');
+const PRIMARY_UUID_BYTES = uuidBytes(PRIMARY_UUID_STR);
+const CHAR_UUID_STR = GATT_UUID.CHARACTERISTIC.toString(16).padStart(4, '0');
+const CHAR_UUID_BYTES = uuidBytes(CHAR_UUID_STR);
+const CCCD_UUID_STR = GATT_UUID.CCCD.toString(16).padStart(4, '0');
+const CCCD_UUID_BYTES = uuidBytes(CCCD_UUID_STR);
+
 function buildTable(gatt) {
   const rows = []; const services = []; let handle = 1;
   for (const s of gatt) {
     const svc = { uuid: canonicalUuid(s.uuid), start: handle, end: handle, characteristics: [] };
-    rows.push({ handle: handle++, type: GATT_UUID.PRIMARY, role: 'service', value: uuidBytes(svc.uuid), service: svc });
+    rows.push({ handle: handle++, type: GATT_UUID.PRIMARY, uuidStr: PRIMARY_UUID_STR, uuidBytes: PRIMARY_UUID_BYTES, role: 'service', value: uuidBytes(svc.uuid), service: svc });
     for (const c of s.characteristics ?? []) {
       const bits = c.properties.reduce((acc, p) => acc | PROPERTY[p], 0);
-      const ch = { uuid: canonicalUuid(c.uuid), declaration: handle, handle: handle + 1, bits, properties: [...c.properties], value: bytesOf(c), cccd: null, subscribed: { notify: false, indicate: false }, reads: 0, writes: 0, descriptors: [] };
-      rows.push({ handle: handle++, type: GATT_UUID.CHARACTERISTIC, role: 'characteristic', value: Buffer.from([bits, ...u16(ch.handle), ...uuidBytes(ch.uuid)]), ch });
-      rows.push({ handle: handle++, uuid: ch.uuid, role: 'value', ch });
-      if (bits & (PROPERTY.notify | PROPERTY.indicate)) { ch.cccd = handle; rows.push({ handle: handle++, type: GATT_UUID.CCCD, role: 'cccd', ch }); }
+      const chUuid = canonicalUuid(c.uuid);
+      const chUuidBytes = uuidBytes(chUuid);
+      const ch = { uuid: chUuid, declaration: handle, handle: handle + 1, bits, properties: [...c.properties], value: bytesOf(c), cccd: null, subscribed: { notify: false, indicate: false }, reads: 0, writes: 0, descriptors: [] };
+      rows.push({ handle: handle++, type: GATT_UUID.CHARACTERISTIC, uuidStr: CHAR_UUID_STR, uuidBytes: CHAR_UUID_BYTES, role: 'characteristic', value: Buffer.from([bits, ...u16(ch.handle), ...chUuidBytes]), ch });
+      rows.push({ handle: handle++, uuid: chUuid, uuidStr: chUuid, uuidBytes: chUuidBytes, role: 'value', ch });
+      if (bits & (PROPERTY.notify | PROPERTY.indicate)) { ch.cccd = handle; rows.push({ handle: handle++, type: GATT_UUID.CCCD, uuidStr: CCCD_UUID_STR, uuidBytes: CCCD_UUID_BYTES, role: 'cccd', ch }); }
       for (const d of c.descriptors ?? []) {
-        const desc = { uuid: canonicalUuid(d.uuid), handle, value: bytesOf(d) };
+        const dUuid = canonicalUuid(d.uuid);
+        const desc = { uuid: dUuid, handle, value: bytesOf(d) };
         ch.descriptors.push(desc);
-        rows.push({ handle: handle++, uuid: desc.uuid, role: 'descriptor', ch, desc });
+        rows.push({ handle: handle++, uuid: dUuid, uuidStr: dUuid, uuidBytes: uuidBytes(dUuid), role: 'descriptor', ch, desc });
       }
       svc.characteristics.push(ch);
     }
@@ -82,9 +93,7 @@ function buildTable(gatt) {
   return { rows, services };
 }
 
-const rowUuid = (r) => r.uuid ?? r.type.toString(16).padStart(4, '0');
-const rowUuidBytes = (r) => uuidBytes(rowUuid(r));
-const rowValue = (r) => (r.role === 'value' ? r.ch.value : r.role === 'cccd' ? Buffer.from([(r.ch.subscribed.notify ? 1 : 0) | (r.ch.subscribed.indicate ? 2 : 0), 0]) : r.role === 'descriptor' ? r.desc.value : r.value);
+const rowValue = (r) => (r.role === 'value' ? r.ch.value : r.role === 'cccd' ? CCCD_VALS[(r.ch.subscribed.notify ? 1 : 0) | (r.ch.subscribed.indicate ? 2 : 0)] : r.role === 'descriptor' ? r.desc.value : r.value);
 const readable = (r) => r.role !== 'value' || Boolean(r.ch.bits & PROPERTY.read);
 
 /* 广播与扫描响应的字节：原样给出的优先，否则按字段编码 */
@@ -154,7 +163,7 @@ export const blePeripheral = {
   create(io) {
     const p = { ...io.params };
     const { rows, services } = buildTable(p.gatt);
-    const byHandle = new Map(rows.map((r) => [r.handle, r]));
+    const rowByHandle = (h) => (h >= 1 && h <= rows.length ? rows[h - 1] : undefined);
     const allChars = services.flatMap((s) => s.characteristics);
     const charByUuid = new Map();
     const charByHandle = new Map();
@@ -236,8 +245,9 @@ export const blePeripheral = {
 
     /* ---------------- 广播 ---------------- */
     let cachedAdv = null;
+    let cachedAdvType = null;
     const currentAdv = () => (cachedAdv ??= advertisingBytes(p));
-    const advType = () => (p.connectable ? 'ADV_IND' : p.scanResponseData !== null || p.nameIn === 'scan-response' ? 'ADV_SCAN_IND' : 'ADV_NONCONN_IND');
+    const advType = () => (cachedAdvType ??= (p.connectable ? 'ADV_IND' : p.scanResponseData !== null || p.nameIn === 'scan-response' ? 'ADV_SCAN_IND' : 'ADV_NONCONN_IND'));
     const advertisingState = () => {
       const { data, scanResponse } = currentAdv();
       return { enabled: p.advertising && !connected, type: advType(), address: p.address, addressType: p.addressType, name: p.name, rssi: p.rssi, intervalMs: p.interval, data: data.toString('hex'), scanResponse: scanResponse.toString('hex') };
@@ -260,18 +270,7 @@ export const blePeripheral = {
     };
 
     /* ---------------- ATT 服务器 ---------------- */
-    const inRange = (start, end) => rows.filter((r) => r.handle >= start && r.handle <= end);
     const rangeBad = (op, start, end) => { if (start === 0 || start > end) { error(op, start, ATT_ERROR.INVALID_HANDLE); return true; } return false; };
-    /* 同长度的一组条目，装满 MTU 为止（Vol 3 Part F §3.4.3.2、§3.4.4.2、§3.4.4.10） */
-    const pack = (entries, room) => {
-      const out = []; let size = 0;
-      for (const e of entries) {
-        if (out.length && e.length !== out[0].length) break;
-        if (size + e.length > room) break;
-        out.push(e); size += e.length;
-      }
-      return out;
-    };
     const recordRead = (r) => {
       if (r.role === 'value') { r.ch.reads++; reads.push({ us: us(), uuid: r.ch.uuid, handle: r.handle }); log('read', { uuid: r.ch.uuid, handle: r.handle }); }
     };
@@ -322,41 +321,78 @@ export const blePeripheral = {
       [ATT.INFO_REQ]: (q) => {
         const start = q.readUInt16LE(1); const end = q.readUInt16LE(3);
         if (rangeBad(ATT.INFO_REQ, start, end)) return;
-        const found = inRange(start, end);
-        if (!found.length) { error(ATT.INFO_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
-        const list = pack(found.map((r) => Buffer.concat([Buffer.from(u16(r.handle)), rowUuidBytes(r)])), mtu - 2);
-        sendAttList(ATT.INFO_RSP, list[0].length === 4 ? 1 : 2, list);
+        const lo = start - 1; const hi = end < rows.length ? end : rows.length;
+        if (lo >= hi) { error(ATT.INFO_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
+        const list = []; const room = mtu - 2; let size = 0; let itemLen = 0;
+        for (let i = lo; i < hi; i++) {
+          const r = rows[i]; const ub = r.uuidBytes; const len = 2 + ub.length;
+          if (itemLen && len !== itemLen) break;
+          if (size + len > room) break;
+          itemLen = len; size += len;
+          const entry = Buffer.allocUnsafe(len);
+          entry.writeUInt16LE(r.handle, 0); ub.copy(entry, 2);
+          list.push(entry);
+        }
+        sendAttList(ATT.INFO_RSP, itemLen === 4 ? 1 : 2, list);
       },
       [ATT.FIND_TYPE_REQ]: (q) => {
         const start = q.readUInt16LE(1); const end = q.readUInt16LE(3); const type = q.readUInt16LE(5); const value = q.subarray(7);
         if (rangeBad(ATT.FIND_TYPE_REQ, start, end)) return;
-        const hits = inRange(start, end).filter((r) => r.type === type && rowValue(r).equals(value))
-          .map((r) => Buffer.from([...u16(r.handle), ...u16(r.role === 'service' ? r.service.end : r.handle)]));
-        if (!hits.length) { error(ATT.FIND_TYPE_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
-        sendAttList(ATT.FIND_TYPE_RSP, null, pack(hits, mtu - 1));
+        const lo = start - 1; const hi = end < rows.length ? end : rows.length;
+        const list = []; const room = mtu - 1; let size = 0;
+        for (let i = lo; i < hi; i++) {
+          const r = rows[i];
+          if (r.type !== type || !rowValue(r).equals(value)) continue;
+          if (size + 4 > room) break;
+          size += 4;
+          const entry = Buffer.allocUnsafe(4);
+          entry.writeUInt16LE(r.handle, 0);
+          entry.writeUInt16LE(r.role === 'service' ? r.service.end : r.handle, 2);
+          list.push(entry);
+        }
+        if (!list.length) { error(ATT.FIND_TYPE_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
+        sendAttList(ATT.FIND_TYPE_RSP, null, list);
       },
       [ATT.READ_TYPE_REQ]: (q) => {
-        const start = q.readUInt16LE(1); const end = q.readUInt16LE(3); const want = canonicalUuid(Buffer.from(q.subarray(5)).reverse().toString('hex'));
+        const start = q.readUInt16LE(1); const end = q.readUInt16LE(3);
+        const want = q.length === 7 ? q.readUInt16LE(5).toString(16).padStart(4, '0') : canonicalUuid(Buffer.from(q.subarray(5)).reverse().toString('hex'));
         if (rangeBad(ATT.READ_TYPE_REQ, start, end)) return;
-        const found = inRange(start, end).filter((r) => rowUuid(r) === want);
-        if (!found.length) { error(ATT.READ_TYPE_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
-        if (!readable(found[0])) { error(ATT.READ_TYPE_REQ, found[0].handle, ATT_ERROR.READ_NOT_PERMITTED); return; }
-        const room = Math.min(mtu - 4, 253);
-        const usable = []; for (const r of found) { if (!readable(r)) break; usable.push(r); }
-        const list = pack(usable.map((r) => Buffer.concat([Buffer.from(u16(r.handle)), rowValue(r).subarray(0, room)])), mtu - 2);
-        for (const r of usable.slice(0, list.length)) recordRead(r);
-        sendAttList(ATT.READ_TYPE_RSP, list[0].length, list);
+        const lo = start - 1; const hi = end < rows.length ? end : rows.length;
+        const room = Math.min(mtu - 4, 253); const maxBody = mtu - 2;
+        const list = []; const matched = []; let size = 0; let itemLen = 0;
+        for (let i = lo; i < hi; i++) {
+          const r = rows[i];
+          if (r.uuidStr !== want) continue;
+          if (!readable(r)) {
+            if (!list.length) { error(ATT.READ_TYPE_REQ, r.handle, ATT_ERROR.READ_NOT_PERMITTED); return; }
+            break;
+          }
+          const val = rowValue(r);
+          const vLen = val.length < room ? val.length : room;
+          const len = 2 + vLen;
+          if (itemLen && len !== itemLen) break;
+          if (size + len > maxBody) break;
+          itemLen = len; size += len;
+          const entry = Buffer.allocUnsafe(len);
+          entry.writeUInt16LE(r.handle, 0);
+          if (vLen > 0) val.copy(entry, 2, 0, vLen);
+          list.push(entry);
+          matched.push(r);
+        }
+        if (!list.length) { error(ATT.READ_TYPE_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
+        for (let i = 0; i < matched.length; i++) recordRead(matched[i]);
+        sendAttList(ATT.READ_TYPE_RSP, itemLen, list);
       },
       [ATT.READ_REQ]: (q) => {
-        const r = byHandle.get(q.readUInt16LE(1));
-        if (!r) { error(ATT.READ_REQ, q.readUInt16LE(1), ATT_ERROR.INVALID_HANDLE); return; }
+        const handle = q.readUInt16LE(1); const r = rowByHandle(handle);
+        if (!r) { error(ATT.READ_REQ, handle, ATT_ERROR.INVALID_HANDLE); return; }
         if (!readable(r)) { error(ATT.READ_REQ, r.handle, ATT_ERROR.READ_NOT_PERMITTED); return; }
         recordRead(r);
         sendAttBuf(ATT.READ_RSP, rowValue(r).subarray(0, mtu - 1));
       },
       [ATT.READ_BLOB_REQ]: (q) => {
-        const r = byHandle.get(q.readUInt16LE(1)); const offset = q.readUInt16LE(3);
-        if (!r) { error(ATT.READ_BLOB_REQ, q.readUInt16LE(1), ATT_ERROR.INVALID_HANDLE); return; }
+        const handle = q.readUInt16LE(1); const r = rowByHandle(handle); const offset = q.readUInt16LE(3);
+        if (!r) { error(ATT.READ_BLOB_REQ, handle, ATT_ERROR.INVALID_HANDLE); return; }
         if (!readable(r)) { error(ATT.READ_BLOB_REQ, r.handle, ATT_ERROR.READ_NOT_PERMITTED); return; }
         const value = rowValue(r);
         if (offset > value.length) { error(ATT.READ_BLOB_REQ, r.handle, ATT_ERROR.INVALID_OFFSET); return; }
@@ -366,23 +402,36 @@ export const blePeripheral = {
         const start = q.readUInt16LE(1); const end = q.readUInt16LE(3); const type = q.length === 7 ? q.readUInt16LE(5) : -1;
         if (rangeBad(ATT.READ_GROUP_REQ, start, end)) return;
         if (type !== GATT_UUID.PRIMARY) { error(ATT.READ_GROUP_REQ, start, ATT_ERROR.UNSUPPORTED_GROUP_TYPE); return; }
-        const found = inRange(start, end).filter((r) => r.role === 'service');
-        if (!found.length) { error(ATT.READ_GROUP_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
-        const list = pack(found.map((r) => Buffer.from([...u16(r.handle), ...u16(r.service.end), ...r.value])), mtu - 2);
-        sendAttList(ATT.READ_GROUP_RSP, list[0].length, list);
+        const lo = start - 1; const hi = end < rows.length ? end : rows.length;
+        const list = []; const room = mtu - 2; let size = 0; let itemLen = 0;
+        for (let i = lo; i < hi; i++) {
+          const r = rows[i];
+          if (r.role !== 'service') continue;
+          const len = 4 + r.value.length;
+          if (itemLen && len !== itemLen) break;
+          if (size + len > room) break;
+          itemLen = len; size += len;
+          const entry = Buffer.allocUnsafe(len);
+          entry.writeUInt16LE(r.handle, 0);
+          entry.writeUInt16LE(r.service.end, 2);
+          r.value.copy(entry, 4);
+          list.push(entry);
+        }
+        if (!list.length) { error(ATT.READ_GROUP_REQ, start, ATT_ERROR.ATTRIBUTE_NOT_FOUND); return; }
+        sendAttList(ATT.READ_GROUP_RSP, itemLen, list);
       },
       [ATT.WRITE_REQ]: (q) => {
-        const handle = q.readUInt16LE(1); const r = byHandle.get(handle);
+        const handle = q.readUInt16LE(1); const r = rowByHandle(handle);
         if (!r) { error(ATT.WRITE_REQ, handle, ATT_ERROR.INVALID_HANDLE); return; }
         const code = write(r, q.subarray(3), true);
         if (code) error(ATT.WRITE_REQ, handle, code); else sendAtt([ATT.WRITE_RSP]);
       },
       /* 写命令没有应答，也不报错（Vol 3 Part F §3.4.5.3）；不允许的写如实不生效 */
-      [ATT.WRITE_CMD]: (q) => { const r = byHandle.get(q.readUInt16LE(1)); if (r) write(r, q.subarray(3), false); },
+      [ATT.WRITE_CMD]: (q) => { const r = rowByHandle(q.readUInt16LE(1)); if (r) write(r, q.subarray(3), false); },
       /* 长写：准备写排队、执行写按顺序落进值（§3.4.6） */
       [ATT.PREPARE_REQ]: (q) => {
         if (q.length < 5 || q.length > mtu) { error(ATT.PREPARE_REQ, 0, ATT_ERROR.INVALID_PDU); return; }
-        const handle = q.readUInt16LE(1); const r = byHandle.get(handle);
+        const handle = q.readUInt16LE(1); const r = rowByHandle(handle);
         if (!r) { error(ATT.PREPARE_REQ, handle, ATT_ERROR.INVALID_HANDLE); return; }
         if (r.role !== 'value' || !(r.ch.bits & PROPERTY.write)) { error(ATT.PREPARE_REQ, handle, ATT_ERROR.WRITE_NOT_PERMITTED); return; }
         if (prepared.length >= MAX_PREPARED) { error(ATT.PREPARE_REQ, handle, ATT_ERROR.PREPARE_QUEUE_FULL); return; }
@@ -447,7 +496,7 @@ export const blePeripheral = {
         set: (args) => {
           const before = p.advertising; const interval = p.interval;
           for (const key of Object.keys(SET)) if (args[key] !== undefined) p[key] = args[key];
-          cachedAdv = null;
+          cachedAdv = null; cachedAdvType = null;
           log('advertising', { enabled: p.advertising && !connected });
           if (p.advertising && (!before || interval !== p.interval)) schedule();
           if (!p.advertising) generation++;

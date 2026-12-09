@@ -31,7 +31,7 @@ function createAttClient(send) {
     try { step = job.gen.next(input); } catch (e) { current = null; job.done(e); return; }
     if (step.done) { current = null; job.done(null, step.value); return; }
     job.opcode = step.value[0];
-    send(Buffer.from(step.value));
+    send(step.value);
   };
   return {
     get current() { return current; },
@@ -74,8 +74,8 @@ function* discoverCharacteristics(service) {
 }
 
 /* 描述符在特征值之后、下一特征声明之前：Find Information 翻页直到 Attribute Not Found（格式 1 = 16 位 UUID，2 = 128 位） */
-function* discoverDescriptors(service, ch) {
-  const next = service.characteristics.find((c) => c.declaration > ch.handle)?.declaration ?? service.end + 1;
+function* discoverDescriptors(service, ch, nextDecl) {
+  const next = nextDecl ?? (service.end + 1);
   for (let start = ch.handle + 1; start < next;) {
     const r = yield [ATT.INFO_REQ, ...u16(start), ...u16(next - 1)];
     if (r[0] !== ATT.INFO_RSP) return;
@@ -161,22 +161,46 @@ export const bleCentral = {
       return link.sendAcl(out);
     };
     const att = createAttClient(sendAtt);
-    const allChars = () => services.flatMap((s) => s.characteristics.map((c) => ({ s, c })));
+    let charByHandle = new Map();
+    let charByUuid = new Map();
+    let targetByHandle = new Map();
+    let cachedAttrTable = [];
+    const rebuildIndex = () => {
+      charByHandle = new Map();
+      charByUuid = new Map();
+      targetByHandle = new Map();
+      for (let i = 0; i < services.length; i++) {
+        const s = services[i];
+        if (!targetByHandle.has(s.start)) targetByHandle.set(s.start, { handle: s.start, uuid: s.uuid, declaration: true });
+        const chars = s.characteristics;
+        for (let j = 0; j < chars.length; j++) {
+          const c = chars[j];
+          const entry = { s, c, handle: c.handle, uuid: c.uuid };
+          charByHandle.set(c.handle, entry);
+          if (!charByUuid.has(c.uuid)) charByUuid.set(c.uuid, entry);
+          targetByHandle.set(c.handle, entry);
+          targetByHandle.set(c.declaration, { s, handle: c.declaration, uuid: c.uuid, declaration: true });
+          const descs = c.descriptors;
+          for (let k = 0; k < descs.length; k++) {
+            const d = descs[k];
+            targetByHandle.set(d.handle, { s, c, d, handle: d.handle, uuid: d.uuid });
+          }
+        }
+      }
+      cachedAttrTable = attributeTable(services);
+    };
     /* 目标解析：uuid → 特征值；handle → 属性表里的任意句柄（特征值时给出它的特征，描述符时给出所属特征与描述符记录，声明只读结构） */
     const resolve = ({ uuid, handle }) => {
       if (uuid !== undefined) {
         const want = canonicalUuid(uuid);
-        const hit = allChars().find(({ c }) => c.uuid === want);
-        return hit ? { ...hit, handle: hit.c.handle, uuid: hit.c.uuid } : { missing: 'BLE_TARGET_NOT_FOUND', uuid: want, message: `no characteristic ${want} in the discovered table (characteristics: ${allChars().map(({ c }) => c.uuid).join(', ') || 'none'})` };
+        const hit = charByUuid.get(want);
+        if (hit) return hit;
+        const names = [];
+        for (let i = 0; i < services.length; i++) for (const c of services[i].characteristics) names.push(c.uuid);
+        return { missing: 'BLE_TARGET_NOT_FOUND', uuid: want, message: `no characteristic ${want} in the discovered table (characteristics: ${names.join(', ') || 'none'})` };
       }
-      for (const { s, c } of allChars()) {
-        if (c.handle === handle) return { s, c, handle, uuid: c.uuid };
-        const d = c.descriptors.find((x) => x.handle === handle);
-        if (d) return { s, c, d, handle, uuid: d.uuid };
-        if (c.declaration === handle) return { s, handle, uuid: c.uuid, declaration: true };
-      }
-      const service = services.find((x) => x.start === handle);
-      return service ? { handle, uuid: service.uuid, declaration: true } : { missing: 'BLE_TARGET_NOT_FOUND', handle, message: `no attribute at handle ${handle} in the discovered table` };
+      const hit = targetByHandle.get(handle);
+      return hit ?? { missing: 'BLE_TARGET_NOT_FOUND', handle, message: `no attribute at handle ${handle} in the discovered table` };
     };
     /* 读回的值记在它所在的位置：特征值记在特征上，描述符记在描述符上；声明是结构信息，不另存 */
     const remember = (t, value) => { if (t.d) t.d.value = value; else if (t.c) t.c.value = value; };
@@ -195,8 +219,19 @@ export const bleCentral = {
       if (m[0] === ATT.MTU_RSP && m.length === 3) setMtu(m.readUInt16LE(1));
       services = yield* discoverServices();
       for (const s of services) yield* discoverCharacteristics(s);
-      for (const s of services) for (const c of s.characteristics) yield* discoverDescriptors(s, c);
-      log('discovered', { services: services.map((s) => s.uuid), attributes: attributeTable(services) });
+      for (const s of services) {
+        const chars = s.characteristics;
+        for (let i = 0; i < chars.length; i++) {
+          const c = chars[i];
+          let nextDecl = s.end + 1;
+          for (let j = i + 1; j < chars.length; j++) {
+            if (chars[j].declaration > c.handle) { nextDecl = chars[j].declaration; break; }
+          }
+          yield* discoverDescriptors(s, c, nextDecl);
+        }
+      }
+      rebuildIndex();
+      log('discovered', { services: services.map((s) => s.uuid), attributes: cachedAttrTable });
     }
     /* 动作串行化：等连接和服务发现完成，再等上一个 ATT 回合结束；顺序来自协议，不靠猜测时间点（QEMU 是墙钟，启动快慢不定）。
      * 全程同步：上一个回合结束的那一刻（同一仿真时刻）就开始下一个动作 */
@@ -219,16 +254,17 @@ export const bleCentral = {
     const onAttPdu = (pdu) => {
       if (pdu[0] === ATT.NOTIFY || pdu[0] === ATT.INDICATE) {
         if (pdu.length < 3) return;
-        const handle = pdu.readUInt16LE(1); const value = pdu.subarray(3);
-        const hit = allChars().find(({ c }) => c.handle === handle);
-        if (hit) { hit.c.value = value.toString('base64'); hit.c.notifications++; }
-        received.push({ uuid: hit?.c.uuid ?? null, handle, value: value.toString('base64') });
-        log('notification', received.at(-1));
-        if (pdu[0] === ATT.INDICATE) sendAtt(Buffer.from([ATT.CONFIRM]));
+        const handle = pdu.readUInt16LE(1); const b64 = pdu.subarray(3).toString('base64');
+        const hit = charByHandle.get(handle);
+        if (hit) { hit.c.value = b64; hit.c.notifications++; }
+        const rec = { uuid: hit ? hit.c.uuid : null, handle, value: b64 };
+        received.push(rec);
+        log('notification', rec);
+        if (pdu[0] === ATT.INDICATE) sendAtt([ATT.CONFIRM]);
         return;
       }
       /* 服务器对客户端的 MTU 请求：照实回本机 MTU */
-      if (pdu[0] === ATT.MTU_REQ && pdu.length === 3) { setMtu(pdu.readUInt16LE(1)); sendAtt(Buffer.from([ATT.MTU_RSP, ...u16(ATT_LOCAL_MTU)])); return; }
+      if (pdu[0] === ATT.MTU_REQ && pdu.length === 3) { setMtu(pdu.readUInt16LE(1)); sendAtt([ATT.MTU_RSP, ...u16(ATT_LOCAL_MTU)]); return; }
       att.response(pdu);
     };
     const connect = () => {
@@ -257,10 +293,10 @@ export const bleCentral = {
           uuid, start, end,
           characteristics: characteristics.map(({ uuid: id, handle, declaration, properties, value, notifications, descriptors }) => ({ uuid: id, handle, declaration, properties, value, notifications, descriptors: descriptors.map((d) => ({ ...d })) })),
         })),
-        attributes: attributeTable(services), notifications: [...received], log: [...opLog], failures: failures.map((f) => ({ ...f })),
+        attributes: cachedAttrTable, notifications: [...received], log: [...opLog], failures: failures.map((f) => ({ ...f })),
       }),
       /* 手机掉电：链路消失（固件那边是监督超时），看到的广播与发现的属性表作废 */
-      power: (on) => { if (!on) { link.drop(); linkLost(); adv = { enabled: false, name: null, services: [] }; services = []; received = []; } },
+      power: (on) => { if (!on) { link.drop(); linkLost(); adv = { enabled: false, name: null, services: [] }; services = []; received = []; charByHandle.clear(); charByUuid.clear(); targetByHandle.clear(); cachedAttrTable = []; } },
       actions: {
         connect: () => connect(),
         disconnect: () => { link.disconnect(); linkLost(); log('disconnected', { by: 'phone' }); },
