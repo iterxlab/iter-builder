@@ -64,9 +64,13 @@ const CHIPS = {
   ina219: {
     maxVolts: 26, configReset: 0x399f, calibrationMask: 0xfffe,
     shuntLsb: 10e-6, busLsb: 4e-3, currentDivisor: 4096, powerDivisor: 5000,
-    shuntRange: (config) => { const full = 4000 << ((config >> 11) & 3); return [-full, full]; },
+    shuntLo: (config) => -(4000 << ((config >> 11) & 3)),
+    shuntHi: (config) => 4000 << ((config >> 11) & 3),
     busFull: (config) => (config & 0x2000 ? 8000 : 4000),
-    convertUs: (config) => ({ shunt: INA219_ADC_US[(config >> 3) & 15], bus: INA219_ADC_US[(config >> 7) & 15] }),
+    cycleUs: (config) => {
+      const mode = config & 7;
+      return (mode & MODE.shunt ? INA219_ADC_US[(config >> 3) & 15] : 0) + (mode & MODE.bus ? INA219_ADC_US[(config >> 7) & 15] : 0);
+    },
     /* 总线电压寄存器：BD12..BD0 在 D15..D3，CNVR 在 D1，OVF 在 D0 */
     busWord: (s) => (s.bus << 3) | (s.ready << 1) | s.overflow,
     powerDownModes: [0], readyClearedBy: 'power',
@@ -76,11 +80,13 @@ const CHIPS = {
   ina226: {
     maxVolts: 36, configReset: 0x4127, calibrationMask: 0x7fff,
     shuntLsb: 2.5e-6, busLsb: 1.25e-3, currentDivisor: 2048, powerDivisor: 20000,
-    shuntRange: () => [-0x8000, 0x7fff],
+    shuntLo: () => -0x8000,
+    shuntHi: () => 0x7fff,
     busFull: () => 0x7fff,
-    convertUs: (config) => {
+    cycleUs: (config) => {
+      const mode = config & 7;
       const n = INA226_AVERAGES[(config >> 9) & 7];
-      return { shunt: n * INA226_CT_US[(config >> 3) & 7], bus: n * INA226_CT_US[(config >> 6) & 7] };
+      return ((mode & MODE.shunt ? INA226_CT_US[(config >> 3) & 7] : 0) + (mode & MODE.bus ? INA226_CT_US[(config >> 6) & 7] : 0)) * n;
     },
     busWord: (s) => s.bus,
     powerDownModes: [0, 4], readyClearedBy: 'maskEnable',
@@ -112,40 +118,46 @@ function monitor(type, chip) {
       let s = null; let pointer = 0; let got = 0; let high = 0; let sent = 0; let word = 0;
       let pending = null; let conversions = 0; let alert = false;
 
+      const hasAlert = io.has('alert');
       const fresh = () => ({ config: chip.configReset, shunt: 0, bus: 0, power: 0, current: 0, calibration: 0, maskEnable: 0, alertLimit: 0, ready: 0, overflow: 0, currentOverflow: 0, powerOverflow: 0, aff: 0 });
       const cancel = () => { pending?.(); pending = null; };
-      const cycleUs = () => {
-        const mode = s.config & 7; const t = chip.convertUs(s.config);
-        return (mode & MODE.shunt ? t.shunt : 0) + (mode & MODE.bus ? t.bus : 0);
-      };
+      const cycleUs = () => chip.cycleUs(s.config);
 
       /* 开漏：有效且低有效、或无效且高有效时拉低，其余释放给上拉 */
       const driveAlert = () => {
         const active = Boolean(s.aff || ((s.maskEnable & CNVR_ALERT) && s.ready));
         if (active !== alert) { alert = active; io.emit('alert', { active }); }
-        if (io.has('alert')) io.drive('alert', active !== Boolean(s.maskEnable & APOL) ? 0 : null);
+        if (hasAlert) io.drive('alert', active !== Boolean(s.maskEnable & APOL) ? 0 : null);
       };
 
       const compareAlert = (converted) => {
-        const fn = ALERT_FUNCTIONS.find((f) => s.maskEnable & f.bit);
+        const mask = s.maskEnable;
+        if ((mask & 0xf800) === 0) {
+          if (!(mask & LEN)) s.aff = 0;
+          return;
+        }
+        let fn = null;
+        for (let i = 0; i < ALERT_FUNCTIONS.length; i++) {
+          if (mask & ALERT_FUNCTIONS[i].bit) { fn = ALERT_FUNCTIONS[i]; break; }
+        }
         if (fn && !(converted & fn.after)) return;
-        if (fn?.hit(s)) s.aff = 1; else if (!(s.maskEnable & LEN)) s.aff = 0;
+        if (fn?.hit(s)) s.aff = 1; else if (!(mask & LEN)) s.aff = 0;
       };
 
       /* 电流只跟在分流转换后算，功率只跟在总线转换后用上一次电流算；单路模式下另一路寄存器保持 */
       const convert = () => {
-        const mode = s.config & 7;
+        const cfg = s.config;
+        const mode = cfg & 7;
         if (mode & MODE.shunt) {
-          const [lo, hi] = chip.shuntRange(s.config);
-          s.shunt = clamp(Math.round((amps * ohms) / chip.shuntLsb), lo, hi);
+          s.shunt = clamp(Math.round((amps * ohms) / chip.shuntLsb), chip.shuntLo(cfg), chip.shuntHi(cfg));
           const current = Math.trunc((s.shunt * s.calibration) / chip.currentDivisor);
           s.current = clamp(current, -0x8000, 0x7fff);
           s.currentOverflow = current !== s.current ? 1 : 0;
         }
         if (mode & MODE.bus) {
-          s.bus = clamp(Math.round(volts / chip.busLsb), 0, chip.busFull(s.config));
+          s.bus = clamp(Math.round(volts / chip.busLsb), 0, chip.busFull(cfg));
           const power = Math.trunc((Math.abs(s.current) * s.bus) / chip.powerDivisor);
-          s.power = Math.min(power, 0xffff);
+          s.power = power < 0xffff ? power : 0xffff;
           s.powerOverflow = power !== s.power ? 1 : 0;
         }
         s.overflow = s.currentOverflow | s.powerOverflow;

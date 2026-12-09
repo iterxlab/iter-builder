@@ -92,22 +92,42 @@ export const ld2450 = {
     const macBytes = io.params.mac.match(/../g).map((h) => parseInt(h, 16));
 
     /* 区域过滤：矩形按两个对角顶点，全 0 的区域不用；含边界 */
-    const inZone = (x, y) => [0, 1, 2].some((z) => {
-      const [x1, y1, x2, y2] = saved.zones.slice(z * 4, z * 4 + 4);
-      if (!x1 && !y1 && !x2 && !y2) return false;
-      return x >= Math.min(x1, x2) && x <= Math.max(x1, x2) && y >= Math.min(y1, y2) && y <= Math.max(y1, y2);
-    });
-    const passes = (t) => saved.zoneType === 0 || (saved.zoneType === 1 ? inZone(t.x, t.y) : !inZone(t.x, t.y));
-    const targets = () => {
-      const present = [1, 2, 3].filter((n) => scene[`t${n}`]).map((n) => ({ x: scene[`t${n}x`], y: scene[`t${n}y`], speed: scene[`t${n}speed`] })).filter(passes);
-      const slots = saved.single ? present.slice(0, 1) : present.slice(0, TARGETS);
-      return [...slots, ...new Array(TARGETS - slots.length).fill(null)];
+    const inZone = (x, y) => {
+      const z = saved.zones;
+      for (let off = 0; off < 12; off += 4) {
+        const x1 = z[off]; const y1 = z[off + 1]; const x2 = z[off + 2]; const y2 = z[off + 3];
+        if (!x1 && !y1 && !x2 && !y2) continue;
+        const xLo = x1 < x2 ? x1 : x2; const xHi = x1 < x2 ? x2 : x1;
+        const yLo = y1 < y2 ? y1 : y2; const yHi = y1 < y2 ? y2 : y1;
+        if (x >= xLo && x <= xHi && y >= yLo && y <= yHi) return true;
+      }
+      return false;
     };
+    const passes = (x, y) => saved.zoneType === 0 || (saved.zoneType === 1 ? inZone(x, y) : !inZone(x, y));
     const report = () => {
-      const slots = targets();
-      reported = slots.map((t) => (t ? { ...t, resolutionMm: model.resolutionMm } : null));
-      const data = slots.flatMap((t) => (t ? [...le16(signMagnitude(t.x)), ...le16(signMagnitude(t.y)), ...le16(signMagnitude(t.speed)), ...le16(model.resolutionMm)] : new Array(8).fill(0)));
-      wire([...REPORT_HEAD, ...data, ...REPORT_TAIL]);
+      const maxSlots = saved.single ? 1 : TARGETS;
+      const resMm = model.resolutionMm;
+      const out = new Uint8Array(30);
+      out[0] = REPORT_HEAD[0]; out[1] = REPORT_HEAD[1]; out[2] = REPORT_HEAD[2]; out[3] = REPORT_HEAD[3];
+      const nextReported = [null, null, null];
+      let slot = 0;
+      for (let n = 1; n <= 3 && slot < maxSlots; n++) {
+        if (!scene[`t${n}`]) continue;
+        const x = scene[`t${n}x`]; const y = scene[`t${n}y`];
+        if (!passes(x, y)) continue;
+        const speed = scene[`t${n}speed`];
+        nextReported[slot] = { x, y, speed, resolutionMm: resMm };
+        const off = 4 + slot * 8;
+        const sx = signMagnitude(x); const sy = signMagnitude(y); const ss = signMagnitude(speed);
+        out[off] = sx & 0xff; out[off + 1] = (sx >> 8) & 0xff;
+        out[off + 2] = sy & 0xff; out[off + 3] = (sy >> 8) & 0xff;
+        out[off + 4] = ss & 0xff; out[off + 5] = (ss >> 8) & 0xff;
+        out[off + 6] = resMm & 0xff; out[off + 7] = (resMm >> 8) & 0xff;
+        slot++;
+      }
+      reported = nextReported;
+      out[28] = REPORT_TAIL[0]; out[29] = REPORT_TAIL[1];
+      wire(out);
       frames++; io.mark();
     };
     const tick = (k, startUs) => {

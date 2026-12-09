@@ -133,7 +133,7 @@ export const vl53l0x = {
     function rangeBudget() {
       const steps = get(0, R.sequence);
       const preVcsel = get(0, R.preVcsel); const finalVcsel = get(0, R.finalVcsel);
-      if (!(steps & 0x80) || ![5, 6, 7, 8].includes(preVcsel) || ![3, 4, 5, 6].includes(finalVcsel)) return null;
+      if (!(steps & 0x80) || preVcsel < 5 || preVcsel > 8 || finalVcsel < 3 || finalVcsel > 6) return null;
       const pre = steps & 0x40 ? decodeTimeout(word(R.preTimeout)) : 0;
       const finalCombined = decodeTimeout(word(R.finalTimeout));
       if (pre > MAX_MACRO_COUNT || finalCombined > MAX_MACRO_COUNT) return null;

@@ -99,7 +99,12 @@ const optical = (type) => {
     const p = io.params;
     const signal = Object.fromEntries(Object.keys(SET).map((key) => [key, p[key]]));
     const fifo = Array.from({ length: DEPTH }, () => []);
-    const injected = [];
+    const SLOTS_HR = ['red'];
+    const SLOTS_SPO2 = ['red', 'ir'];
+    const SLOTS_EMPTY = [];
+    const gains = { red: p.redGain, ir: p.irGain, green: p.greenGain };
+    const hasInt = io.has('int');
+    let injected = []; let injectedHead = 0;
     let count = 0; let sampleIndex = 0; let current = null; let byteIndex = 0;
     let pointer = 0; let got = false; let cancelSampling = null; let nextDueUs = 0; let tempTimer = null;
     let produced = 0; let lost = 0; let popped = 0; let last = null; let unmodeled = 0;
@@ -107,50 +112,72 @@ const optical = (type) => {
     const mode = () => regs[REG.MODE] & 0x07;
     const shutdown = () => Boolean(regs[REG.MODE] & 0x80);
     const slots = () => {
-      if (mode() === MODE.HR) return ['red'];
-      if (mode() === MODE.SPO2) return ['red', 'ir'];
-      if (mode() !== MODE.MULTI) return [];
-      const codes = [regs[REG.SLOT12] & 7, (regs[REG.SLOT12] >> 4) & 7, regs[REG.SLOT34] & 7, (regs[REG.SLOT34] >> 4) & 7];
-      return codes.filter((c) => c !== 0).map((c) => chip.slots[c]);
+      const m = mode();
+      if (m === MODE.HR) return SLOTS_HR;
+      if (m === MODE.SPO2) return SLOTS_SPO2;
+      if (m !== MODE.MULTI) return SLOTS_EMPTY;
+      const s12 = regs[REG.SLOT12]; const s34 = regs[REG.SLOT34];
+      const out = [];
+      const c0 = s12 & 7; if (c0) out.push(chip.slots[c0]);
+      const c1 = (s12 >> 4) & 7; if (c1) out.push(chip.slots[c1]);
+      const c2 = s34 & 7; if (c2) out.push(chip.slots[c2]);
+      const c3 = (s34 >> 4) & 7; if (c3) out.push(chip.slots[c3]);
+      return out;
     };
     const sampleRate = () => SAMPLE_RATES[(regs[REG.SPO2] >> 2) & 7];
     const average = () => AVERAGES[regs[REG.FIFO_CFG] >> 5];
     const ledMa = (slot) => regs[slot.endsWith('-pilot') ? chip.pa.pilot : chip.pa[slot]] * 0.2;
 
     /* 中断：按使能置位，引脚低有效开漏，任何已置位的标志都拉低 */
-    const updateInt = () => { if (io.has('int')) io.drive('int', regs[REG.INT1] || regs[REG.INT2] ? 0 : null); };
+    const updateInt = () => { if (hasInt) io.drive('int', regs[REG.INT1] || regs[REG.INT2] ? 0 : null); };
     const raise = (reg, bit, enableReg) => {
       if (enableReg !== undefined && !(regs[enableReg] & bit)) return;
       regs[reg] |= bit; updateInt();
     };
 
-    /* 光电流（nA）→ ADC 码：按量程 LSB 量化、饱和于 18 位满量程、按脉宽决定的分辨率左对齐（低位为 0） */
-    const adcCode = (led, tUs) => {
-      if (!signal.finger || led === 'none') return 0;
-      const color = colorOf(led);
-      const gain = { red: p.redGain, ir: p.irGain, green: p.greenGain }[color];
-      const piIr = signal.perfusion / 100;
-      const ratio = (110 - signal.spo2) / 25;
-      const depth = color === 'red' ? piIr * ratio : piIr;
-      const pulse = signal.bpm > 0 ? ppgPulse((tUs / (MINUTE_MS * 1000)) * signal.bpm) : 0;
-      const na = gain * ledMa(led) * (1 - depth * pulse);
-      const lsbNa = RANGE_NA[(regs[REG.SPO2] >> 5) & 3] / 2 ** 18;
-      const code = Math.min(FULL_SCALE, Math.max(0, Math.floor(na / lsbNa)));
-      const dropBits = 18 - RESOLUTION_BITS[regs[REG.SPO2] & 3];
-      return code & ~((1 << dropBits) - 1);
-    };
-
     /* 一个 FIFO 样本 = 每个有效槽位在 N 次转换上的平均；注入样本优先于合成波形 */
     const makeSample = (tUs) => {
       const channels = slots();
-      const queued = injected.shift();
-      if (queued) return channels.map((led) => (led === 'none' ? 0 : Math.min(FULL_SCALE, Math.max(0, Math.round(queued[colorOf(led)] ?? 0)))));
+      const chLen = channels.length;
+      if (injectedHead < injected.length) {
+        const queued = injected[injectedHead];
+        injected[injectedHead++] = undefined;
+        if (injectedHead === injected.length) { injected.length = 0; injectedHead = 0; }
+        else if (injectedHead >= 64 && injectedHead * 2 >= injected.length) { injected = injected.slice(injectedHead); injectedHead = 0; }
+        const out = new Array(chLen);
+        for (let i = 0; i < chLen; i++) {
+          const led = channels[i];
+          if (led === 'none') { out[i] = 0; continue; }
+          const v = Math.round(queued[colorOf(led)] ?? 0);
+          out[i] = v < 0 ? 0 : v > FULL_SCALE ? FULL_SCALE : v;
+        }
+        return out;
+      }
       const n = average(); const stepUs = 1e6 / sampleRate();
-      return channels.map((led) => {
+      const out = new Array(chLen);
+      if (!signal.finger) { out.fill(0); return out; }
+      const spo2Reg = regs[REG.SPO2];
+      const invLsb = 262144 / RANGE_NA[(spo2Reg >> 5) & 3];
+      const mask = ~((1 << (18 - RESOLUTION_BITS[spo2Reg & 3])) - 1);
+      const piIr = signal.perfusion / 100;
+      const ratio = (110 - signal.spo2) / 25;
+      const bpmFactor = signal.bpm > 0 ? signal.bpm / (MINUTE_MS * 1000) : 0;
+      for (let i = 0; i < chLen; i++) {
+        const led = channels[i];
+        if (led === 'none') { out[i] = 0; continue; }
+        const color = colorOf(led);
+        const baseNa = gains[color] * ledMa(led);
+        const depth = color === 'red' ? piIr * ratio : piIr;
         let sum = 0;
-        for (let k = n - 1; k >= 0; k--) sum += adcCode(led, tUs - k * stepUs);
-        return Math.floor(sum / n);
-      });
+        for (let k = n - 1; k >= 0; k--) {
+          const pulse = bpmFactor > 0 ? ppgPulse((tUs - k * stepUs) * bpmFactor) : 0;
+          const raw = Math.floor(baseNa * (1 - depth * pulse) * invLsb);
+          const clamped = raw < 0 ? 0 : raw > FULL_SCALE ? FULL_SCALE : raw;
+          sum += clamped & mask;
+        }
+        out[i] = Math.floor(sum / n);
+      }
+      return out;
     };
 
     /* 写指针处存样本；满且不回绕时丢弃并计溢出，回绕时覆盖最旧的样本（读指针随之前移） */
@@ -276,7 +303,7 @@ const optical = (type) => {
           sampleRate: sampleRate(), average: average(), ledCurrentMa: Object.fromEntries(chip.colors.map((c) => [c, +ledMa(c).toFixed(1)])),
           fifo: { writePointer: regs[REG.WR], readPointer: regs[REG.RD], overflow: regs[REG.OVF], count },
           interrupts: { status1: regs[REG.INT1], status2: regs[REG.INT2] },
-          last, produced, lost, popped, queued: injected.length, unmodeled, ...signal,
+          last, produced, lost, popped, queued: injected.length - injectedHead, unmodeled, ...signal,
         };
       },
       power(on) { if (on) reset(true); else { stopSampling(); tempTimer?.(); tempTimer = null; } },
