@@ -48,29 +48,61 @@ export function requestProblem(a) {
 
 /* 请求报文：调用方的头按名字（不分大小写）覆盖缺省头；有正文或方法通常带正文时给 Content-Length */
 function requestBytes(a, host, port) {
-  const body = Buffer.from(a.body ?? '', 'utf8');
-  const auto = { Host: port === 80 ? host : `${host}:${port}`, Connection: 'close' };
-  if (a.auth) auto.Authorization = `Basic ${Buffer.from(`${a.auth.user}:${a.auth.password}`, 'utf8').toString('base64')}`;
-  if (a.body !== undefined || ['POST', 'PUT', 'PATCH'].includes(a.method)) auto['Content-Length'] = String(body.length);
-  const given = Object.entries(a.headers ?? {});
-  const overridden = new Set(given.map(([k]) => k.toLowerCase()));
-  const lines = [...Object.entries(auto).filter(([k]) => !overridden.has(k.toLowerCase())), ...given].map(([k, v]) => `${k}: ${v}\r\n`);
-  return Buffer.concat([Buffer.from(`${a.method} ${a.path} HTTP/1.1\r\n${lines.join('')}\r\n`, 'latin1'), body]);
+  const body = a.body ? Buffer.from(a.body, 'utf8') : EMPTY;
+  const userHeaders = a.headers;
+  let hasHost = false; let hasConn = false; let hasAuth = false; let hasLen = false;
+  let extra = '';
+  if (userHeaders) {
+    for (const k in userHeaders) {
+      if (!Object.hasOwn(userHeaders, k)) continue;
+      const kl = k.toLowerCase();
+      if (kl === 'host') hasHost = true;
+      else if (kl === 'connection') hasConn = true;
+      else if (kl === 'authorization') hasAuth = true;
+      else if (kl === 'content-length') hasLen = true;
+      extra += `${k}: ${userHeaders[k]}\r\n`;
+    }
+  }
+  let headStr = `${a.method} ${a.path} HTTP/1.1\r\n`;
+  if (!hasHost) headStr += `Host: ${port === 80 ? host : `${host}:${port}`}\r\n`;
+  if (!hasConn) headStr += 'Connection: close\r\n';
+  if (a.auth && !hasAuth) headStr += `Authorization: Basic ${Buffer.from(`${a.auth.user}:${a.auth.password}`, 'utf8').toString('base64')}\r\n`;
+  if (!hasLen && (a.body !== undefined || a.method === 'POST' || a.method === 'PUT' || a.method === 'PATCH')) {
+    headStr += `Content-Length: ${body.length}\r\n`;
+  }
+  headStr += `${extra}\r\n`;
+  const headBuf = Buffer.from(headStr, 'latin1');
+  return body.length === 0 ? headBuf : Buffer.concat([headBuf, body], headBuf.length + body.length);
 }
+
+const STATUS_LINE_RE = /^HTTP\/(\d\.\d) (\d{3})(?: (.*))?$/;
 
 /* 响应头：状态行 + 头字段（名字小写，同名多次按 RFC 9110 §5.3 用 ", " 合并） */
 function parseHead(head) {
-  const [statusLine, ...lines] = head.toString('latin1').split('\r\n');
-  const m = /^HTTP\/(\d\.\d) (\d{3})(?: (.*))?$/.exec(statusLine);
+  const str = head.toString('latin1');
+  const len = str.length;
+  const lineEnd = str.indexOf('\r\n');
+  const statusLine = lineEnd < 0 ? str : str.slice(0, lineEnd);
+  const m = STATUS_LINE_RE.exec(statusLine);
   if (!m) return null;
-  const headers = new Map();
-  for (const line of lines) {
-    const at = line.indexOf(':');
-    if (at <= 0) continue;
-    const name = line.slice(0, at).trim().toLowerCase(); const value = line.slice(at + 1).trim();
-    if (TOKEN.test(name)) headers.set(name, headers.has(name) ? `${headers.get(name)}, ${value}` : value);
+  const headers = {};
+  if (lineEnd >= 0) {
+    let pos = lineEnd + 2;
+    while (pos < len) {
+      let nl = str.indexOf('\r\n', pos);
+      if (nl < 0) nl = len;
+      const at = str.indexOf(':', pos);
+      if (at > pos && at < nl) {
+        const name = str.slice(pos, at).trim().toLowerCase();
+        if (TOKEN.test(name)) {
+          const value = str.slice(at + 1, nl).trim();
+          headers[name] = Object.hasOwn(headers, name) ? `${headers[name]}, ${value}` : value;
+        }
+      }
+      pos = nl + 2;
+    }
   }
-  return { version: m[1], status: Number(m[2]), statusText: m[3] ?? '', headers: Object.fromEntries(headers) };
+  return { version: m[1], status: Number(m[2]), statusText: m[3] ?? '', headers };
 }
 
 /* 增量 HTTP 响应累加器：响应头只解一次，正文按 chunked / Content-Length / close-delimited O(N) 累加 */
@@ -222,7 +254,14 @@ export function createLanClient({ send, hostMac, address, nowUs, after, emit }) 
       /* 链路地址到手才发 SYN；解析期间到了 timeout 或断电同样有结局 */
       const open = (mac) => {
         if (c.state !== 'resolving' || record.outcome !== 'pending') return;
-        c.mac = Buffer.from(mac.split(':').map((h) => parseInt(h, 16))); c.state = 'syn-sent';
+        const macBuf = Buffer.allocUnsafe(6);
+        let mp = 0;
+        for (let i = 0; i < 6; i++) {
+          const next = mac.indexOf(':', mp);
+          macBuf[i] = parseInt(next < 0 ? mac.slice(mp) : mac.slice(mp, next), 16);
+          mp = next < 0 ? mac.length : next + 1;
+        }
+        c.mac = macBuf; c.state = 'syn-sent';
         segment(c, TCP_FLAG.SYN);
       };
       if (station.mac) open(station.mac); else station.resolve(host, open);

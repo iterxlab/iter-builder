@@ -344,13 +344,16 @@ async function driveRenode({ exe, renodeDir, series, clocks, elf, durationMs, on
     state.out.length = 0;
   };
   const onLine = (socket, line) => {
-    state.lastLine = performance.now();
+    const now = performance.now();
+    state.lastLine = now;
     const parts = line.split(' '); const op = parts[0];
     state.virtualUs = Number(parts[1]);
     const reply = dispatch[op]?.(parts);
     if (!SYNC_OPS.has(op)) return;
-    const lead = state.baseUs / 1000 + state.virtualUs / 1000 - (performance.now() - wallStart);
-    if (realtime && op === 'T' && lead > 1) { setTimeout(() => flush(socket, reply), lead); return; }
+    if (realtime && op === 'T') {
+      const lead = state.baseUs / 1000 + state.virtualUs / 1000 - (now - wallStart);
+      if (lead > 1) { setTimeout(() => flush(socket, reply), lead); return; }
+    }
     if (state.closed) return;
     flush(socket, reply);
   };

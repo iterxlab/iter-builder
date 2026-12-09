@@ -179,6 +179,7 @@ function dhcpServerReply(type, requestData, cfg) {
  */
 export function createEthernetLan({ io, toDevice, getLink }) {
   const { dns, http, udpEcho, tcpEcho, ntp, dhcp, mqtt, clientAddress } = io.params;
+  const hasHttp = Object.keys(http).length > 0;
   const declared = nameTable(Object.entries(dns));
   const brokerNames = mqtt ? nameTable(mqtt.hosts.map((h) => [h, mqtt.address])) : () => undefined;
   const timeNames = ntp ? nameTable(ntp.hosts.map((h) => [h, ntp.address])) : () => undefined;
@@ -191,6 +192,8 @@ export function createEthernetLan({ io, toDevice, getLink }) {
   const arpCache = new Map();
   const arpWaits = new Map();
   let station = null;
+  let lastSeenIp = -1;
+  let lastSeenMac = null;
   let framesFromDevice = 0;
   let framesToDevice = 0;
   let arp = 0;
@@ -245,8 +248,22 @@ export function createEthernetLan({ io, toDevice, getLink }) {
     if (macStr === '00:00:00:00:00:00' || macStr === 'ff:ff:ff:ff:ff:ff') return;
     arpCache.set(ip, macStr);
     if (station?.ip === ip && station?.mac === macStr) return;
+    lastSeenIp = -1;
     station = { mac: macStr, ip };
     io.emit('station', { ...station });
+  };
+  const seenIpFrame = (macBuf, ipBuf) => {
+    const ip32 = ((ipBuf[0] << 24) | (ipBuf[1] << 16) | (ipBuf[2] << 8) | ipBuf[3]) >>> 0;
+    if (ip32 === 0 || ip32 === 0xffffffff) return;
+    if (ip32 === lastSeenIp && lastSeenMac !== null
+      && macBuf[0] === lastSeenMac[0] && macBuf[1] === lastSeenMac[1] && macBuf[2] === lastSeenMac[2]
+      && macBuf[3] === lastSeenMac[3] && macBuf[4] === lastSeenMac[4] && macBuf[5] === lastSeenMac[5]) return;
+    const b0 = macBuf[0]; const b1 = macBuf[1]; const b2 = macBuf[2]; const b3 = macBuf[3]; const b4 = macBuf[4]; const b5 = macBuf[5];
+    if ((b0 | b1 | b2 | b3 | b4 | b5) === 0 || (b0 & b1 & b2 & b3 & b4 & b5) === 0xff) return;
+    seen(macBuf, ipText(ipBuf));
+    lastSeenIp = ip32;
+    if (lastSeenMac === null) lastSeenMac = Buffer.allocUnsafe(6);
+    lastSeenMac[0] = b0; lastSeenMac[1] = b1; lastSeenMac[2] = b2; lastSeenMac[3] = b3; lastSeenMac[4] = b4; lastSeenMac[5] = b5;
   };
 
   /* 主动 ARP 解析（给 lan-client 在静态 IP 尚未主动发包时寻址） */
@@ -410,7 +427,7 @@ export function createEthernetLan({ io, toDevice, getLink }) {
     if (!(seg.flags & TCP_FLAG.SYN)) return;
     const kind = mqtt && seg.dstPort === mqtt.port ? 'mqtt'
       : tcpEcho.includes(seg.dstPort) ? 'tcp-echo'
-        : Object.keys(http).length > 0 ? 'http'
+        : hasHttp ? 'http'
           : mqtt && seg.dstPort === MQTT_TLS_PORT ? 'tls-only' : null;
     if (kind) { openStream(rx, seg, key, kind); return; }
     record('connections', { ...target(ipText(rx.ip.dst), seg.dstPort), outcome: 'refused' });
@@ -466,7 +483,8 @@ export function createEthernetLan({ io, toDevice, getLink }) {
       reply(bytes);
       return;
     }
-    if (ipText(rx.ip.dst) === '255.255.255.255') return;
+    const dst = rx.ip.dst;
+    if (dst[0] === 255 && dst[1] === 255 && dst[2] === 255 && dst[3] === 255) return;
     if (ntp && dgram.dstPort === NTP_PORT) { onNtp(rx, dgram, reply); return; }
     const answered = udpEcho.includes(dgram.dstPort);
     record('udp', { to: `${ipText(rx.ip.dst)}:${dgram.dstPort}`, bytes: dgram.data.length, data: dgram.data.toString('base64'), answered });
@@ -494,7 +512,7 @@ export function createEthernetLan({ io, toDevice, getLink }) {
       return;
     }
     if (!rx.ip) return;
-    seen(rx.srcMac, ipText(rx.ip.src));
+    seenIpFrame(rx.srcMac, rx.ip.src);
     if (rx.ip.proto === PROTO.UDP) onUdp(rx);
     else if (rx.ip.proto === PROTO.TCP && rx.ip.payload.length >= 20) onTcp(rx, parseTcp(rx.ip.payload));
     else if (rx.ip.proto === PROTO.ICMP && rx.ip.payload.length >= 8 && rx.ip.payload[0] === 8) {
@@ -514,6 +532,7 @@ export function createEthernetLan({ io, toDevice, getLink }) {
     enqueue,
     after,
     fromDevice(frame) {
+      if (!getLink()) return;
       batch(() => {
         if (!getLink()) return;
         framesFromDevice++;
@@ -549,6 +568,7 @@ export function createEthernetLan({ io, toDevice, getLink }) {
     },
     resetStation() {
       station = null;
+      lastSeenIp = -1;
       arpCache.clear();
       arpWaits.clear();
     },

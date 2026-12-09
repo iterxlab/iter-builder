@@ -115,7 +115,8 @@ export const wifiAp = {
     const lookup = (name) => declared(name) ?? brokerNames(name) ?? timeNames(name);
     const epochUs = ntp ? Date.parse(ntp.time) * 1000 : 0;
     const log = { dns: [], http: [], udp: [], ntp: [], tls: [], connections: [] }; const streams = new Map(); const resolvedAs = new Map();
-    let station = null; let frames = 0; let arp = 0; let icmp = 0; let tcp = 0; let txToStation = 0;
+    const hasHttp = Object.keys(http).length > 0;
+    let station = null; let lastStationIp = -1; let frames = 0; let arp = 0; let icmp = 0; let tcp = 0; let txToStation = 0;
     const toStation = (frame) => { txToStation++; send(frame); };
     const ipTo = (rx, proto, payload) => toStation(ipv4Frame({ dstMac: rx.srcMac, srcMac: HOST_MAC, src: rx.ip.dst, dst: rx.ip.src, proto, payload }));
     const record = (kind, entry) => { log[kind].push(entry); io.emit(kind, { ...entry }); return entry; };
@@ -244,7 +245,7 @@ export const wifiAp = {
       if (stream && !(seg.flags & TCP_FLAG.SYN)) { onStream(stream, seg, rx.ip.payload); return; }
       if (!(seg.flags & TCP_FLAG.SYN)) return;
       /* broker 端口（任何地址：AP 后面只有一台虚拟主机）归 broker；声明了 http 时其余端口是 HTTP 主机；声明了 broker 而没有 http 时 8883 也接受，只为记下 TLS 的 SNI */
-      const kind = mqtt && seg.dstPort === mqtt.port ? 'mqtt' : Object.keys(http).length > 0 ? 'http' : mqtt && seg.dstPort === MQTT_TLS_PORT ? 'tls-only' : null;
+      const kind = mqtt && seg.dstPort === mqtt.port ? 'mqtt' : hasHttp ? 'http' : mqtt && seg.dstPort === MQTT_TLS_PORT ? 'tls-only' : null;
       if (kind) { openStream(rx, seg, key, kind); return; }
       record('connections', { ...target(ipText(rx.ip.dst), seg.dstPort), outcome: 'refused' });
       ipTo(rx, PROTO.TCP, tcpPayload({ src: rx.ip.dst, dst: rx.ip.src, srcPort: seg.dstPort, dstPort: seg.srcPort, seq: 0, ack: seg.seq + 1, flags: TCP_FLAG.RST | TCP_FLAG.ACK }));
@@ -265,7 +266,8 @@ export const wifiAp = {
         reply(bytes);
         return;
       }
-      if (ipText(rx.ip.dst) === '255.255.255.255') return;
+      const dst = rx.ip.dst;
+      if (dst[0] === 255 && dst[1] === 255 && dst[2] === 255 && dst[3] === 255) return;
       if (ntp && dgram.dstPort === NTP_PORT) { onNtp(rx, dgram, reply); return; }
       const answered = udpEcho.includes(dgram.dstPort);
       record('udp', { to: `${ipText(rx.ip.dst)}:${dgram.dstPort}`, bytes: dgram.data.length, data: dgram.data.toString('base64'), answered });
@@ -274,13 +276,19 @@ export const wifiAp = {
     /* 局域网上的固件：发过 IP 包或 ARP（含拿到地址后的免费 ARP 宣告）的源地址；只连网不发包的服务器固件靠 ARP 宣告被看见 */
     const seen = (mac, ip) => {
       if (ip === '0.0.0.0' || station?.ip === ip) return;
+      lastStationIp = -1;
       station = { mac: [...mac].map((b) => b.toString(16).padStart(2, '0')).join(':'), ip }; io.emit('station', station);
     };
     const onIp = (rx) => {
-      seen(rx.srcMac, ipText(rx.ip.src));
+      const src = rx.ip.src;
+      const ip32 = ((src[0] << 24) | (src[1] << 16) | (src[2] << 8) | src[3]) >>> 0;
+      if (ip32 !== 0 && ip32 !== lastStationIp) {
+        seen(rx.srcMac, ipText(src));
+        lastStationIp = ip32;
+      }
       if (rx.ip.proto === PROTO.UDP) onUdp(rx);
-      if (rx.ip.proto === PROTO.TCP) onTcp(rx, parseTcp(rx.ip.payload));
-      if (rx.ip.proto === PROTO.ICMP && rx.ip.payload[0] === 8) { icmp++; ipTo(rx, PROTO.ICMP, icmpEchoReply(rx.ip.payload)); }
+      else if (rx.ip.proto === PROTO.TCP) onTcp(rx, parseTcp(rx.ip.payload));
+      else if (rx.ip.proto === PROTO.ICMP && rx.ip.payload[0] === 8) { icmp++; ipTo(rx, PROTO.ICMP, icmpEchoReply(rx.ip.payload)); }
     };
     const onFrame = (frame) => {
       frames++;
