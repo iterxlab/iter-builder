@@ -37,29 +37,31 @@ export const paj7620 = {
   params: { address: { ...address(0x73), check: (v) => ADDRESSES.includes(v), hint: ADDRESSES.map((a) => '0x' + a.toString(16)).join(' | ') } },
   create(io) {
     const banks = [new Uint8Array(256), new Uint8Array(256)];
+    const hasInt = io.has('int');
     let bank = 0; let pointer = 0; let got = false; let phase = 'sleep'; let readyAt = 0; let poweredAt = io.nowUs();
-    let gestures = 0; let nacked = 0; let unmodeled = 0; let lastGesture = null; let pending = []; let driven;
+    let gestures = 0; let nacked = 0; let unmodeled = 0; let lastGesture = null; const pending = new Set(); let driven;
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
     const b0 = banks[0]; const b1 = banks[1];
 
     const enabled = () => Boolean(b1[0x72] & 1);
     const active = () => Boolean(b0[0x43] || b0[0x44]);
     const updateInt = () => {
-      if (!io.has('int')) return;
+      if (!hasInt) return;
       const highActive = Boolean(b0[0x40] & 0x10);
       const level = active() === highActive ? 1 : 0;
       const next = level === 1 ? null : 0; // open drain: high is released to the pull-up
       if (next !== driven) { driven = next; io.drive('int', next); }
     };
+    const clearPending = () => { for (const cancel of pending) cancel(); pending.clear(); };
     const reset = () => {
-      for (const b of banks) b.fill(0);
+      b0.fill(0); b1.fill(0);
       b0[0x00] = 0x20; b0[0x01] = 0x76; b0[0x02] = 0x01; b0[0x40] = 0x02; b0[0x41] = 0xff; b0[0x42] = 0xff; b0[0x03] = 0x01;
-      bank = 0; pointer = 0; phase = 'sleep'; poweredAt = io.nowUs(); pending.forEach((cancel) => cancel()); pending = []; updateInt();
+      bank = 0; pointer = 0; phase = 'sleep'; poweredAt = io.nowUs(); clearPending(); updateInt();
     };
     /* 唤醒：睡眠或挂起时第一次被寻址发起唤醒（这次不应答），T2 之后才应答 */
     const accept = () => {
-      const now = io.nowUs();
       if (phase === 'awake') return true;
+      const now = io.nowUs();
       if (phase === 'waking') {
         /* 手册只要求主机在唤醒后等 T2 > 400 µs 再写设定，没给芯片在 T2 内的行为：照常应答，计 unmodeled */
         phase = 'awake';
@@ -86,12 +88,12 @@ export const paj7620 = {
     };
     const readRegister = (a) => {
       const v = banks[bank][a];
-      if (bank === 0 && (a === 0x43 || a === 0x44) && b0[0x40] & 0x02) { b0[a] = 0; updateInt(); }
+      if (v !== 0 && bank === 0 && (a === 0x43 || a === 0x44) && (b0[0x40] & 0x02)) { b0[a] = 0; updateInt(); }
       return v;
     };
 
     io.i2c(io.params.address, {
-      accept: () => accept(),
+      accept,
       begin: (write) => { got = !write; },
       write(byte) {
         if (phase !== 'awake') return false;
@@ -100,27 +102,27 @@ export const paj7620 = {
       },
       read: () => { const v = readRegister(pointer); pointer = (pointer + 1) & 0xff; return v; },
     });
-    if (io.has('int')) io.wirePull('int', 1); // INT_N pull-up (§4.3 "I2C, INT_N Pin Pull-up")
+    if (hasInt) io.wirePull('int', 1); // INT_N pull-up (§4.3 "I2C, INT_N Pin Pull-up")
     reset();
 
     return {
       state: () => ({
         state: phase, bank, enabled: enabled(), flags1: b0[0x43], flags2: b0[0x44], interrupt: active(), lastGesture, gestures, nacked, unmodeled,
       }),
-      power: (on) => { pending.forEach((cancel) => cancel()); pending = []; if (on) reset(); else { driven = undefined; phase = 'off'; } },
+      power: (on) => { clearPending(); if (on) reset(); else { driven = undefined; phase = 'off'; } },
       actions: {
         gesture: ({ name }) => {
           lastGesture = name;
           const [reg, bit] = PAJ7620_GESTURES[name];
           const cancel = io.after(UPDATE_US, () => {
-            pending = pending.filter((c) => c !== cancel);
+            pending.delete(cancel);
             if (phase !== 'awake' || !enabled()) { report('gesture while the sensor is not awake and enabled (bank 1, 0x72)', { gesture: name, state: phase }); return; }
             if (!(b0[reg === 0x43 ? 0x41 : 0x42] & bit)) return;
             b0[reg] |= bit; gestures++;
             io.emit('gesture', { name, register: reg, bit });
             updateInt(); io.mark();
           });
-          pending.push(cancel);
+          pending.add(cancel);
         },
       },
     };

@@ -45,15 +45,21 @@ const SET = inputs(SCENE, {
 
 const code = (angle) => Math.floor((angle / 360) * COUNTS) % COUNTS;
 
-/* CRC-6，多项式 x^6 + x + 1（0x03），MSB 先进，初值 0，按位处理 18 位数据 */
-export function mt6701Crc(data18) {
-  let crc = 0;
-  for (let i = 17; i >= 0; i--) {
-    const top = ((crc >> 5) & 1) ^ ((data18 >> i) & 1);
-    crc = (crc << 1) & 0x3f;
-    if (top) crc ^= 0x03;
+/* CRC-6，多项式 x^6 + x + 1（0x03），MSB 先进，初值 0，6 位查表分 3 步覆盖 18 位数据 */
+const CRC6_LUT = new Uint8Array(64);
+for (let i = 0; i < 64; i++) {
+  let c = i;
+  for (let b = 0; b < 6; b++) {
+    const top = c & 0x20;
+    c = (c << 1) & 0x3f;
+    if (top) c ^= 0x03;
   }
-  return crc;
+  CRC6_LUT[i] = c;
+}
+export function mt6701Crc(data18) {
+  let crc = CRC6_LUT[(data18 >> 12) & 0x3f];
+  crc = CRC6_LUT[crc ^ ((data18 >> 6) & 0x3f)];
+  return CRC6_LUT[crc ^ (data18 & 0x3f)];
 }
 
 function createCore(io, type) {
@@ -63,7 +69,8 @@ function createCore(io, type) {
   let configWritten = false; let configReported = false;
   const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
   const busy = () => {
-    if (io.nowUs() >= busyUntil) return false;
+    if (busyUntil < 0) return false;
+    if (io.nowUs() >= busyUntil) { busyUntil = -1; return false; }
     report('access within 600 ms after the EEPROM programming command (8.2: "waiting >600ms without any operation")');
     return true;
   };
@@ -170,7 +177,7 @@ export const mt6701Ssi = {
       frame = data * 64 + mt6701Crc(data); sent = 0; frames++; lastFrame = frame; modeChecked = false;
     };
     /* 只预看，不改状态（位翻转时 next() 与随后的 byte() 必须给同一个值） */
-    const peek = () => (frame === null || sent >= 3 ? undefined : Math.floor(frame / 2 ** (8 * (2 - sent))) & 0xff);
+    const peek = () => (frame === null || sent >= 3 ? undefined : (frame >> ((2 - sent) << 3)) & 0xff);
     io.spi({
       clock: { cpha: 0, cpol: 1 },
       select(on) { if (on) latch(); else frame = null; },

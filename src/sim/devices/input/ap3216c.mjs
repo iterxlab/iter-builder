@@ -27,9 +27,9 @@ const ADDRESS = 0x1e;
 const RESOLUTION = [0.35, 0.0788, 0.0197, 0.0049];
 const ALS_US = 100_000;
 const RESET_US = 10_000;
-const DEFAULTS = { 0x00: 0x00, 0x01: 0x00, 0x02: 0x00, 0x10: 0x00, 0x19: 0x40, 0x1a: 0x00, 0x1b: 0x00, 0x1c: 0xff, 0x1d: 0xff, 0x20: 0x05, 0x21: 0x13, 0x22: 0x01, 0x23: 0x00, 0x24: 0x00, 0x28: 0x00, 0x29: 0x00, 0x2a: 0x00, 0x2b: 0x80, 0x2c: 0x00, 0x2d: 0x80 };
-const WRITABLE = new Set([0x00, 0x02, 0x10, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x20, 0x21, 0x22, 0x23, 0x24, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d]);
-const DATA = new Set([0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f]);
+const WRITABLE_LUT = new Uint8Array(0x30);
+for (const r of [0x00, 0x02, 0x10, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x20, 0x21, 0x22, 0x23, 0x24, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d]) WRITABLE_LUT[r] = 1;
+const isWritable = (reg) => reg < 0x30 && WRITABLE_LUT[reg] === 1;
 const SCENE = { ambient: num(0, 20661, 120), proximity: num(0, 1023, 20), ir: num(0, 1023, 30) };
 
 export const ap3216c = {
@@ -43,10 +43,13 @@ export const ap3216c = {
   params: { ...SCENE },
   create(io) {
     const scene = { ambient: io.params.ambient, proximity: io.params.proximity, ir: io.params.ir };
-    let regs; let als = 0; let ps = 0; let irc = 0; let near = false; let latch = { ir: 0, als: 0, ps: 0 };
+    const regs = new Uint8Array(0x30);
+    let als = 0; let ps = 0; let irc = 0; let near = false;
+    let latchIr = 0; let latchAls = 0; let latchPs = 0;
     let pointer = 0; let got = false; let timer = null; let resetUntil = -1; let conversions = 0; let unmodeled = 0;
+    let singleMode = 0;
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
-    const cancel = () => { timer?.(); timer = null; };
+    const cancel = () => { if (timer) { timer(); timer = null; } };
     const meanUs = () => 12_500 * ((regs[0x23] & 3) + 1);
     const psUs = () => meanUs() * ((regs[0x24] & 0x3f) + 1);
     const word10 = (hi, lo) => regs[hi] * 4 + (regs[lo] & 3);
@@ -62,37 +65,57 @@ export const ap3216c = {
       if (irc >= 1023) near = false; else if (!near && ps > high) near = true; else if (near && ps < low) near = false;
     };
     const finish = () => { conversions++; io.mark(); };
+    const onAls = () => { timer = null; measureAls(); finish(); schedule(); };
+    const onPs = () => { timer = null; measurePs(); finish(); schedule(); };
+    const onAlsPs = () => { timer = null; measurePs(); measureAls(); finish(); schedule(); };
+    const onSingle = () => {
+      timer = null;
+      if (singleMode !== 6) measureAls();
+      if (singleMode !== 5) measurePs();
+      finish();
+      regs[0x00] = 0;
+    };
     const schedule = () => {
       cancel();
       const mode = regs[0x00] & 7;
-      const after = (us, fn) => { timer = io.after(us, () => { timer = null; fn(); }); };
-      if (mode === 1) after(ALS_US, () => { measureAls(); finish(); schedule(); });
-      else if (mode === 2) after(psUs(), () => { measurePs(); finish(); schedule(); });
-      else if (mode === 3) after(((regs[0x24] & 0x3f) + 1) * (meanUs() + ALS_US), () => { measurePs(); measureAls(); finish(); schedule(); });
+      if (mode === 1) timer = io.after(ALS_US, onAls);
+      else if (mode === 2) timer = io.after(psUs(), onPs);
+      else if (mode === 3) timer = io.after(((regs[0x24] & 0x3f) + 1) * (meanUs() + ALS_US), onAlsPs);
       else if (mode >= 5) {
-        const us = { 5: 250_000, 6: 32_000, 7: 232_000 }[mode];
-        after(us, () => { if (mode !== 6) measureAls(); if (mode !== 5) measurePs(); finish(); regs[0x00] = 0; });
+        singleMode = mode;
+        timer = io.after(mode === 5 ? 250_000 : mode === 6 ? 32_000 : 232_000, onSingle);
       }
     };
-    const reset = () => { cancel(); regs = new Uint8Array(256); for (const [r, v] of Object.entries(DEFAULTS)) regs[r] = v; als = 0; ps = 0; irc = 0; near = false; latch = { ir: 0, als: 0, ps: 0 }; };
+    const reset = () => {
+      cancel();
+      regs.fill(0);
+      regs[0x19] = 0x40; regs[0x1c] = 0xff; regs[0x1d] = 0xff;
+      regs[0x20] = 0x05; regs[0x21] = 0x13; regs[0x22] = 0x01;
+      regs[0x2b] = 0x80; regs[0x2d] = 0x80;
+      als = 0; ps = 0; irc = 0; near = false;
+      latchIr = 0; latchAls = 0; latchPs = 0;
+    };
 
     const read = (reg) => {
       if (reg === 0x01) { report('interrupt status is not modeled (reads 0)'); return 0; }
-      const of = irc >= 1023 ? 1 : 0;
       switch (reg) {
-        case 0x0a: latch.ir = irc >> 2; return (of << 7) | (irc & 3);
-        case 0x0b: return latch.ir;
-        case 0x0c: latch.als = als >> 8; return als & 0xff;
-        case 0x0d: return latch.als;
-        case 0x0e: latch.ps = ((near ? 1 : 0) << 7) | (of << 6) | ((ps >> 4) & 0x3f); return ((near ? 1 : 0) << 7) | (of << 6) | (ps & 0x0f);
-        case 0x0f: return latch.ps;
+        case 0x0a: latchIr = irc >> 2; return ((irc >= 1023 ? 1 : 0) << 7) | (irc & 3);
+        case 0x0b: return latchIr;
+        case 0x0c: latchAls = als >> 8; return als & 0xff;
+        case 0x0d: return latchAls;
+        case 0x0e: {
+          const flags = ((near ? 1 : 0) << 7) | ((irc >= 1023 ? 1 : 0) << 6);
+          latchPs = flags | ((ps >> 4) & 0x3f);
+          return flags | (ps & 0x0f);
+        }
+        case 0x0f: return latchPs;
         default:
-          if (!WRITABLE.has(reg)) { report('reserved register', { register: reg }); return 0; }
+          if (!isWritable(reg)) { report('reserved register', { register: reg }); return 0; }
           return regs[reg];
       }
     };
     const write = (reg, value) => {
-      if (!WRITABLE.has(reg)) { if (!DATA.has(reg) && reg !== 0x01) report('reserved register', { register: reg }); return; }
+      if (!isWritable(reg)) { if (!(reg >= 0x0a && reg <= 0x0f) && reg !== 0x01) report('reserved register', { register: reg }); return; }
       if (reg === 0x00) {
         const mode = value & 7;
         if (mode === 4) { reset(); resetUntil = io.nowUs() + RESET_US; return; }
@@ -103,23 +126,29 @@ export const ap3216c = {
       }
       regs[reg] = value;
     };
+    const checkResetWindow = () => {
+      if (resetUntil < 0) return;
+      const now = io.nowUs();
+      if (now < resetUntil) report('access during the 10 ms software reset (datasheet: do not send commands)', { atUs: now, maxUs: resetUntil });
+      else resetUntil = -1;
+    };
 
     io.i2c(ADDRESS, {
       begin: (w) => { if (w) got = false; },
       write(byte) {
-        if (io.nowUs() < resetUntil) report('access during the 10 ms software reset (datasheet: do not send commands)', { atUs: io.nowUs(), maxUs: resetUntil });
+        if (resetUntil >= 0) checkResetWindow();
         if (!got) { pointer = byte; got = true; return true; }
         write(pointer, byte); pointer = (pointer + 1) & 0xff;
         return true;
       },
-      read() { if (io.nowUs() < resetUntil) report('access during the 10 ms software reset (datasheet: do not send commands)', { atUs: io.nowUs(), maxUs: resetUntil }); const v = read(pointer); pointer = (pointer + 1) & 0xff; return v; },
+      read() { if (resetUntil >= 0) checkResetWindow(); const v = read(pointer); pointer = (pointer + 1) & 0xff; return v; },
     });
     reset();
 
     return {
       state: () => ({ ...scene, alsRaw: als, psRaw: ps, irRaw: irc, near, irOverflow: irc >= 1023, mode: regs[0x00], conversions, unmodeled }),
       power: (on) => { reset(); if (!on) cancel(); },
-      actions: { set: (a) => { for (const k of Object.keys(SCENE)) if (a[k] !== undefined) scene[k] = Number(a[k]); } },
+      actions: { set: (a) => { if (a.ambient !== undefined) scene.ambient = Number(a.ambient); if (a.proximity !== undefined) scene.proximity = Number(a.proximity); if (a.ir !== undefined) scene.ir = Number(a.ir); } },
     };
   },
 };
