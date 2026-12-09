@@ -11,20 +11,35 @@ export function serialTimeline({ cap = 5000 } = {}) {
   return {
     push(chunk, us) {
       if (!chunk) return;
-      let rest = String(chunk);
-      while (rest) {
+      const text = typeof chunk === 'string' ? chunk : String(chunk);
+      const len = text.length;
+      if (len === 1) {
+        if (!open) {
+          if (segments.length >= cap) { truncated = true; return; }
+          open = { us: Math.round(us), text };
+          segments.push(open);
+        } else open.text += text;
+        if (text.charCodeAt(0) === 10) open = null;
+        return;
+      }
+      let pos = 0;
+      while (pos < len) {
         if (!open) {
           if (segments.length >= cap) { truncated = true; return; }
           open = { us: Math.round(us), text: '' };
           segments.push(open);
         }
-        const nl = rest.indexOf('\n');
-        if (nl < 0) { open.text += rest; return; }
-        open.text += rest.slice(0, nl + 1);
+        const nl = text.indexOf('\n', pos);
+        if (nl < 0) { open.text += pos === 0 ? text : text.slice(pos); return; }
+        open.text += text.slice(pos, nl + 1);
         open = null;
-        rest = rest.slice(nl + 1);
+        pos = nl + 1;
       }
     },
-    report: () => ({ segments: segments.map((s) => ({ ...s })), truncated }),
+    report: () => {
+      const out = new Array(segments.length);
+      for (let i = 0; i < segments.length; i++) { const s = segments[i]; out[i] = { us: s.us, text: s.text }; }
+      return { segments: out, truncated };
+    },
   };
 }

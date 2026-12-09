@@ -122,13 +122,27 @@ function loadHex(pages, text) {
     if (type === 0) {
       const startAddr = base + addr;
       const dataStart = lineStart + 9;
-      for (let i = 0; i < len; i++) {
-        const a = startAddr + i;
-        const pageId = Math.floor(a / PAGE_SIZE);
+      const startOff = startAddr & PAGE_MASK;
+      if (startOff + len <= PAGE_SIZE) {
+        const pageId = Math.floor(startAddr / PAGE_SIZE);
         if (pageId !== curPageId) { curPageId = pageId; curPage = getPage(pages, pageId); }
-        const off = a & PAGE_MASK;
-        curPage.data[off] = hexByte(text, dataStart + (i << 1));
-        if (!curPage.present[off]) { curPage.present[off] = 1; curPage.count++; }
+        const data = curPage.data;
+        const present = curPage.present;
+        let added = 0;
+        for (let i = 0, off = startOff, p = dataStart; i < len; i++, off++, p += 2) {
+          data[off] = (HEX_VAL[text.charCodeAt(p)] << 4) | HEX_VAL[text.charCodeAt(p + 1)];
+          if (!present[off]) { present[off] = 1; added++; }
+        }
+        curPage.count += added;
+      } else {
+        for (let i = 0; i < len; i++) {
+          const a = startAddr + i;
+          const pageId = Math.floor(a / PAGE_SIZE);
+          if (pageId !== curPageId) { curPageId = pageId; curPage = getPage(pages, pageId); }
+          const off = a & PAGE_MASK;
+          curPage.data[off] = hexByte(text, dataStart + (i << 1));
+          if (!curPage.present[off]) { curPage.present[off] = 1; curPage.count++; }
+        }
       }
     } else if (type === 2) {
       base = ((hexByte(text, lineStart + 9) << 8) | hexByte(text, lineStart + 11)) << 4;
@@ -195,7 +209,6 @@ function dumpHex(segs) {
   const out = Buffer.allocUnsafe(totalBytes);
   let pos = 0;
   upper = -1;
-  const putByte = (b) => { out[pos++] = HEX_HI[b]; out[pos++] = HEX_LO[b]; };
   for (let s = 0; s < segs.length; s++) {
     const { at, data } = segs[s];
     const dlen = data.length;
@@ -206,9 +219,15 @@ function dumpHex(segs) {
         upper = u;
         const uhi = (u >> 8) & 0xff;
         const ulo = u & 0xff;
+        const ucs = (0x100 - ((6 + uhi + ulo) & 0xff)) & 0xff;
         out[pos++] = 58; /* ':' */
-        putByte(2); putByte(0); putByte(0); putByte(4); putByte(uhi); putByte(ulo);
-        putByte((0x100 - ((6 + uhi + ulo) & 0xff)) & 0xff);
+        out[pos++] = 48; out[pos++] = 50; /* 02 */
+        out[pos++] = 48; out[pos++] = 48; /* 00 */
+        out[pos++] = 48; out[pos++] = 48; /* 00 */
+        out[pos++] = 48; out[pos++] = 52; /* 04 */
+        out[pos++] = HEX_HI[uhi]; out[pos++] = HEX_LO[uhi];
+        out[pos++] = HEX_HI[ulo]; out[pos++] = HEX_LO[ulo];
+        out[pos++] = HEX_HI[ucs]; out[pos++] = HEX_LO[ucs];
         out[pos++] = 10; /* '\n' */
       }
       const len = Math.min(16, dlen - off);
@@ -216,14 +235,18 @@ function dumpHex(segs) {
       const lo = addr & 0xff;
       let sum = len + hi + lo;
       out[pos++] = 58; /* ':' */
-      putByte(len); putByte(hi); putByte(lo); putByte(0);
+      out[pos++] = HEX_HI[len]; out[pos++] = HEX_LO[len];
+      out[pos++] = HEX_HI[hi]; out[pos++] = HEX_LO[hi];
+      out[pos++] = HEX_HI[lo]; out[pos++] = HEX_LO[lo];
+      out[pos++] = 48; out[pos++] = 48; /* 00 */
       for (let i = 0; i < len; i++) {
         const b = data[off + i];
         sum += b;
         out[pos++] = HEX_HI[b];
         out[pos++] = HEX_LO[b];
       }
-      putByte((0x100 - (sum & 0xff)) & 0xff);
+      const cs = (0x100 - (sum & 0xff)) & 0xff;
+      out[pos++] = HEX_HI[cs]; out[pos++] = HEX_LO[cs];
       out[pos++] = 10; /* '\n' */
     }
   }

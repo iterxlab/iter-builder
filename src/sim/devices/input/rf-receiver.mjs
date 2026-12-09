@@ -20,20 +20,21 @@ export const rfReceiver = {
   validate: { send: (args) => { const w = rcWaveform(args); return Array.isArray(w) ? null : w; } },
   create(io) {
     let sends = 0; let last = null; let queueEndUs = 0;
-    const queue = []; let activeCancel = null;
+    let queue = []; let qHead = 0; let activeCancel = null;
     let airCarrier = 0; let airOpen = null; let airIdleTimer = null; let airIdleDue = 0; let airIdleArmedDue = 0;
+    const onAirIdle = () => {
+      airIdleTimer = null;
+      if (airIdleDue > airIdleArmedDue) { armAirIdle(airIdleDue); return; }
+      airDecoder.idle();
+      airOpen = null;
+      io.mark();
+    };
     const armAirIdle = (due) => {
       airIdleDue = due;
       if (airIdleTimer && due >= airIdleArmedDue) return;
-      airIdleTimer?.();
+      if (airIdleTimer) airIdleTimer();
       airIdleArmedDue = due;
-      airIdleTimer = io.at(due, () => {
-        airIdleTimer = null;
-        if (airIdleDue > due) { armAirIdle(airIdleDue); return; }
-        airDecoder.idle();
-        airOpen = null;
-        io.mark();
-      });
+      airIdleTimer = io.at(due, onAirIdle);
     };
     const airDecoder = createRcDecoder((f) => {
       if (!f) return;
@@ -52,13 +53,16 @@ export const rfReceiver = {
     const ookRx = io.rfAir?.ook?.rx(io.params.freqMhz ?? 433, (level, us) => {
       const t = us ?? io.nowUs();
       airCarrier = level;
-      if (activeCancel === null && queue.length === 0) io.drive('data', level, t);
+      if (activeCancel === null && qHead >= queue.length) io.drive('data', level, t);
       airDecoder.edge(t);
       armAirIdle(io.nowUs() + (airDecoder.gap() ?? OOK_SEPARATION_US) + OOK_SAME_GAP_US + 1);
     });
     const startNext = () => {
-      if (!queue.length) { activeCancel = null; return; }
-      const { first, steps, args } = queue.shift();
+      if (qHead >= queue.length) { activeCancel = null; return; }
+      const { first, steps, args } = queue[qHead];
+      queue[qHead++] = undefined;
+      if (qHead === queue.length) { queue.length = 0; qHead = 0; }
+      else if (qHead >= 32 && qHead * 2 >= queue.length) { queue = queue.slice(qHead); qHead = 0; }
       let at = first;
       let i = 0;
       const step = () => {
@@ -78,11 +82,12 @@ export const rfReceiver = {
     };
     io.drive('data', 0);
     return {
-      state: () => ({ sends, busy: activeCancel !== null || queue.length > 0 || airCarrier === 1 || airIdleTimer !== null, last }),
+      state: () => ({ sends, busy: activeCancel !== null || qHead < queue.length || airCarrier === 1 || airIdleTimer !== null, last }),
       power(on) {
-        activeCancel?.(); activeCancel = null;
-        queue.length = 0; queueEndUs = 0;
-        airIdleTimer?.(); airIdleTimer = null; airIdleDue = 0; airIdleArmedDue = 0;
+        if (activeCancel) { activeCancel(); activeCancel = null; }
+        queue.length = 0; qHead = 0; queueEndUs = 0;
+        if (airIdleTimer) { airIdleTimer(); airIdleTimer = null; }
+        airIdleDue = 0; airIdleArmedDue = 0;
         airDecoder.reset(); airOpen = null; airCarrier = 0;
         ookRx?.reset();
         if (on) io.drive('data', 0);
