@@ -1062,14 +1062,17 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     return rawVal;
   };
 
+  const quantityKeys = Object.keys(spec.quantities);
+  const visibleStateKeys = Object.entries(spec.states).filter(([, def]) => !def.hidden).map(([k]) => k);
+  const visibleDerivedKeys = Object.entries(spec.derived).filter(([, def]) => !def.hidden).map(([k]) => k);
   const state = () => {
     const out = { baud: activeBaud };
     if (spec.models) out.model = model;
     if (spec.hasAddress) out.address = address;
     if (spec.hasIntervalParam) out.intervalMs = intervalMs;
-    for (const k of Object.keys(spec.quantities)) out[k] = q[k];
-    for (const [k, def] of Object.entries(spec.states)) if (!def.hidden) out[k] = s[k];
-    for (const [k, def] of Object.entries(spec.derived)) if (!def.hidden) out[k] = evaluateDerived(k);
+    for (let i = 0; i < quantityKeys.length; i++) { const k = quantityKeys[i]; out[k] = q[k]; }
+    for (let i = 0; i < visibleStateKeys.length; i++) { const k = visibleStateKeys[i]; out[k] = s[k]; }
+    for (let i = 0; i < visibleDerivedKeys.length; i++) { const k = visibleDerivedKeys[i]; out[k] = evaluateDerived(k); }
     out.frames = frames;
     out.reads = reads;
     out.commands = commands;
@@ -1077,10 +1080,39 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     out.unmodeled = unmodeled;
     return out;
   };
+  let pubState = state;
+  if (spec.published.length) {
+    const visStates = new Set(visibleStateKeys);
+    const visDerived = new Set(visibleDerivedKeys);
+    const qSet = new Set(quantityKeys);
+    const pubGetters = spec.published.map(({ path: k }) => {
+      if (k === 'baud') return [k, () => activeBaud];
+      if (k === 'model' && spec.models) return [k, () => model];
+      if (k === 'address' && spec.hasAddress) return [k, () => address];
+      if (k === 'intervalMs' && spec.hasIntervalParam) return [k, () => intervalMs];
+      if (k === 'frames') return [k, () => frames];
+      if (k === 'reads') return [k, () => reads];
+      if (k === 'commands') return [k, () => commands];
+      if (k === 'badFrames') return [k, () => badFrames];
+      if (k === 'unmodeled') return [k, () => unmodeled];
+      if (visDerived.has(k)) return [k, () => evaluateDerived(k)];
+      if (visStates.has(k)) return [k, () => s[k]];
+      if (qSet.has(k)) return [k, () => q[k]];
+      return [k, () => undefined];
+    });
+    pubState = () => {
+      const out = {};
+      for (let i = 0; i < pubGetters.length; i++) {
+        const g = pubGetters[i];
+        out[g[0]] = g[1]();
+      }
+      return out;
+    };
+  }
 
   return {
     state,
-    ...(spec.published.length ? { publish: publisher(spec.published, state) } : {}),
+    ...(spec.published.length ? { publish: publisher(spec.published, pubState) } : {}),
     power(on) {
       cancelAll();
       rxBuf = [];

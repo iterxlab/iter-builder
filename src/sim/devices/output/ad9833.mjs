@@ -119,7 +119,7 @@ export const ad9833 = {
     });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, output),
       /* 断电后寄存器内容回到无效（上电须重新写入） */
       power(on) {
         if (on) return;

@@ -1113,10 +1113,32 @@ function createChip(chip, io, { bus, address, values, params }) {
   powerUp();
 
   const defaultState = () => ({ ...q, ...r, ...l, ...c, measuring: runners.size > 0, raw: last });
-  const state = () => (chip.state ? Object.fromEntries(Object.entries(chip.state).map(([k, e]) => [k, val(e)])) : defaultState());
+  const stateEntries = chip.state ? Object.entries(chip.state) : null;
+  const state = () => {
+    if (!stateEntries) return defaultState();
+    const out = {};
+    for (let i = 0; i < stateEntries.length; i++) {
+      const entry = stateEntries[i];
+      out[entry[0]] = val(entry[1]);
+    }
+    return out;
+  };
+  let pubState = defaultState;
+  if (chip.published.length && stateEntries) {
+    const pubKeys = new Set(chip.published.map((o) => o.path));
+    const pubEntries = stateEntries.filter(([k]) => pubKeys.has(k));
+    pubState = () => {
+      const out = {};
+      for (let i = 0; i < pubEntries.length; i++) {
+        const entry = pubEntries[i];
+        out[entry[0]] = val(entry[1]);
+      }
+      return out;
+    };
+  }
   return {
     state,
-    ...(chip.published.length ? { publish: publisher(chip.published, state) } : {}),
+    ...(chip.published.length ? { publish: publisher(chip.published, pubState) } : {}),
     power: (on) => {
       if (on) { powerUp(); return; }
       stopPulse(); stopAll(); slots.clear(); active = false; held = false; tx = null; resetRun = 0; pinDriver.power(false);

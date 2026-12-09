@@ -36,9 +36,27 @@ const CMD = {
   total: 0x0c, current: 0x0d, end: 0x10, volume: 0x13, volumeUp: 0x14, volumeDown: 0x15, mode: 0x18, eq: 0x1a, select: 0x1f,
 };
 
-const sum8 = (bytes) => bytes.reduce((a, b) => a + b, 0) & 0xff;
+const sum8Range = (bytes, end) => {
+  let acc = 0;
+  for (let i = 0; i < end; i++) acc += bytes[i];
+  return acc & 0xff;
+};
 /** 一帧：AA CMD LEN DATA… SM。 */
-export const aaFrame = (command, data = []) => { const body = [START, command, data.length, ...data]; return [...body, sum8(body)]; };
+export function aaFrame(command, data = []) {
+  const n = data.length;
+  const out = new Array(4 + n);
+  out[0] = START;
+  out[1] = command;
+  out[2] = n;
+  let acc = START + command + n;
+  for (let i = 0; i < n; i++) {
+    const b = data[i];
+    out[3 + i] = b;
+    acc += b;
+  }
+  out[3 + n] = acc & 0xff;
+  return out;
+}
 
 const CARD = { tracks: int(0, 65535, 10), trackMs: int(1, 3_600_000, 3000) };
 const CARD_INPUTS = inputs(CARD, {
@@ -119,28 +137,41 @@ export const jqDyPlayer = {
     };
     /* AA 对齐：凑齐 4 + LEN 字节后核对 SM，不符丢掉这个起点从下一个 0xAA 再试 */
     const receive = (byte) => {
+      if (rx.length === 0) {
+        if (byte === START) rx.push(byte);
+        return;
+      }
       rx.push(byte);
+      if (rx.length < 4) return;
       for (;;) {
-        const at = rx.indexOf(START);
-        if (at < 0) { rx = []; return; }
-        rx = rx.slice(at);
+        const at = rx[0] === START ? 0 : rx.indexOf(START);
+        if (at < 0) { rx.length = 0; return; }
+        if (at > 0) rx = rx.slice(at);
         if (rx.length < 3) return;
         const size = 4 + rx[2];
         if (rx.length < size) return;
-        const frame = rx.slice(0, size);
-        if (sum8(frame.slice(0, -1)) !== frame.at(-1)) { badFrames++; io.emit('bad-frame', { bytes: frame }); rx = rx.slice(1); continue; }
-        rx = rx.slice(size);
-        execute(frame[1], frame.slice(3, -1));
+        const cmd = rx[1];
+        if (sum8Range(rx, size - 1) !== rx[size - 1]) {
+          const bad = rx.length === size ? rx : rx.slice(0, size);
+          badFrames++; io.emit('bad-frame', { bytes: bad });
+          rx = rx.slice(1);
+          continue;
+        }
+        const data = rx.slice(3, size - 1);
+        rx = rx.length === size ? [] : rx.slice(size);
+        execute(cmd, data);
+        if (rx.length < 4) return;
       }
     };
 
     const boot = () => { volume = DEFAULT_VOLUME; mode = MODE.singleStop; eq = 0; rx = []; clock.stop(); clock.point(1); };
     boot();
 
+    const pubState = () => ({ status: clock.status, track: clock.track, volume, mode, finished });
     const state = () => ({ ...card, status: clock.status, track: clock.track, volume, mode, eq, finished, commands, badFrames, ignored, unmodeled });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(on) { for (const cancel of [...timers]) cancel(); wire.cancel(); clock.off(); if (on) boot(); io.mark(); },
       actions: { set(args) { for (const key of Object.keys(CARD)) if (args[key] !== undefined) card[key] = args[key]; io.mark(); } },
     };
