@@ -38,14 +38,17 @@ const CHIPS = {
 
 /* PD_SCK / DOUT 读出引擎：就绪网格、逐位移出、选下一次输入、掉电与复位；convert(输入) 给码，onRead 收一次完整读数 */
 function clockedAdc(io, { next, wakeKeeps }, { sps, convert, onRead }) {
+  const n25 = next[25]; const n26 = next[26]; const n27 = next[27];
+  const preciseEdges = io.preciseEdges;
   const periodOf = (input) => 1e6 / (input.sps ?? sps);
-  let input = next[25]; let startInput = input; let prior = input;
+  let input = n25; let startInput = input; let prior = input; let heldInput = input;
   let gridAt = 0; let commitAt = 0; let word = 0; let pulses = 0;
-  let ready = false; let down = false; let sckHigh = false;
+  let ready = false; let down = false; let sckHigh = false; let doutLevel = -1;
   let raw = null; let reads = 0; let pending = null; let downTimer = null;
 
+  const driveDout = (v) => { if (v !== doutLevel) { doutLevel = v; io.drive('dout', v); } };
   const cancel = () => { pending?.(); downTimer?.(); pending = null; downTimer = null; };
-  const markReady = () => { pending = null; pulses = 0; ready = true; io.drive('dout', 0); };
+  const markReady = () => { pending = null; pulses = 0; ready = true; driveDout(0); };
   /* 转换落在以复位时刻为原点的周期网格上；tickAfter 是 t 之后的第一个周期边界 */
   const tickAfter = (t, periodUs) => gridAt + (Math.floor((t - gridAt) / periodUs) + 1) * periodUs;
   const scheduleReady = (settle) => {
@@ -57,35 +60,38 @@ function clockedAdc(io, { next, wakeKeeps }, { sps, convert, onRead }) {
   const reset = (from) => {
     cancel();
     input = from; prior = from; pulses = 0; ready = false; down = false; gridAt = io.nowUs(); commitAt = gridAt;
-    io.drive('dout', 1);
+    driveDout(1);
     pending = io.after(SETTLE_PERIODS * periodOf(input), markReady);
   };
   /* 拉高掉电的那个上升沿只是被当成脉冲移过一位，不算选择：保留选择的型号退回这个沿之前的选择（held），
      新选择还在当前转换周期内（未到 commitAt）就掉电，退回上一次已生效的；HX711 醒来一律复位，不必退 */
-  const powerDown = (held) => {
-    cancel(); down = true; ready = false; io.drive('dout', 1);
-    if (wakeKeeps) input = io.nowUs() >= commitAt ? held : prior;
+  const onPowerDown = () => {
+    cancel(); down = true; ready = false; driveDout(1);
+    if (wakeKeeps) input = io.nowUs() >= commitAt ? heldInput : prior;
   };
-  const wake = () => reset(wakeKeeps ? input : next[25]);
+  const wake = () => reset(wakeKeeps ? input : n25);
 
   const shiftOut = () => {
-    pulses++;
-    if (pulses === 1) { startInput = input; word = clamp(convert(input)) & 0xffffff; }
-    if (pulses <= BITS) { io.drive('dout', (word >> (BITS - pulses)) & 1); return; }
-    if (pulses === BITS + 1) {
-      ready = false; io.drive('dout', 1);
+    const p = ++pulses;
+    if (p <= BITS) {
+      if (p === 1) { startInput = input; word = clamp(convert(input)) & 0xffffff; }
+      driveDout((word >> (BITS - p)) & 1);
+      return;
+    }
+    if (p === BITS + 1) {
+      ready = false; driveDout(1);
       raw = word & 0x800000 ? word - 0x1000000 : word; reads++;
       onRead(raw, startInput, reads);
-    }
-    if (next[pulses]) input = next[pulses];
+      input = n25;
+    } else if (p === 26) input = n26;
+    else if (p === 27) input = n27;
   };
   const rise = () => {
-    const held = input;
-    if (io.preciseEdges) downTimer = io.after(POWER_DOWN_US, () => powerDown(held));
+    if (preciseEdges) { heldInput = input; downTimer = io.after(POWER_DOWN_US, onPowerDown); }
     if (ready || pulses > 0) shiftOut();
   };
   const fall = () => {
-    downTimer?.(); downTimer = null;
+    if (downTimer) { downTimer(); downTimer = null; }
     if (down) { wake(); return; }
     if (pulses <= BITS) return;
     const changed = input !== startInput;
@@ -99,11 +105,11 @@ function clockedAdc(io, { next, wakeKeeps }, { sps, convert, onRead }) {
     sckHigh = high;
     if (high) rise(); else fall();
   });
-  reset(next[25]);
+  reset(n25);
 
   return {
     status: () => ({ raw, reads, input, poweredDown: down }),
-    power: (on) => { sckHigh = false; if (on) reset(next[25]); else cancel(); },
+    power: (on) => { sckHigh = false; if (on) reset(n25); else { doutLevel = -1; cancel(); } },
   };
 }
 
@@ -123,7 +129,7 @@ export const hx711 = {
     let grams = io.params.grams;
     const adc = clockedAdc(io, CHIPS.hx711, {
       sps: Number(io.params.rate),
-      convert: (input) => (input.channel === wired ? offset + (sensitivity / 1000) * (grams / capacity) * input.gain * 2 ** BITS : 0),
+      convert: (input) => (input.channel === wired ? offset + (sensitivity / 1000) * (grams / capacity) * input.gain * (1 << BITS) : 0),
       onRead: (raw, from, reads) => io.emit('read', { grams, raw, channel: from.channel, gain: from.gain, reads }),
     });
     return {
@@ -147,7 +153,7 @@ const hx710 = (type) => ({
     const { vref, offset } = io.params;
     let { mv, aux } = io.params;
     const adc = clockedAdc(io, CHIPS[type], {
-      convert: (input) => (input.channel === 'diff' ? offset + (mv / 1000 / vref) * input.gain * 2 ** BITS : aux),
+      convert: (input) => (input.channel === 'diff' ? offset + (mv / 1000 / vref) * input.gain * (1 << BITS) : aux),
       onRead: (raw, from, reads) => io.emit('read', { mv, raw, channel: from.channel, sps: from.sps, reads }),
     });
     return {

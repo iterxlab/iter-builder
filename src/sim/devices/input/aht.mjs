@@ -50,9 +50,6 @@ const MODELS = {
  * AHT21B 是元件库里同一颗芯片的写法（桌面 b8d47c1eb 起的既有对照，B 后缀的手册出处待补），芯片表移到这里后桌面从 chipsBy 派生 */
 const CHIPS = { aht10: ['AHT10'], aht20: ['AHT20', 'AHT21', 'AHT21B'], aht25: ['AHT25'], aht30: ['AHT30', 'DHT30'], dht20: ['DHT20'] };
 
-/* 忙的阶段里还能接受的命令：启动和复位期间什么都不收 */
-const ACCEPTS = { idle: () => true, measure: (op) => op === 'reset', init: (op) => op === 'reset', reset: () => false, off: () => false };
-
 /* 可由 set 改的物理量：电路参数与 set 共用同一份规格（范围即公式的编码范围） */
 const SCENE = { temperature: num(-50, 150, 25), humidity: num(0, 100, 50) };
 
@@ -62,14 +59,19 @@ for (let i = 0; i < 256; i++) {
   for (let b = 0; b < 8; b++) c = c & 0x80 ? ((c << 1) ^ 0x31) & 0xff : (c << 1) & 0xff;
   CRC8_31[i] = c;
 }
-function crc8(bytes) {
+function crc8(bytes, len = bytes.length) {
   let crc = 0xff;
-  for (let i = 0; i < bytes.length; i++) crc = CRC8_31[crc ^ bytes[i]];
+  for (let i = 0; i < len; i++) crc = CRC8_31[crc ^ bytes[i]];
   return crc;
 }
 
 const toCode = (fraction) => Math.min(MAX_CODE, Math.max(0, Math.round(fraction * FULL)));
-const sameArgs = (want, got) => want === null || (want.length === got.length && want.every((b, i) => b === got[i]));
+function sameArgsFrom(want, got) {
+  if (want === null) return true;
+  if (want.length !== got.length - 1) return false;
+  for (let i = 0; i < want.length; i++) if (want[i] !== got[i + 1]) return false;
+  return true;
+}
 
 export const aht = {
   type: 'aht', ...chipsByParam('model', Object.fromEntries(Object.entries(CHIPS).map(([model, chips]) => [model, { chips }]))), needs: ['i2c'], pins: ['sda', 'scl'], actions: ['set'],
@@ -78,42 +80,49 @@ export const aht = {
   setParams: inputs(SCENE, { temperature: ['°C', 'Ambient air temperature.'], humidity: ['%RH', 'Ambient relative humidity.'] }),
   create(io) {
     const chip = MODELS[io.params.model];
+    const hasCrc = chip.crc;
+    const frameLen = hasCrc ? DATA_BYTES + 1 : DATA_BYTES;
     const scene = { temperature: io.params.temperature, humidity: io.params.humidity };
     let phase = 'reset'; let calibrated = io.params.calibrated; let pending = null;
     let rawHumidity = 0; let rawTemperature = 0; let measurements = 0; let reads = 0; let ignored = 0; let unmodeled = 0;
     /* 当前写事务：written 收到的字节，command 首字节查到的命令，taken 命令用掉的字节数（0 = 参数还没收齐，Infinity = 后续字节不校验），
        verdict 参数收齐时拒绝执行的原因 */
-    let written = []; let command = null; let taken = 0; let verdict = null;
-    let frame = []; let index = 0; let snapshot = null;
+    const written = []; let command = null; let taken = 0; let verdict = null;
+    /* 预分配 7 字节读帧与 5 字节缓存数据：1 字节忙轮询零分配、免算 CRC，读事务开头锁存快照 */
+    const frame = new Uint8Array(DATA_BYTES + 1);
+    let d0 = 0; let d1 = 0; let d2 = 0; let d3 = 0; let d4 = 0;
+    let index = 0; let crcReady = false;
+    let snapStatus = 0; let snapRawH = 0; let snapRawT = 0;
 
     const status = () => (phase === 'idle' ? 0 : BUSY) | (calibrated ? CAL : 0) | chip.flags;
     const busyFor = (us, next, done) => {
       pending?.(); phase = next;
       pending = io.after(us, () => { pending = null; phase = 'idle'; done?.(); });
     };
+    const syncData = () => {
+      d0 = (rawHumidity >> 12) & 0xff;
+      d1 = (rawHumidity >> 4) & 0xff;
+      d2 = ((rawHumidity & 0xf) << 4) | ((rawTemperature >> 16) & 0xf);
+      d3 = (rawTemperature >> 8) & 0xff;
+      d4 = rawTemperature & 0xff;
+    };
     const restart = (us) => {
       calibrated = io.params.calibrated; rawHumidity = 0; rawTemperature = 0;
+      d0 = 0; d1 = 0; d2 = 0; d3 = 0; d4 = 0;
       busyFor(us, 'reset');
     };
     const latch = () => {
       const { temperature, humidity } = scene;
       rawHumidity = toCode(humidity / 100);
       rawTemperature = toCode((temperature + 50) / 200);
+      syncData();
       measurements++;
       io.emit('measure', { temperature, humidity, rawHumidity, rawTemperature, measurements });
     };
-    const RUN = {
-      measure: (cmd) => busyFor(cmd.us, 'measure', latch),
-      init: (cmd) => { if (cmd.us) busyFor(cmd.us, 'init', () => { calibrated = true; }); else calibrated = true; },
-      reset: (cmd) => restart(cmd.us),
-    };
+    const markCalibrated = () => { calibrated = true; };
     const reject = (reason) => { ignored++; io.emit('ignored', { bytes: [...written], reason }); };
-    const dataBytes = () => [
-      (rawHumidity >> 12) & 0xff, (rawHumidity >> 4) & 0xff, ((rawHumidity & 0xf) << 4) | ((rawTemperature >> 16) & 0xf),
-      (rawTemperature >> 8) & 0xff, rawTemperature & 0xff,
-    ];
 
-    const clearWrite = () => { written = []; command = null; taken = 0; verdict = null; };
+    const clearWrite = () => { written.length = 0; command = null; taken = 0; verdict = null; };
 
     /* 写事务：首字节是命令字，参数收齐那一刻决定执行或拒绝（参数不符、忙）；读事务：开头那一刻的状态与数据快照 */
     const onWrite = (byte) => {
@@ -121,19 +130,21 @@ export const aht = {
       if (written.length === 1) command = chip.commands[byte] ?? null;
       if (!command || taken || (command.args !== null && written.length !== 1 + command.args.length)) return true;
       taken = command.args === null ? Infinity : written.length;
-      if (!sameArgs(command.args, written.slice(1))) verdict = 'args';
-      else if (!ACCEPTS[phase](command.op)) verdict = 'busy';
-      else RUN[command.op](command);
+      if (!sameArgsFrom(command.args, written)) verdict = 'args';
+      else if (!(phase === 'idle' || ((phase === 'measure' || phase === 'init') && command.op === 'reset'))) verdict = 'busy';
+      else if (command.op === 'measure') busyFor(command.us, 'measure', latch);
+      else if (command.op === 'init') { if (command.us) busyFor(command.us, 'init', markCalibrated); else calibrated = true; }
+      else restart(command.us);
       return true;
     };
     /* 写事务结束（STOP，或重复 START 开始下一笔）：没执行的写事务在这里记一次，事件带整笔字节；只有地址的空写不算命令 */
     const unexecuted = () => {
-      if (!written.length) return null;
       if (!command) return 'unknown';
       if (!taken) return 'args';
       return verdict ?? (written.length > taken ? 'extra' : null);
     };
     const settle = () => {
+      if (!written.length) return;
       const reason = unexecuted();
       /* 本型号手册没列的命令字：模型不知道真片怎样反应，不执行，计 unmodeled（HOST_CONTRACT §9.1）；其余没执行的写事务计 ignored */
       if (reason === 'unknown') { unmodeled++; io.emit('unmodeled', { reason: 'command not in the datasheet', bytes: [...written] }); } else if (reason) reject(reason);
@@ -141,17 +152,26 @@ export const aht = {
     };
     io.i2c(io.params.address, {
       begin(write) {
-        settle();
+        if (written.length) settle();
         if (write) return;
-        frame = [status(), ...dataBytes()];
-        if (chip.crc) frame.push(crc8(frame));
-        snapshot = { status: frame[0], rawHumidity, rawTemperature };
+        snapStatus = status();
+        snapRawH = rawHumidity;
+        snapRawT = rawTemperature;
+        frame[0] = snapStatus;
+        frame[1] = d0; frame[2] = d1; frame[3] = d2; frame[4] = d3; frame[5] = d4;
+        crcReady = false;
         index = 0;
       },
       write: onWrite,
       read() {
-        const byte = frame[index++] ?? 0xff;
-        if (index === DATA_BYTES) { reads++; io.emit('read', { ...snapshot, reads }); }
+        const i = index++;
+        if (i >= frameLen) return 0xff;
+        if (i === DATA_BYTES) {
+          if (!crcReady) { frame[DATA_BYTES] = crc8(frame, DATA_BYTES); crcReady = true; }
+          return frame[DATA_BYTES];
+        }
+        const byte = frame[i];
+        if (index === DATA_BYTES) { reads++; io.emit('read', { status: snapStatus, rawHumidity: snapRawH, rawTemperature: snapRawT, reads }); }
         return byte;
       },
       end: settle,

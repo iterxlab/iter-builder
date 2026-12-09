@@ -32,8 +32,6 @@ const MODE = 0x02;
 const DATA_FIRST = 0x03;
 const DATA_LAST = 0x08;
 const STATUS = 0x09;
-/* 表 18–20：识别寄存器 A/B/C = ASCII 'H' '4' '3' */
-const ID = { 0x0a: 0x48, 0x0b: 0x34, 0x0c: 0x33 };
 /* 表 3、7、10 的默认值；只有定义过的位可写：CRA7 保留、CRB4..0 须为 0、MR6..2 未定义 */
 const DEFAULTS = [0x10, 0x20, 0x01];
 const WRITABLE = [0x7f, 0xe0, 0x83];
@@ -54,8 +52,6 @@ const MODES = ['continuous', 'single', 'idle', 'idle'];
 const IDLE_BITS = 0x03;
 
 const AXES = ['x', 'y', 'z'];
-/* 数据寄存器 03–08 依次是 X、Z、Y，每轴 MSB 在低地址 */
-const OUTPUT_ORDER = ['x', 'z', 'y'];
 const CODE_MIN = -2048;
 const CODE_MAX = 2047;
 const OVERFLOW = -4096;
@@ -76,12 +72,14 @@ export const hmc5883l = {
   setParams: inputs(FIELD, Object.fromEntries(AXES.map((axis) => [axis, ['G', `Magnetic field along ${axis.toUpperCase()}.`]]))),
   create(io) {
     const field = { x: io.params.x, y: io.params.y, z: io.params.z };
-    const regs = [...DEFAULTS];
-    const out = { x: 0, y: 0, z: 0 };
-    const seen = new Set();
+    const regs = new Uint8Array(DEFAULTS);
+    let outX = 0; let outY = 0; let outZ = 0;
+    let seenMask = 0;
     let pointer = 0; let expectPointer = false;
-    let rdy = false; let lock = false; let applied = 0; let pending = null;
-    let readyAt = 0; let anchor = 0; let ticks = 0; let measureTimer = null; let writeTimer = null;
+    let rdy = false; let lock = false; let applied = 0;
+    let hasPending = false; let pendX = 0; let pendY = 0; let pendZ = 0;
+    let readyAt = 0; let anchor = 0; let ticks = 0; let contPeriodUs = 0;
+    let measureTimer = null; let writeTimer = null;
     let measurements = 0; let dropped = 0; let reads = 0;
 
     const mode = () => MODES[regs[MODE] & 3];
@@ -101,58 +99,65 @@ export const hmc5883l = {
       const net = m2 - m1;
       return net < CODE_MIN || net > CODE_MAX ? OVERFLOW : net;
     };
-    const sample = (lsb, bias) => ({
-      x: sampleAxis(field.x, lsb, bias ? bias[0] : undefined),
-      y: sampleAxis(field.y, lsb, bias ? bias[1] : undefined),
-      z: sampleAxis(field.z, lsb, bias ? bias[2] : undefined),
-    });
 
-    const unlock = () => { lock = false; seen.clear(); };
+    const unlock = () => { lock = false; seenMask = 0; };
     const cancel = () => {
       measureTimer?.(); writeTimer?.(); measureTimer = null; writeTimer = null;
-      if (pending) { pending = null; drdy(false); }
+      if (hasPending) { hasPending = false; drdy(false); }
     };
 
     /* 出数前 250 µs：测量用上一次测量时生效的增益；锁定或保留配置则丢弃，否则 RDY 清零、DRDY 拉低，250 µs 后放入。
        放入时刻再查 LOCK：这 250 µs 里主机开始读数据或读了模式寄存器，则放弃这组——数据寄存器保留主机正在读的旧组，
-       RDY 维持清零（只在六个寄存器写入后置位），DRDY 照常释放。LOCK 为假时 seen 必为空，放入无需再解锁 */
+       RDY 维持清零（只在六个寄存器写入后置位），DRDY 照常释放。LOCK 为假时 seenMask 必为 0，放入无需再解锁 */
     const finish = (single) => {
       writeTimer = null;
-      if (pending) {
+      if (hasPending) {
         if (lock) dropped++;
-        else { out.x = pending.x; out.y = pending.y; out.z = pending.z; rdy = true; }
-        pending = null; drdy(false);
+        else { outX = pendX; outY = pendY; outZ = pendZ; rdy = true; }
+        hasPending = false; drdy(false);
       }
       if (single) regs[MODE] |= IDLE_BITS;
     };
+    const finishCont = () => finish(false);
+    const finishSingle = () => finish(true);
     const measure = (single) => {
       const lsb = applied; applied = gain()[0]; measurements++;
       const config = CONFIGS[regs[CRA] & 3];
       if (lock || config.reserved) dropped++;
-      else { pending = sample(lsb, config.bias); rdy = false; drdy(true); }
-      writeTimer = io.after(WRITE_US, () => finish(single));
+      else {
+        const bias = config.bias;
+        pendX = sampleAxis(field.x, lsb, bias ? bias[0] : undefined);
+        pendY = sampleAxis(field.y, lsb, bias ? bias[1] : undefined);
+        pendZ = sampleAxis(field.z, lsb, bias ? bias[2] : undefined);
+        hasPending = true; rdy = false; drdy(true);
+      }
+      writeTimer = io.after(WRITE_US, single ? finishSingle : finishCont);
     };
 
     /* 出数时刻按绝对时刻排程，测量在其前 250 µs */
     const before = (readyUs, fn) => io.after(Math.max(0, readyUs - WRITE_US - io.nowUs()), fn);
-    const tick = (periodUs) => {
+    const onContTick = () => { measure(false); tick(); };
+    const onSingleMeasure = () => { measureTimer = null; measure(true); };
+    const tick = () => {
       ticks++;
-      measureTimer = before(anchor + ticks * periodUs, () => { measure(false); tick(periodUs); });
+      measureTimer = before(anchor + ticks * contPeriodUs, onContTick);
     };
     const start = () => {
       cancel();
       const now = io.nowUs();
-      if (mode() === 'single') { measureTimer = before(Math.max(now, readyAt) + MEASURE_US, () => { measureTimer = null; measure(true); }); return; }
-      if (mode() !== 'continuous' || !rate()) return;
-      const periodUs = 1e6 / rate();
-      anchor = Math.max(now + 2 * periodUs, readyAt + MEASURE_US) - periodUs; ticks = 0;
-      tick(periodUs);
+      const m = regs[MODE] & 3;
+      if (m === 1) { measureTimer = before(Math.max(now, readyAt) + MEASURE_US, onSingleMeasure); return; }
+      const r = rate();
+      if (m !== 0 || !r) return;
+      contPeriodUs = 1e6 / r;
+      anchor = Math.max(now + 2 * contPeriodUs, readyAt + MEASURE_US) - contPeriodUs; ticks = 0;
+      tick();
     };
 
     const reset = () => {
       cancel();
-      regs.splice(0, regs.length, ...DEFAULTS);
-      Object.assign(out, { x: 0, y: 0, z: 0 });
+      regs[0] = DEFAULTS[0]; regs[1] = DEFAULTS[1]; regs[2] = DEFAULTS[2];
+      outX = 0; outY = 0; outZ = 0;
       rdy = false; unlock(); applied = gain()[0]; pointer = 0; expectPointer = false;
       readyAt = io.nowUs() + ANALOG_READY_US;
       drdy(false);
@@ -165,15 +170,16 @@ export const hmc5883l = {
       regs[reg] = value & WRITABLE[reg];
       if (reg === CRB) return;
       unlock();
-      if (reg === MODE || mode() === 'continuous') start();
+      if (reg === MODE || (regs[MODE] & 3) === 0) start();
     };
 
-    const raw = () => ({ ...out });
+    const raw = () => ({ x: outX, y: outY, z: outZ });
     const readData = (reg) => {
       const k = reg - DATA_FIRST;
-      const word = out[OUTPUT_ORDER[k >> 1]] & 0xffff;
-      seen.add(reg);
-      if (seen.size === DATA_LAST - DATA_FIRST + 1) { unlock(); rdy = false; reads++; io.emit('read', { raw: raw(), reads }); } else lock = true;
+      const axis = k >> 1;
+      const word = (axis === 0 ? outX : axis === 1 ? outZ : outY) & 0xffff;
+      seenMask |= 1 << k;
+      if (seenMask === 0x3f) { unlock(); rdy = false; reads++; io.emit('read', { raw: { x: outX, y: outY, z: outZ }, reads }); } else lock = true;
       return k & 1 ? word & 0xff : word >> 8;
     };
     const readRegister = (reg) => {
@@ -181,7 +187,10 @@ export const hmc5883l = {
       if (reg === STATUS) return (lock ? 2 : 0) | (rdy ? 1 : 0);
       if (reg === MODE) lock = true;
       if (reg <= MODE) return regs[reg];
-      return ID[reg] ?? 0;
+      if (reg === 0x0a) return 0x48;
+      if (reg === 0x0b) return 0x34;
+      if (reg === 0x0c) return 0x33;
+      return 0;
     };
 
     io.i2c(ADDRESS, {
