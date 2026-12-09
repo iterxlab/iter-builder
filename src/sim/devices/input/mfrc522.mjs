@@ -30,7 +30,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { oneOf, observe, observeInputs, publishedData } from '../define.mjs';
-import { BIT_US, CARD_INPUTS, FC_MHZ, MIFARE, PICC, RFID_OUTPUTS, answerBits, crcA, fdtUs, frameShape, iso14443aCard, rxFrameBits } from './iso14443a.mjs';
+import { BIT_US, CARD_INPUTS, FC_MHZ, MIFARE, PICC, RFID_OUTPUTS, answerBitCount, answerBits, crcA, fdtUs, frameShape, iso14443aCard, rxFrameBitCount } from './iso14443a.mjs';
 
 export { crcA, UID_PATTERN } from './iso14443a.mjs';
 
@@ -65,6 +65,8 @@ const RESET = {
   [R.gsN]: 0x88, [R.cwGsP]: 0x20, [R.modGsP]: 0x20, [R.testPinEn]: 0x80, [R.autoTest]: 0x40,
 };
 const CRC_PRESET = [0x0000, 0x6363, 0xa671, 0xffff];
+const AUTH_PART2_SHAPE = frameShape(new Array(8).fill(0), 0); // {nR}{aR}：8 字节，帧长与内容无关
+const AUTH_NONCE_BITS = rxFrameBitCount(32);
 
 export const mfrc522 = {
   type: 'mfrc522', needs: ['spi'], pins: ['mosi', 'sck', 'cs'], optionalPins: ['miso', 'rst', 'irq'], actions: ['set'],
@@ -195,17 +197,30 @@ export const mfrc522 = {
         if (!linkModeled) { unmodeled++; io.emit('unmodeled', { txMode: regs[R.txMode], rxMode: regs[R.rxMode] }); return; }
         const answer = picc.answer(bytes, lastBits, { crypto: crypto1() });
         if (!answer || !receive) return;
-        const stream = answerBits(answer);
-        const rxBits = rxFrameBits(stream);
+        const bitLen = answerBitCount(answer);
+        const rxBits = rxFrameBitCount(bitLen);
         later(fdtUs(shape), () => {
           if (regs[R.tMode] & 0x80) timerStop();
           later(rxBits * BIT_US, () => {
             if (command() !== CMD.transceive) return;
             // RxAlign（BitFramingReg 6..4）：收到的第一位放在第一字节的第 rxAlign 位，之前的低位为 0
-            const total = rxAlign + stream.length;
-            const out = new Array(Math.ceil(total / 8)).fill(0);
-            stream.forEach((bit, i) => { out[(rxAlign + i) >> 3] |= bit << ((rxAlign + i) & 7); });
-            for (const b of out) pushFifo(b);
+            const total = rxAlign + bitLen;
+            if (rxAlign === 0 && !answer.from) {
+              const ab = answer.bytes;
+              if (bitLen === ab.length * 8) {
+                for (let i = 0; i < ab.length; i++) pushFifo(ab[i]);
+              } else if (bitLen > 0) {
+                const whole = bitLen >> 3;
+                for (let i = 0; i < whole; i++) pushFifo(ab[i]);
+                const rem = bitLen & 7;
+                if (rem) pushFifo(ab[whole] & ((1 << rem) - 1));
+              }
+            } else {
+              const stream = answerBits(answer);
+              const out = new Array(Math.ceil(total / 8)).fill(0);
+              for (let i = 0; i < stream.length; i++) out[(rxAlign + i) >> 3] |= stream[i] << ((rxAlign + i) & 7);
+              for (let i = 0; i < out.length; i++) pushFifo(out[i]);
+            }
             regs[R.control] = (regs[R.control] & 0xf8) | (total & 7);
             setIrq(IRQ.rx);
           });
@@ -225,20 +240,18 @@ export const mfrc522 = {
       const autoTimer = () => { if (regs[R.tMode] & 0x80) timerStart(); };
       const part1 = [keyType, block, ...crcA([keyType, block])];
       const shape1 = frameShape(part1, 0);
-      const shape2 = frameShape(new Array(8).fill(0), 0); // {nR}{aR}：8 字节，帧长与内容无关
-      const nonceBits = rxFrameBits(new Array(32).fill(0));
       transceives++;
       later(shape1.bits * BIT_US, () => {
         autoTimer();
         if (!fieldOn() || !picc.authRequest(keyType, block, { crypto: crypto1() })) return;
         later(fdtUs(shape1), () => {
           if (regs[R.tMode] & 0x80) timerStop();
-          later(nonceBits * BIT_US, () => later(shape2.bits * BIT_US, () => {
+          later(AUTH_NONCE_BITS * BIT_US, () => later(AUTH_PART2_SHAPE.bits * BIT_US, () => {
             autoTimer();
             if (!picc.authResponse(keyType, block, key, uid)) return;
-            later(fdtUs(shape2), () => {
+            later(fdtUs(AUTH_PART2_SHAPE), () => {
               if (regs[R.tMode] & 0x80) timerStop();
-              later(nonceBits * BIT_US, () => {
+              later(AUTH_NONCE_BITS * BIT_US, () => {
                 if (command() !== CMD.mfAuthent) return;
                 regs[R.status2] |= 0x08;
                 regs[R.command] = (regs[R.command] & 0xf0) | CMD.idle;

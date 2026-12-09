@@ -38,7 +38,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { observe, observeInputs, publishedData } from '../define.mjs';
-import { BIT_US, CARD_INPUTS, MIFARE, PICC, RFID_OUTPUTS, answerBits, crcA, fdtUs, frameShape, iso14443aCard, rxFrameBits, uidBytes } from './iso14443a.mjs';
+import { BIT_US, CARD_INPUTS, MIFARE, PICC, RFID_OUTPUTS, answerBitCount, crcA, fdtUs, frameShape, iso14443aCard, rxFrameBitCount, uidBytes } from './iso14443a.mjs';
 
 export const PN532 = Object.freeze({
   address: 0x24,
@@ -67,30 +67,63 @@ const MIFARE_TIMEOUT_US = 51_200;
 const STATUS = { ok: 0x00, timeout: 0x01, authError: 0x14, badContext: 0x27 };
 const RETRY_FOREVER = 0xff;
 
-const sum = (bytes) => bytes.reduce((s, b) => s + b, 0);
+const AUTH_PART2_SHAPE = frameShape(new Array(8).fill(0), 0);
+const AUTH_PART2_TX_US = AUTH_PART2_SHAPE.bits * BIT_US;
+const AUTH_PART2_FDT_US = fdtUs(AUTH_PART2_SHAPE);
+const AUTH_NONCE_US = rxFrameBitCount(32) * BIT_US;
+
 /** PN532 → 主机的普通信息帧（6.2.1.1）：00 00 FF LEN LCS D5 data… DCS 00。 */
 export function responseFrame(data) {
-  const body = [PN532.tfi.chip, ...data];
-  return [0x00, 0x00, 0xff, body.length, (0x100 - body.length) & 0xff, ...body, (0x100 - (sum(body) & 0xff)) & 0xff, 0x00];
+  const n = data.length;
+  const bodyLen = n + 1;
+  const out = new Array(n + 8);
+  out[0] = 0x00;
+  out[1] = 0x00;
+  out[2] = 0xff;
+  out[3] = bodyLen;
+  out[4] = (0x100 - bodyLen) & 0xff;
+  let s = PN532.tfi.chip;
+  out[5] = s;
+  for (let i = 0; i < n; i++) {
+    const b = data[i];
+    out[6 + i] = b;
+    s += b;
+  }
+  out[6 + n] = (0x100 - (s & 0xff)) & 0xff;
+  out[7 + n] = 0x00;
+  return out;
 }
 
 /* 主机帧：返回 { kind: 'ack' | 'nack' | 'info', data } 或 null（数据链路错误、没有同步码） */
 function parseHostFrame(bytes) {
+  const n = bytes.length;
   let i = 0;
-  while (i + 1 < bytes.length && !(bytes[i] === 0x00 && bytes[i + 1] === 0xff)) i++;
-  const p = bytes.slice(i + 2);
-  if (p.length < 2) return null;
-  if (p[0] === 0x00 && p[1] === 0xff) return { kind: 'ack' };
-  if (p[0] === 0xff && p[1] === 0x00) return { kind: 'nack' };
-  const extended = p[0] === 0xff && p[1] === 0xff;
-  const head = extended ? p.slice(2, 5) : p.slice(0, 2);
-  if (head.length < (extended ? 3 : 2) || (sum(head) & 0xff) !== 0) return null;
-  const length = extended ? (head[0] << 8) | head[1] : head[0];
-  const start = extended ? 5 : 2;
-  const data = p.slice(start, start + length);
-  const dcs = p[start + length];
-  if (data.length !== length || dcs === undefined || ((sum(data) + dcs) & 0xff) !== 0) return null;
-  return { kind: 'info', data };
+  while (i + 1 < n && !(bytes[i] === 0x00 && bytes[i + 1] === 0xff)) i++;
+  const off = i + 2;
+  const rem = n - off;
+  if (rem < 2) return null;
+  const b0 = bytes[off];
+  const b1 = bytes[off + 1];
+  if (b0 === 0x00 && b1 === 0xff) return { kind: 'ack' };
+  if (b0 === 0xff && b1 === 0x00) return { kind: 'nack' };
+  const extended = b0 === 0xff && b1 === 0xff;
+  let length;
+  let start;
+  if (extended) {
+    if (rem < 5 || ((bytes[off + 2] + bytes[off + 3] + bytes[off + 4]) & 0xff) !== 0) return null;
+    length = (bytes[off + 2] << 8) | bytes[off + 3];
+    start = off + 5;
+  } else {
+    if (((b0 + b1) & 0xff) !== 0) return null;
+    length = b0;
+    start = off + 2;
+  }
+  const end = start + length;
+  if (end >= n) return null;
+  let s = bytes[end];
+  for (let k = start; k < end; k++) s += bytes[k];
+  if ((s & 0xff) !== 0) return null;
+  return { kind: 'info', data: bytes.slice(start, end) };
 }
 
 export const pn532 = {
@@ -147,7 +180,7 @@ export const pn532 = {
       later(shape.bits * BIT_US, () => {
         const answer = picc.answer(bytes, lastBits, { crypto: crypto1 });
         if (!answer) { onAnswer(null); return; }
-        later(fdtUs(shape) + rxFrameBits(answerBits(answer)) * BIT_US, () => onAnswer(answer));
+        later(fdtUs(shape) + rxFrameBitCount(answerBitCount(answer)) * BIT_US, () => onAnswer(answer));
       });
     }
 
@@ -198,34 +231,34 @@ export const pn532 = {
     function authenticate(keyType, block, key, uid) {
       const part1 = [keyType, block, ...crcA([keyType, block])];
       const shape1 = frameShape(part1, 0);
-      const shape2 = frameShape(new Array(8).fill(0), 0);
-      const nonceUs = rxFrameBits(new Array(32).fill(0)) * BIT_US;
       const before = unmodeled;
       later(shape1.bits * BIT_US, () => {
         if (!field || !picc.authRequest(keyType, block, { crypto: crypto1 })) { noAnswer(before); return; }
-        later(fdtUs(shape1) + nonceUs + shape2.bits * BIT_US, () => {
+        later(fdtUs(shape1) + AUTH_NONCE_US + AUTH_PART2_TX_US, () => {
           if (!picc.authResponse(keyType, block, key, uid)) {
             crypto1 = false;
             later(MIFARE_TIMEOUT_US, () => exchangeStatus(STATUS.authError));
             return;
           }
           crypto1 = true;
-          later(fdtUs(shape2) + nonceUs, () => exchangeStatus(STATUS.ok));
+          later(AUTH_PART2_FDT_US + AUTH_NONCE_US, () => exchangeStatus(STATUS.ok));
         });
       });
     }
     function inDataExchange(params) {
-      const [tg, cmd, addr, ...data] = params;
+      const tg = params[0];
       if (tg === undefined) return syntaxError(CMD.inDataExchange);
       if ((tg & 0x3f) !== 0x01 || !listed) return exchangeStatus(STATUS.badContext);
-      const out = params.slice(1);
-      if (cmd === MIFARE.authA || cmd === MIFARE.authB) { if (out.length !== 12) return syntaxError(CMD.inDataExchange); }
-      else if (cmd === MIFARE.write) { if (out.length !== 18) return syntaxError(CMD.inDataExchange); }
-      else if (cmd === 0xa2) { if (out.length !== 6) return syntaxError(CMD.inDataExchange); return notModeled({ command: CMD.inDataExchange, mifare: cmd, reason: 'MIFARE Ultralight write not modelled' }); }
-      else if ([0xc0, 0xc1, 0xc2, 0xb0].includes(cmd)) return notModeled({ command: CMD.inDataExchange, mifare: cmd, reason: 'MIFARE value block operations not modelled' });
-      else if (cmd !== MIFARE.read || out.length !== 2) return syntaxError(CMD.inDataExchange);
+      const outLen = params.length - 1;
+      const cmd = params[1];
+      const addr = params[2];
+      if (cmd === MIFARE.authA || cmd === MIFARE.authB) { if (outLen !== 12) return syntaxError(CMD.inDataExchange); }
+      else if (cmd === MIFARE.write) { if (outLen !== 18) return syntaxError(CMD.inDataExchange); }
+      else if (cmd === 0xa2) { if (outLen !== 6) return syntaxError(CMD.inDataExchange); return notModeled({ command: CMD.inDataExchange, mifare: cmd, reason: 'MIFARE Ultralight write not modelled' }); }
+      else if (cmd === 0xc0 || cmd === 0xc1 || cmd === 0xc2 || cmd === 0xb0) return notModeled({ command: CMD.inDataExchange, mifare: cmd, reason: 'MIFARE value block operations not modelled' });
+      else if (cmd !== MIFARE.read || outLen !== 2) return syntaxError(CMD.inDataExchange);
       if (picc.state() !== 'active') return notModeled({ command: CMD.inDataExchange, reason: 'automatic reselection of a target that left ACTIVE is not modelled' });
-      if (cmd === MIFARE.authA || cmd === MIFARE.authB) return authenticate(cmd, addr, data.slice(0, 6), data.slice(6, 10));
+      if (cmd === MIFARE.authA || cmd === MIFARE.authB) return authenticate(cmd, addr, params.slice(3, 9), params.slice(9, 13));
       const before = unmodeled;
       if (cmd === MIFARE.read) {
         return exchange([cmd, addr, ...crcA([cmd, addr])], 0, (answer) => {
@@ -234,6 +267,7 @@ export const pn532 = {
           exchangeStatus(STATUS.ok, answer.bytes.slice(0, 16));
         });
       }
+      const data = params.slice(3);
       return exchange([cmd, addr, ...crcA([cmd, addr])], 0, (first) => {
         if (!first) { noAnswer(before); return; }
         if (!acked(first, 'write address')) return;
@@ -280,7 +314,7 @@ export const pn532 = {
 
     function hostFrame(bytes) {
       const frame = parseHostFrame(bytes);
-      if (!frame) { io.emit('linkError', { bytes }); return; }
+      if (!frame) { io.emit('linkError', { bytes: bytes.slice() }); return; }
       if (frame.kind === 'nack') { if (lastResponse) offer(lastResponse); return; }
       // ACK 中止当前命令（6.2.2.1 d）；新命令中止旧命令、只应答新命令（6.2.2.2 b）
       abort();
@@ -296,12 +330,14 @@ export const pn532 = {
     }
 
     /* ---------- I2C ---------- */
-    const finishWrite = () => { if (txn?.write) { const { bytes } = txn; txn = null; hostFrame(bytes); } };
+    const writeBuf = [];
+    const finishWrite = () => { if (txn?.write) { txn = null; hostFrame(writeBuf); } };
     io.i2c(PN532.address, {
       accept: () => !hardPowerDown,
       begin(write) {
         finishWrite(); // 重复起始结束上一笔写
-        txn = write ? { write: true, bytes: [] } : { write: false, index: 0, frame: outHead < out.length ? out[outHead] : null };
+        if (write) { writeBuf.length = 0; txn = { write: true, bytes: writeBuf }; }
+        else { txn = { write: false, index: 0, frame: outHead < out.length ? out[outHead] : null }; }
       },
       write(byte) { txn.bytes.push(byte); return true; },
       read() {

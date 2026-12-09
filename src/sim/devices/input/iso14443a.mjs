@@ -2,7 +2,7 @@
  * [INPUT]: 依赖 ../define 的 flag、oneOf、text、inputs；读卡芯片模型传进来的 io（emit、mark）。
  * [OUTPUT]: 对外提供 ISO/IEC 14443 A 的共用件：PICC（命令字节）、CARDS（卡型的 ATQA/SAK 基值）、UID_PATTERN、CARD_INPUTS（present/uid/card 场景输入）、
  *           RFID_OUTPUTS（两颗芯片 rfid 发布事件带的输出：antenna、cardState、selects、halts，带给宿主的说明）、
- *           crcA、cascadeLevels、uidBytes、bcc、位时间与帧形状（BIT_US、frameShape、fdtUs、answerBits、rxFrameBits）、MIFARE（命令码与 ACK/NAK）、classicMemory、authUid、sectorOf、trailerOf，
+ *           crcA、cascadeLevels、uidBytes、bcc、位时间与帧形状（BIT_US、frameShape、fdtUs、answerBits、answerBitCount、rxFrameBits、rxFrameBitCount）、MIFARE（命令码与 ACK/NAK）、classicMemory、authUid、sectorOf、trailerOf，
  *           以及 iso14443aCard（场内一张卡的 14443-3 状态机与 MIFARE Classic 存储、认证、块读写）。
  * [POS]: sim/devices/input 里两颗读卡芯片（mfrc522 的寄存器级 SPI、pn532 的命令级 I2C）共用的射频侧：卡只有一份实现，芯片模型只管自己的主机接口与 PCD 时序。
  *        依据 ISO/IEC 14443-3（6.1 位时间、6.2.1.1 帧延迟、6.3 帧、6.4 状态机、6.5 防冲突与 SELECT、附录 B CRC_A）与 NXP AN10833（表 4/5 的 ATQA/SAK）：
@@ -34,20 +34,25 @@ const FDT_CLOCKS = { one: 9 * 128 + 84, zero: 9 * 128 + 20 };
 
 export const PICC = Object.freeze({ reqa: 0x26, wupa: 0x52, ct: 0x88, sel: Object.freeze([0x93, 0x95, 0x97]), hlta: 0x50 });
 
-/** ISO/IEC 14443-3 附录 B 的 CRC_A（多项式 x^16 + x^12 + x^5 + 1，LSB 先行）；返回 [低字节, 高字节]，即线上顺序。 */
-export function crcA(bytes, preset = 0x6363, len = bytes.length) {
+function crcA16(bytes, preset = 0x6363, len = bytes.length) {
   let crc = preset;
   for (let i = 0; i < len; i++) {
     let b = (bytes[i] ^ crc) & 0xff;
     b = (b ^ (b << 4)) & 0xff;
     crc = ((crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4)) & 0xffff;
   }
+  return crc;
+}
+
+/** ISO/IEC 14443-3 附录 B 的 CRC_A（多项式 x^16 + x^12 + x^5 + 1，LSB 先行）；返回 [低字节, 高字节]，即线上顺序。 */
+export function crcA(bytes, preset = 0x6363, len = bytes.length) {
+  const crc = crcA16(bytes, preset, len);
   return [crc & 0xff, crc >> 8];
 }
 const crcOk = (bytes) => {
   const n = bytes.length;
-  const [lo, hi] = crcA(bytes, 0x6363, n - 2);
-  return bytes[n - 2] === lo && bytes[n - 1] === hi;
+  const crc = crcA16(bytes, 0x6363, n - 2);
+  return bytes[n - 2] === (crc & 0xff) && bytes[n - 1] === (crc >> 8);
 };
 
 export const CARDS = Object.freeze({
@@ -127,8 +132,15 @@ export const answerBits = (answer) => {
   }
   return out;
 };
+/** 卡应答的数据位数（与 answerBits(answer).length 相同，但零分配）。 */
+export const answerBitCount = (answer) => {
+  const total = answer.bytes.length * 8 - (answer.from || 0);
+  const limit = answer.bits === undefined || answer.bits > total ? total : answer.bits;
+  return limit > 0 ? limit : 0;
+};
 /** 卡应答帧的线上位数：起始位 + 数据位（每满 8 位一个校验位）+ 结束位。 */
-export const rxFrameBits = (stream) => 1 + stream.length + Math.floor(stream.length / 8) + 1;
+export const rxFrameBitCount = (bitCount) => 1 + bitCount + (bitCount >> 3) + 1;
+export const rxFrameBits = (stream) => 1 + stream.length + (stream.length >> 3) + 1;
 
 /* ---------------- MIFARE Classic 存储与访问条件（MF1S50yyX/V1 Rev. 3.2 第 8.6、8.7 节） ---------------- */
 export const MIFARE = Object.freeze({ authA: 0x60, authB: 0x61, read: 0x30, write: 0xa0, ack: 0x0a, nak: 0x04 });
@@ -142,20 +154,26 @@ const groupOf = (block) => {
   const index = (block - 128) & 15;
   return index === 15 ? 3 : Math.floor(index / 5);
 };
+const keyMask = (who) => (who === 'AB' ? 3 : who === 'A' ? 1 : who === 'B' ? 2 : 0);
 /* 表 8：数据块的读、写，按 C1C2C3 三位数（000 → 0 … 111 → 7） */
-const DATA_ACCESS = ['AB AB', 'AB -', 'AB -', 'B B', 'AB B', 'B -', 'AB B', '- -'].map((row) => { const [read, write] = row.split(' '); return { read, write }; });
-/* 表 7：尾块的密钥 A 写、访问位读、访问位写、密钥 B 读、密钥 B 写，按 C1C2C3；KEY_B_READABLE 是表 7 脚注 1 的三行 */
-const TRAILER_ACCESS = ['A A - A A', 'A A A A A', '- A - A -', 'B AB B - B', 'B AB - - B', '- AB B - -', '- AB - - -', '- AB - - -'].map((row) => {
-  const [keyAWrite, accessRead, accessWrite, keyBRead, keyBWrite] = row.split(' ');
-  return { keyAWrite, accessRead, accessWrite, keyBRead, keyBWrite };
-});
-const KEY_B_READABLE = new Set([0b000, 0b010, 0b001]);
-const allows = (who, key) => who !== '-' && who.includes(key);
-/* 图 10：字节 6 = ¬C2 | ¬C1（高、低半字节），字节 7 = C1 | ¬C3，字节 8 = C3 | C2；返回每组（0..3）的 C1C2C3，反码不符为 null */
-function accessConditions(b6, b7, b8) {
+const DATA_READ_MASK = Uint8Array.from(['AB', 'AB', 'AB', 'B', 'AB', 'B', 'AB', '-'], keyMask);
+const DATA_WRITE_MASK = Uint8Array.from(['AB', '-', '-', 'B', 'B', '-', 'B', '-'], keyMask);
+/* 表 7：尾块的密钥 A 写、访问位读、访问位写、密钥 B 读、密钥 B 写，按 C1C2C3；KEY_B_READABLE_MASK 是表 7 脚注 1 的三行 */
+const TRAILER_KEY_A_WRITE = Uint8Array.from(['A', 'A', '-', 'B', 'B', '-', '-', '-'], keyMask);
+const TRAILER_ACC_READ = Uint8Array.from(['A', 'A', 'A', 'AB', 'AB', 'AB', 'AB', 'AB'], keyMask);
+const TRAILER_ACC_WRITE = Uint8Array.from(['-', 'A', '-', 'B', '-', 'B', '-', '-'], keyMask);
+const TRAILER_KEY_B_READ = Uint8Array.from(['A', 'A', 'A', '-', '-', '-', '-', '-'], keyMask);
+const TRAILER_KEY_B_WRITE = Uint8Array.from(['A', 'A', '-', 'B', 'B', '-', '-', '-'], keyMask);
+const KEY_B_READABLE_MASK = (1 << 0b000) | (1 << 0b010) | (1 << 0b001);
+/* 图 10：字节 6 = ¬C2 | ¬C1（高、低半字节），字节 7 = C1 | ¬C3，字节 8 = C3 | C2；返回打包的 4×3 位 C1C2C3，反码不符为 -1 */
+function accessConditionsPacked(b6, b7, b8) {
   const c1 = b7 >> 4; const c2 = b8 & 0x0f; const c3 = b8 >> 4;
-  if ((~b6 & 0x0f) !== c1 || ((~b6 >> 4) & 0x0f) !== c2 || (~b7 & 0x0f) !== c3) return null;
-  return [0, 1, 2, 3].map((g) => (((c1 >> g) & 1) << 2) | (((c2 >> g) & 1) << 1) | ((c3 >> g) & 1));
+  if ((~b6 & 0x0f) !== c1 || ((~b6 >> 4) & 0x0f) !== c2 || (~b7 & 0x0f) !== c3) return -1;
+  const g0 = ((c1 & 1) << 2) | ((c2 & 1) << 1) | (c3 & 1);
+  const g1 = (((c1 >> 1) & 1) << 2) | (((c2 >> 1) & 1) << 1) | ((c3 >> 1) & 1);
+  const g2 = (((c1 >> 2) & 1) << 2) | (((c2 >> 2) & 1) << 1) | ((c3 >> 2) & 1);
+  const g3 = (((c1 >> 3) & 1) << 2) | (((c2 >> 3) & 1) << 1) | ((c3 >> 3) & 1);
+  return g0 | (g1 << 3) | (g2 << 6) | (g3 << 9);
 }
 /** 出厂（运输配置）的 MIFARE Classic 存储；不是 Classic 的卡返回 null。 */
 export function classicMemory(cardType, uid) {
@@ -181,11 +199,20 @@ export function iso14443aCard(io, params, onUnmodeled) {
   const card = { present: params.present, uid: params.uid, card: params.card };
   let piccState = 'off'; let fromHalt = false; let level = 0;
   let requests = 0; let selects = 0; let halts = 0; let auths = 0; let blockReads = 0; let blockWrites = 0;
-  /* MIFARE Classic：存储（随卡）、认证状态 {sector, key, refused}、等第二步数据的 WRITE 块号、锁死的扇区 */
-  let memory = classicMemory(card.card, uidBytes(card.uid));
+  /* MIFARE Classic：存储（随卡）、认证状态 {sector, keyBit, refused}、等第二步数据的 WRITE 块号、锁死的扇区 */
+  let cachedUid = uidBytes(card.uid);
+  let cachedLevels = cascadeLevels(cachedUid);
+  let cachedLevelBcc = cachedLevels.map((lv) => [...lv, bcc(lv)]);
+  let cachedAuthUid = authUid(cachedUid);
+  let memory = classicMemory(card.card, cachedUid);
   let auth = null; let writeBlock = null; const blocked = new Set();
 
-  const levelBytes = () => cascadeLevels(uidBytes(card.uid));
+  const refreshUidCache = () => {
+    cachedUid = uidBytes(card.uid);
+    cachedLevels = cascadeLevels(cachedUid);
+    cachedLevelBcc = cachedLevels.map((lv) => [...lv, bcc(lv)]);
+    cachedAuthUid = authUid(cachedUid);
+  };
   const sleepBack = () => { piccState = fromHalt ? 'halt' : 'idle'; level = 0; auth = null; writeBlock = null; };
 
   /* 场与卡：场开 + 卡在场 = 卡上电进入 IDLE；任一条件消失卡掉电 */
@@ -196,37 +223,54 @@ export function iso14443aCard(io, params, onUnmodeled) {
   }
 
   /* ---------- MIFARE Classic：访问判定、读、写 ---------- */
-  const blockCount = () => (memory ? memory.length / 16 : 0);
-  const conditions = (sector) => { const at = trailerOf(sector) * 16; return accessConditions(memory[at + 6], memory[at + 7], memory[at + 8]); };
+  const blockCount = () => (memory ? memory.length >> 4 : 0);
+  const conditions = (sector) => { const at = trailerOf(sector) * 16; return accessConditionsPacked(memory[at + 6], memory[at + 7], memory[at + 8]); };
   const ack = (code) => ({ bytes: [code], from: 0, bits: 4 });
-  const withCrc = (data) => ({ bytes: [...data, ...crcA(data)], from: 0 });
-  /* 认证过的扇区内、该密钥没被拒绝时返回该扇区的访问条件，否则 null */
+  /* 认证过的扇区内、该密钥没被拒绝时返回打包的访问条件（>=0），否则 -1 */
   function permitted(block) {
-    if (!auth || auth.refused || block >= blockCount() || sectorOf(block) !== auth.sector || blocked.has(auth.sector)) return null;
+    if (!auth || auth.refused || block >= blockCount() || sectorOf(block) !== auth.sector || blocked.has(auth.sector)) return -1;
     return conditions(auth.sector);
   }
   function readBlock(block) {
-    const c = permitted(block);
-    if (!c) return ack(MIFARE.nak);
+    const packed = permitted(block);
+    if (packed < 0) return ack(MIFARE.nak);
+    const g = groupOf(block);
+    const keyBit = auth.keyBit;
     const at = block * 16;
-    const data = [...memory.slice(at, at + 16)];
-    if (groupOf(block) === 3) {
-      const t = TRAILER_ACCESS[c[3]];
-      if (!allows(t.accessRead, auth.key)) return ack(MIFARE.nak);
-      data.fill(0, 0, 6); // 密钥 A 永远读回 0
-      if (!allows(t.keyBRead, auth.key)) data.fill(0, 10, 16);
-    } else if (!allows(DATA_ACCESS[c[groupOf(block)]].read, auth.key)) return ack(MIFARE.nak);
+    if (g === 3) {
+      const c3 = (packed >> 9) & 7;
+      if (!(TRAILER_ACC_READ[c3] & keyBit)) return ack(MIFARE.nak);
+      const out = new Array(18);
+      out[0] = 0; out[1] = 0; out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; // 密钥 A 永远读回 0
+      out[6] = memory[at + 6]; out[7] = memory[at + 7]; out[8] = memory[at + 8]; out[9] = memory[at + 9];
+      if (TRAILER_KEY_B_READ[c3] & keyBit) {
+        for (let i = 10; i < 16; i++) out[i] = memory[at + i];
+      } else {
+        out[10] = 0; out[11] = 0; out[12] = 0; out[13] = 0; out[14] = 0; out[15] = 0;
+      }
+      const crc = crcA16(out, 0x6363, 16);
+      out[16] = crc & 0xff; out[17] = crc >> 8;
+      blockReads++;
+      return { bytes: out, from: 0 };
+    }
+    if (!(DATA_READ_MASK[(packed >> (g * 3)) & 7] & keyBit)) return ack(MIFARE.nak);
+    const out = new Array(18);
+    for (let i = 0; i < 16; i++) out[i] = memory[at + i];
+    const crc = crcA16(out, 0x6363, 16);
+    out[16] = crc & 0xff; out[17] = crc >> 8;
     blockReads++;
-    return withCrc(data);
+    return { bytes: out, from: 0 };
   }
   /* WRITE 第一步：块可写（厂商块永远只读；尾块只要有一部分可写）回 ACK 并等 16 字节 */
   function writeRequest(block) {
-    const c = permitted(block);
-    if (!c || block === 0) return ack(MIFARE.nak);
-    if (groupOf(block) === 3) {
-      const t = TRAILER_ACCESS[c[3]];
-      if (![t.keyAWrite, t.accessWrite, t.keyBWrite].some((who) => allows(who, auth.key))) return ack(MIFARE.nak);
-    } else if (!allows(DATA_ACCESS[c[groupOf(block)]].write, auth.key)) return ack(MIFARE.nak);
+    const packed = permitted(block);
+    if (packed < 0 || block === 0) return ack(MIFARE.nak);
+    const g = groupOf(block);
+    const keyBit = auth.keyBit;
+    if (g === 3) {
+      const c3 = (packed >> 9) & 7;
+      if (!((TRAILER_KEY_A_WRITE[c3] | TRAILER_ACC_WRITE[c3] | TRAILER_KEY_B_WRITE[c3]) & keyBit)) return ack(MIFARE.nak);
+    } else if (!(DATA_WRITE_MASK[(packed >> (g * 3)) & 7] & keyBit)) return ack(MIFARE.nak);
     writeBlock = block;
     return ack(MIFARE.ack);
   }
@@ -235,11 +279,12 @@ export function iso14443aCard(io, params, onUnmodeled) {
     const block = writeBlock; writeBlock = null;
     const at = block * 16;
     if (groupOf(block) === 3) {
-      const t = TRAILER_ACCESS[conditions(auth.sector)[3]];
-      if (allows(t.keyAWrite, auth.key)) memory.set(data.slice(0, 6), at);
-      if (allows(t.accessWrite, auth.key)) memory.set(data.slice(6, 10), at + 6);
-      if (allows(t.keyBWrite, auth.key)) memory.set(data.slice(10, 16), at + 10);
-      if (!conditions(auth.sector)) { blocked.add(auth.sector); io.emit('sector-blocked', { sector: auth.sector }); }
+      const c3 = (conditions(auth.sector) >> 9) & 7;
+      const keyBit = auth.keyBit;
+      if (TRAILER_KEY_A_WRITE[c3] & keyBit) { for (let i = 0; i < 6; i++) memory[at + i] = data[i]; }
+      if (TRAILER_ACC_WRITE[c3] & keyBit) { for (let i = 6; i < 10; i++) memory[at + i] = data[i]; }
+      if (TRAILER_KEY_B_WRITE[c3] & keyBit) { for (let i = 10; i < 16; i++) memory[at + i] = data[i]; }
+      if (conditions(auth.sector) < 0) { blocked.add(auth.sector); io.emit('sector-blocked', { sector: auth.sector }); }
     } else memory.set(data, at);
     blockWrites++;
     io.emit('block-write', { block, data: [...data] }); io.mark();
@@ -260,15 +305,21 @@ export function iso14443aCard(io, params, onUnmodeled) {
   /** 认证第二步：读卡芯片用 key 与 uid 算出 {nR}{aR}；对上了卡回 {aT} 并进入认证状态（返回 true），否则不应答、回 IDLE / HALT。 */
   function authResponse(keyType, block, key, uid) {
     const sector = sectorOf(block);
-    const at = trailerOf(sector) * 16 + (keyType === MIFARE.authA ? 0 : 10);
-    const stored = [...memory.slice(at, at + 6)];
-    const expectUid = authUid(uidBytes(card.uid));
-    const keyName = keyType === MIFARE.authA ? 'A' : 'B';
-    const ok = key.length === 6 && key.every((b, i) => b === stored[i]) && uid.length === 4 && uid.every((b, i) => b === expectUid[i]);
+    const isA = keyType === MIFARE.authA;
+    const at = trailerOf(sector) * 16 + (isA ? 0 : 10);
+    const keyName = isA ? 'A' : 'B';
+    let ok = key.length === 6 && uid.length === 4;
+    if (ok) {
+      for (let i = 0; i < 6; i++) if (key[i] !== memory[at + i]) { ok = false; break; }
+    }
+    if (ok) {
+      for (let i = 0; i < 4; i++) if (uid[i] !== cachedAuthUid[i]) { ok = false; break; }
+    }
     io.emit('auth', { block, key: keyName, ok });
     if (!ok) { sleepBack(); io.mark(); return false; }
-    const c = conditions(sector);
-    auth = { sector, key: keyName, refused: keyName === 'B' && Boolean(c) && KEY_B_READABLE.has(c[3]) };
+    const packed = conditions(sector);
+    const refused = !isA && packed >= 0 && ((KEY_B_READABLE_MASK >> ((packed >> 9) & 7)) & 1) !== 0;
+    auth = { sector, key: keyName, keyBit: isA ? 1 : 2, refused };
     writeBlock = null; auths++; io.mark();
     return true;
   }
@@ -289,11 +340,11 @@ export function iso14443aCard(io, params, onUnmodeled) {
   function answer(bytes, lastBits, { crypto = false } = {}) {
     const shortFrame = bytes.length === 1 && lastBits === 7;
     if (shortFrame && (bytes[0] === PICC.reqa || bytes[0] === PICC.wupa)) {
-      const wakes = bytes[0] === PICC.wupa ? ['idle', 'halt'] : ['idle'];
+      const wakes = bytes[0] === PICC.wupa ? (piccState === 'idle' || piccState === 'halt') : piccState === 'idle';
       requests++;
-      if (!wakes.includes(piccState)) { if (piccState === 'ready' || piccState === 'active') sleepBack(); return null; }
+      if (!wakes) { if (piccState === 'ready' || piccState === 'active') sleepBack(); return null; }
       fromHalt = piccState === 'halt'; piccState = 'ready'; level = 0;
-      const uidSize = levelBytes().length - 1;
+      const uidSize = cachedLevels.length - 1;
       return { bytes: [CARDS[card.card].atqa | (uidSize << 6), 0x00], from: 0 };
     }
     if (piccState === 'idle' || piccState === 'halt' || piccState === 'off') return null;
@@ -311,17 +362,20 @@ export function iso14443aCard(io, params, onUnmodeled) {
       return null;
     }
     // READY：本级的防冲突或 SELECT
-    const levels = levelBytes();
     if (bytes[0] !== PICC.sel[level] || bytes.length < 2) { sleepBack(); return null; }
     const nvb = bytes[1];
     const knownBits = ((nvb >> 4) - 2) * 8 + (nvb & 0x07);
-    const cl = [...levels[level], bcc(levels[level])];
+    const cl = cachedLevelBcc[level];
     if (nvb === 0x70) {
-      if (lastBits || bytes.length !== 9 || !crcOk(bytes) || cl.some((b, i) => b !== bytes[2 + i])) { sleepBack(); return null; }
-      const last = level === levels.length - 1;
+      if (lastBits || bytes.length !== 9 || !crcOk(bytes)) { sleepBack(); return null; }
+      for (let i = 0; i < 5; i++) if (cl[i] !== bytes[2 + i]) { sleepBack(); return null; }
+      const last = level === cachedLevels.length - 1;
       const sak = last ? CARDS[card.card].sak : 0x04;
       if (last) { piccState = 'active'; selects++; io.emit('select', { uid: card.uid, sak }); io.mark(); } else level++;
-      return { bytes: [sak, ...crcA([sak])], from: 0 };
+      const sakBuf = [sak, 0, 0];
+      const crc = crcA16(sakBuf, 0x6363, 1);
+      sakBuf[1] = crc & 0xff; sakBuf[2] = crc >> 8;
+      return { bytes: sakBuf, from: 0 };
     }
     if (knownBits < 0 || knownBits >= 40 || (nvb & 0x07) !== lastBits || bytes.length !== 2 + Math.ceil(knownBits / 8)) { sleepBack(); return null; }
     // 已知位逐位比对；不符的卡保持 READY 不应答（14443-3 6.5.3.2）
@@ -339,7 +393,8 @@ export function iso14443aCard(io, params, onUnmodeled) {
     for (const key of changed) card[key] = args[key];
     if (changed.some((key) => key !== 'present')) {
       if (piccState !== 'off') piccState = 'off';
-      memory = classicMemory(card.card, uidBytes(card.uid)); blocked.clear(); auth = null; writeBlock = null;
+      refreshUidCache();
+      memory = classicMemory(card.card, cachedUid); blocked.clear(); auth = null; writeBlock = null;
     }
     return changed;
   }
