@@ -31,36 +31,42 @@ export const buffer = {
       if (io.has(`oe${n}`) && !used.includes(n)) throw fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (buffer): oe${n} is wired but channel ${n} has no a${n}/y${n}`, { exit: EXIT.USAGE });
     }
     let on = true; let edges = 0;
-    const enabled = (n) => (io.has(`oe${n}`) ? io.level(`oe${n}`) === active : true);
-    const output = (n) => (on && enabled(n) ? io.level(`a${n}`) : null);
-    const outs = new Map(used.map((n) => [n, null]));
-    const update = (n, us) => {
-      const y = output(n);
-      if (y === outs.get(n)) return;
-      outs.set(n, y);
+    const items = used.map((n) => {
+      const oePin = `oe${n}`;
+      return { n, aPin: `a${n}`, yPin: `y${n}`, oePin, hasOe: io.has(oePin), out: null };
+    });
+    const enabled = (ch) => (ch.hasOe ? io.level(ch.oePin) === active : true);
+    const update = (ch, us) => {
+      const y = on && (ch.hasOe ? io.level(ch.oePin) === active : true) ? io.level(ch.aPin) : null;
+      if (y === ch.out) return;
+      ch.out = y;
       edges++;
-      io.drive(`y${n}`, y, us);
+      io.drive(ch.yPin, y, us);
       io.mark();
     };
-    for (const n of used) {
-      io.onPin(`a${n}`, (_level, us) => update(n, us));
-      if (io.has(`oe${n}`)) io.onPin(`oe${n}`, (_level, us) => update(n, us));
-      update(n, io.nowUs());
+    for (let i = 0; i < items.length; i++) {
+      const ch = items[i];
+      const onEdge = (_level, us) => update(ch, us);
+      io.onPin(ch.aPin, onEdge);
+      if (ch.hasOe) io.onPin(ch.oePin, onEdge);
+      update(ch, io.nowUs());
     }
     let published = null;
-    const channels = () => used.map((n) => ({ channel: n, enabled: on && enabled(n), a: io.level(`a${n}`), y: outs.get(n) }));
+    const channels = () => items.map((ch) => ({ channel: ch.n, enabled: on && enabled(ch), a: io.level(ch.aPin), y: ch.out }));
     return {
       state: () => ({ channels: channels(), edges }),
       publish() {
-        const now = channels().map((c) => `${c.enabled ? 1 : 0}${c.y ?? 'z'}`).join(',');
+        const chs = channels();
+        const now = chs.map((c) => `${c.enabled ? 1 : 0}${c.y ?? 'z'}`).join(',');
         if (now === published) return null;
         published = now;
-        return { kind: 'outputs', data: { channels: channels() } };
+        return { kind: 'outputs', data: { channels: chs } };
       },
       power: (power) => {
         on = power;
-        if (!power) { for (const n of used) outs.set(n, null); return; }
-        for (const n of used) update(n, io.nowUs());
+        if (!power) { for (let i = 0; i < items.length; i++) items[i].out = null; return; }
+        const now = io.nowUs();
+        for (let i = 0; i < items.length; i++) update(items[i], now);
       },
     };
   },

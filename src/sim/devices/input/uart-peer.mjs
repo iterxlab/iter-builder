@@ -31,30 +31,53 @@ export function peerBytes(args) {
  * uart-peer 与透传模组的“空中”一侧共用这一份，state() 的形状因此相同。
  */
 export function byteLog() {
-  let rx = []; let count = 0; let truncated = false; let lines = []; let partial = []; let unpublished = [];
-  const utf8 = (bytes) => Buffer.from(bytes).toString('utf8');
+  const rxBuf = Buffer.allocUnsafe(KEEP_BYTES);
+  let rxPos = 0; let rxFull = false;
+  let count = 0; let truncated = false;
+  let lines = [];
+  let partialBuf = Buffer.allocUnsafe(256); let partialLen = 0;
+  let unpublished = [];
   return {
-    /* 保留区超过上限两倍时一次裁到上限，摊还 O(1) */
     push(byte) {
       count++;
-      rx.push(byte);
-      if (rx.length > 2 * KEEP_BYTES) { rx = rx.slice(-KEEP_BYTES); truncated = true; }
+      rxBuf[rxPos++] = byte;
+      if (rxPos === KEEP_BYTES) { rxPos = 0; rxFull = true; }
       unpublished.push(byte);
       if (byte === 0x0a) {
-        lines.push(utf8(partial).replace(/\r$/, ''));
+        const end = partialLen > 0 && partialBuf[partialLen - 1] === 0x0d ? partialLen - 1 : partialLen;
+        lines.push(partialBuf.toString('utf8', 0, end));
         if (lines.length > 2 * KEEP_LINES) { lines = lines.slice(-KEEP_LINES); truncated = true; }
-        partial = [];
-      } else partial.push(byte);
+        partialLen = 0;
+      } else {
+        if (partialLen === partialBuf.length) {
+          const grown = Buffer.allocUnsafe(partialBuf.length * 2);
+          partialBuf.copy(grown, 0, 0, partialLen);
+          partialBuf = grown;
+        }
+        partialBuf[partialLen++] = byte;
+      }
     },
     get count() { return count; },
     /* 当前批次（发布用），取走后清空 */
-    take() { const chunk = Buffer.from(unpublished); unpublished = []; return chunk; },
+    take() { const chunk = Buffer.from(unpublished); unpublished.length = 0; return chunk; },
     get pending() { return unpublished.length > 0; },
-    dropPartial() { partial = []; unpublished = []; },
+    dropPartial() { partialLen = 0; unpublished.length = 0; },
     view() {
-      const kept = rx.slice(-KEEP_BYTES);
-      return { hex: Buffer.from(kept).toString('hex'), text: utf8(kept), lines: lines.slice(-KEEP_LINES), partial: utf8(partial),
-        truncated: truncated || count > KEEP_BYTES || lines.length > KEEP_LINES };
+      let kept;
+      if (!rxFull) kept = rxBuf.subarray(0, rxPos);
+      else if (rxPos === 0) kept = rxBuf;
+      else {
+        kept = Buffer.allocUnsafe(KEEP_BYTES);
+        rxBuf.copy(kept, 0, rxPos, KEEP_BYTES);
+        rxBuf.copy(kept, KEEP_BYTES - rxPos, 0, rxPos);
+      }
+      return {
+        hex: kept.toString('hex'),
+        text: kept.toString('utf8'),
+        lines: lines.length > KEEP_LINES ? lines.slice(-KEEP_LINES) : lines.slice(),
+        partial: partialBuf.toString('utf8', 0, partialLen),
+        truncated: truncated || count > KEEP_BYTES || lines.length > KEEP_LINES,
+      };
     },
   };
 }

@@ -62,12 +62,15 @@ function parseLine(body) {
     if (cc === 43 || cc === 94 || cc === 42 || cc === 36 || cc === 35) { // + ^ * $ #
       /* 扩展命令：名字到 '=' / '?' / ';' 为止；参数到不在引号内的 ';' 为止 */
       let j = i + 1;
+      let hasLower = false;
       while (j < len) {
         const ch = body.charCodeAt(j);
         if (ch >= 128 || !EXT_CHAR[ch]) break;
+        if (ch >= 97 && ch <= 122) hasLower = true;
         j++;
       }
-      const name = body.slice(i, j).toUpperCase();
+      const rawName = body.slice(i, j);
+      const name = hasLower ? rawName.toUpperCase() : rawName;
       /* 只有前缀没有名字：不合语法 */
       if (name.length === 1) { cmds.push({ name: null, op: '', args: '', raw: body.slice(i) }); break; }
       let op = ''; let args = '';
@@ -121,7 +124,9 @@ function parseLine(body) {
  */
 export function atCommandLine(o) {
   const settings = { echo: o.echo ?? true, verbose: o.verbose ?? true, s3: CR, s4: LF, s5: 0x08 };
-  let line = []; let last = null; let sawA = false; let busy = false; let raw = null; let justEnded = false;
+  const echoFn = o.echo ?? o.write;
+  const lineBuf = Buffer.allocUnsafe(1025);
+  let lineLen = 0; let last = null; let sawA = false; let busy = false; let raw = null; let justEnded = false;
   /* 命令行的应答在终止序列结束前留在 held 里 */
   let holding = false; let held = [];
   const send = (b) => {
@@ -140,11 +145,11 @@ export function atCommandLine(o) {
   };
   const release = () => { if (!holding) return; holding = false; const out = held; held = []; if (out.length) o.write(out); };
   const answer = (body) => { holding = true; run(body); if (o.whenQuiet) o.whenQuiet(release); else release(); };
-  const crlf = () => String.fromCharCode(settings.s3, settings.s4);
-  const info = (text) => (settings.verbose ? `${crlf()}${text}${crlf()}` : `${text}${crlf()}`);
+  const crlf = () => (settings.s3 === CR && settings.s4 === LF ? '\r\n' : String.fromCharCode(settings.s3, settings.s4));
+  const info = (text) => { const eol = crlf(); return settings.verbose ? `${eol}${text}${eol}` : `${text}${eol}`; };
   const finalText = (result) => {
     const text = typeof result === 'string' ? result : result.text;
-    if (settings.verbose) return `${crlf()}${text}${crlf()}`;
+    if (settings.verbose) { const eol = crlf(); return `${eol}${text}${eol}`; }
     const code = typeof result === 'string' ? RESULT_CODES[text] : result.code;
     /* 没有数字形式的结果码（+CME ERROR 等）在 V0 下仍是文本（3GPP TS 27.007 §9.1） */
     return code === undefined ? `${text}${crlf()}` : `${code}${String.fromCharCode(settings.s3)}`;
@@ -165,6 +170,7 @@ export function atCommandLine(o) {
   };
 
   function run(body) {
+    if (body.length === 0) { sendStr(finalText('OK')); return; }
     const cmds = parseLine(body);
     let out = '';
     for (let n = 0; n < cmds.length; n++) {
@@ -187,34 +193,37 @@ export function atCommandLine(o) {
   function receive(byte) {
     /* 主机按 CR LF 结束命令行（TinyGSM 的 AT_NL）：紧跟 S3 的 LF 属于上一行的结束符，不进下一行，也不进 '>' 之后的正文 */
     const afterS3 = justEnded; justEnded = false;
-    if (afterS3 && byte === settings.s4) { if (settings.echo) (o.echo ?? o.write)([byte]); return; }
+    if (afterS3 && byte === settings.s4) { if (settings.echo) echoFn([byte]); return; }
     if (raw) { if (raw(byte) === false) raw = null; return; }
     /* 异步命令执行中收到的字节不进命令行；设备可以如实回应（ESP8266 AT 的 busy p...），缺省忽略 */
     if (busy) { o.onBusy?.(byte); return; }
-    if (settings.echo) (o.echo ?? o.write)([byte]);
+    if (settings.echo) echoFn([byte]);
     /* A/：重复上一行，不需要 S3（V.250 §5.2.4） */
-    if (line.length === 0 && (byte === 0x41 || byte === 0x61)) { sawA = true; line.push(byte); return; }
-    if (sawA && line.length === 1 && byte === 0x2f) {
-      line = []; sawA = false;
+    if (lineLen === 0 && (byte === 0x41 || byte === 0x61)) { sawA = true; lineBuf[lineLen++] = byte; return; }
+    if (sawA && lineLen === 1 && byte === 0x2f) {
+      lineLen = 0; sawA = false;
       if (last !== null) answer(last);
       return;
     }
     sawA = false;
-    if (byte === settings.s5) { line.pop(); return; }
+    if (byte === settings.s5) { if (lineLen > 0) lineLen--; return; }
     if (byte === settings.s3) {
       justEnded = true;
-      const text = Buffer.from(line).toString('latin1'); line.length = 0;
+      const len = lineLen; lineLen = 0;
       /* 行首的 "AT" 之前的字符是噪声（V.250 §5.2.1：DCE 一直在找 "AT"） */
-      const at = text.search(/at/i);
+      let at = -1;
+      for (let i = 0; i + 1 < len; i++) {
+        if ((lineBuf[i] | 0x20) === 0x61 && (lineBuf[i + 1] | 0x20) === 0x74) { at = i; break; }
+      }
       if (at < 0) return;
-      const body = text.slice(at + 2);
-      o.onLine?.(text.slice(at));
+      const body = lineBuf.toString('latin1', at + 2, len);
+      if (o.onLine) o.onLine(lineBuf.toString('latin1', at, len));
       last = body;
       answer(body);
       return;
     }
-    line.push(byte);
-    if (line.length > 1024) line.length = 0;
+    lineBuf[lineLen++] = byte;
+    if (lineLen > 1024) lineLen = 0;
   }
   return api;
 }
