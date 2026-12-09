@@ -163,13 +163,32 @@ function loadModule(files) {
 export async function espEmuModule(ctx) { return loadModule(await ensureEspEmu(ctx)); }
 
 /* 一个模拟器实例：构造与每个方法调用期间日志归这次运行（log 是这次运行的 ctx.log）；方法取自创建时的原型，调用方式与原来相同 */
+function wrapEmuMethod(fn, emu, sink) {
+  return function (a, b, c) {
+    const outer = logSink;
+    logSink = sink;
+    try {
+      const n = arguments.length;
+      if (n === 0) return fn.call(emu);
+      if (n === 1) return fn.call(emu, a);
+      if (n === 2) return fn.call(emu, a, b);
+      if (n === 3) return fn.call(emu, a, b, c);
+      return fn.apply(emu, arguments);
+    } finally {
+      logSink = outer;
+    }
+  };
+}
+
 function emulatorFor(mod, chip, log) {
   const sink = runLog(log);
-  const within = (fn) => (...args) => { const outer = logSink; logSink = sink; try { return fn(...args); } finally { logSink = outer; } };
-  const emu = within(() => new mod.WasmEmulator(chip))();
+  const outer = logSink;
+  logSink = sink;
+  let emu;
+  try { emu = new mod.WasmEmulator(chip); } finally { logSink = outer; }
   const proto = mod.WasmEmulator.prototype;
   for (const name of Object.getOwnPropertyNames(proto)) {
-    if (name !== 'constructor' && typeof proto[name] === 'function') emu[name] = within(proto[name].bind(emu));
+    if (name !== 'constructor' && typeof proto[name] === 'function') emu[name] = wrapEmuMethod(proto[name], emu, sink);
   }
   return emu;
 }

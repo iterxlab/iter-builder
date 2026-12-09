@@ -162,9 +162,11 @@ export function bindUartTx(mcu, uart, link) {
     if (uart.enabled && link.txQueued() < depth()) mcu.dma.setDREQ(uart.dreq.tx); else mcu.dma.clearDREQ(uart.dreq.tx);
   };
   link.onTxStart = dreq;
+  const oneByte = [0];
   uart.onByte = (b) => {
     if (link.txQueued() >= depth()) return;
-    link.send([b], frameUs());
+    oneByte[0] = b;
+    link.send(oneByte, frameUs());
     dreq();
   };
   const rxFlags = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(uart), 'flags').get;

@@ -49,6 +49,7 @@ function joined(runs) {
 }
 
 const publicRun = (run, devices = run.devices) => {
+  if (run.cover === undefined && run.open === undefined) return { ...run, devices };
   const out = {};
   for (const k in run) {
     if (k !== 'open' && k !== 'cover') out[k] = run[k];
@@ -107,7 +108,7 @@ export class TextScreens {
     let s = this.surfaces.get(key);
     if (!s) {
       const n = [...this.surfaces.values()].filter((x) => x.library === library).length + 1;
-      s = { id: `${library}#${n}`, library, devices: [], buffered: false, drawn: [], shown: [], open: null };
+      s = { id: `${library}#${n}`, library, devices: [], buffered: false, drawn: [], shown: [], shownText: null, open: null };
       this.surfaces.set(key, s);
     }
     return s;
@@ -129,6 +130,7 @@ export class TextScreens {
     const same = run && !g.dir && !run.dir && run.y === g.y && run.height === g.height && run.scale[0] === g.scale[0] && run.scale[1] === g.scale[1] && run.anchor === g.anchor && run.color === g.color && run.x + run.width === g.x;
     if (same) {
       run.text += g.text; run.width += g.width;
+      if (!s.buffered) s.shownText = null;
       this.overdraw(s, run);
       return;
     }
@@ -150,7 +152,7 @@ export class TextScreens {
     const s = this.surface(key, library);
     this.close(s);
     s.drawn = [];
-    if (!s.buffered) s.shown = s.drawn;
+    if (!s.buffered) { s.shown = s.drawn; s.shownText = null; }
     this.emit('text-clear', { surface: s.id, library: s.library, devices: s.devices });
   }
 
@@ -183,7 +185,7 @@ export class TextScreens {
       if (!covered(rx0, rx1, ry0, inkY1, run.cover)) drawn[write++] = run;
     }
     drawn.length = write;
-    if (!s.buffered) s.shown = drawn;
+    if (!s.buffered) { s.shown = drawn; s.shownText = null; }
   }
 
   flush(key, library) {
@@ -191,21 +193,23 @@ export class TextScreens {
     s.buffered = true;
     this.close(s);
     s.shown = s.drawn.map((r) => ({ ...r }));
-    this.emit('text-shown', { surface: s.id, library: s.library, devices: s.devices, runs: s.shown.map((r) => publicRun(r)), text: joined(s.shown) });
+    const text = joined(s.shown);
+    s.shownText = text;
+    this.emit('text-shown', { surface: s.id, library: s.library, devices: s.devices, runs: s.shown.map((r) => publicRun(r)), text });
   }
 
   /* 仿真结束：还开着的段落定并发出 */
   finish() { for (const s of this.surfaces.values()) this.close(s); }
 
   /* MCU 重启：屏随 MCU 掉电，绘图面内容作废；对象（键）与编号保留，历史保留 */
-  reset() { for (const s of this.surfaces.values()) { s.open = null; s.drawn = []; s.shown = []; } }
+  reset() { for (const s of this.surfaces.values()) { s.open = null; s.drawn = []; s.shown = []; s.shownText = null; } }
 
   place(s, fields) {
     const run = { ...fields, surface: s.id, library: s.library, devices: s.devices, us: Math.round(this.nowUs()) };
     this.draws++;
     this.overdraw(s, run);
     s.drawn.push(run);
-    if (!s.buffered) s.shown = s.drawn;
+    if (!s.buffered) { s.shown = s.drawn; s.shownText = null; }
     return run;
   }
 
@@ -227,7 +231,7 @@ export class TextScreens {
     }
     if (write !== drawn.length) {
       drawn.length = write;
-      if (!s.buffered) s.shown = drawn;
+      if (!s.buffered) { s.shown = drawn; s.shownText = null; }
     }
   }
 
@@ -248,20 +252,33 @@ export class TextScreens {
 
   /** 可断言的视图：selector 为 null 是 MCU 上的全部文字，否则只看归属含该设备的绘图面。 */
   view(selector = null) {
-    const surfaces = [...this.surfaces.values()].filter((s) => selector === null || s.devices.includes(selector));
-    const shown = surfaces.flatMap((s) => s.shown.map((r) => publicRun(r, s.devices)));
+    const surfaceViews = [];
+    const shown = [];
+    let combinedText = '';
+    for (const s of this.surfaces.values()) {
+      if (selector !== null && !s.devices.includes(selector)) continue;
+      const sShown = new Array(s.shown.length);
+      for (let i = 0; i < s.shown.length; i++) {
+        const pr = publicRun(s.shown[i], s.devices);
+        sShown[i] = pr;
+        shown.push(pr);
+      }
+      const sDrawn = s.drawn === s.shown ? sShown : s.drawn.map((r) => publicRun(r, s.devices));
+      const sText = s.shownText ?? (s.shownText = joined(s.shown));
+      if (sText) combinedText = combinedText ? `${combinedText}\n${sText}` : sText;
+      surfaceViews.push({
+        surface: s.id, library: s.library, devices: s.devices, buffered: s.buffered,
+        drawn: sDrawn, shown: sShown, text: sText,
+      });
+    }
     const recent = [];
     for (let i = this.recentHead; i < this.recent.length; i++) {
       const r = this.recent[i];
       if (selector === null || r.devices.includes(selector)) recent.push(r);
     }
     return {
-      surfaces: surfaces.map((s) => ({
-        surface: s.id, library: s.library, devices: s.devices, buffered: s.buffered,
-        drawn: s.drawn.map((r) => publicRun(r, s.devices)), shown: s.shown.map((r) => publicRun(r, s.devices)), text: joined(s.shown),
-      })),
-      /* 每块面各自按阅读顺序拼接，面与面之间换行（不同屏的坐标不能混排） */
-      shown, text: surfaces.map((s) => joined(s.shown)).filter(Boolean).join('\n'),
+      surfaces: surfaceViews,
+      shown, text: combinedText,
       recent,
       draws: this.draws,
     };

@@ -26,13 +26,13 @@ export class I2sHub {
     const count = Math.floor(bytes.length / step);
     const samples = new Array(count);
     if (bits === 16) {
-      for (let i = 0, o = 0; i < count; i++, o += 2) samples[i] = bytes.readInt16LE(o);
+      for (let i = 0, o = 0; i < count; i++, o += 2) samples[i] = ((bytes[o] | (bytes[o + 1] << 8)) << 16) >> 16;
     } else if (bits === 32) {
-      for (let i = 0, o = 0; i < count; i++, o += 4) samples[i] = bytes.readInt32LE(o) >> 16;
+      for (let i = 0, o = 0; i < count; i++, o += 4) samples[i] = ((bytes[o + 2] | (bytes[o + 3] << 8)) << 16) >> 16;
     } else if (bits === 24) {
-      for (let i = 0, o = 0; i < count; i++, o += 3) samples[i] = bytes.readIntLE(o, 3) >> 8;
+      for (let i = 0, o = 0; i < count; i++, o += 3) samples[i] = ((bytes[o + 1] | (bytes[o + 2] << 8)) << 16) >> 16;
     } else if (bits === 8) {
-      for (let i = 0; i < count; i++) samples[i] = bytes.readInt8(i) << 8;
+      for (let i = 0; i < count; i++) samples[i] = (bytes[i] << 24) >> 16;
     } else {
       const fn = toSample16[bits];
       for (let i = 0, o = 0; i < count; i++, o += step) samples[i] = fn(bytes, o);
@@ -52,13 +52,22 @@ export class I2sHub {
     const stride = channels * step;
     let off = slot * step;
     if (bits === 16) {
-      for (let i = 0; i < len; i++, off += stride) out.writeInt16LE(samples[i], off);
+      for (let i = 0; i < len; i++, off += stride) {
+        const v = samples[i];
+        out[off] = v & 0xff; out[off + 1] = (v >> 8) & 0xff;
+      }
     } else if (bits === 32) {
-      for (let i = 0; i < len; i++, off += stride) out.writeInt32LE(samples[i] << 16, off);
+      for (let i = 0; i < len; i++, off += stride) {
+        const v = samples[i];
+        out[off + 2] = v & 0xff; out[off + 3] = (v >> 8) & 0xff;
+      }
     } else if (bits === 24) {
-      for (let i = 0; i < len; i++, off += stride) out.writeIntLE(samples[i] << 8, off, 3);
+      for (let i = 0; i < len; i++, off += stride) {
+        const v = samples[i];
+        out[off + 1] = v & 0xff; out[off + 2] = (v >> 8) & 0xff;
+      }
     } else if (bits === 8) {
-      for (let i = 0; i < len; i++, off += stride) out.writeInt8(samples[i] >> 8, off);
+      for (let i = 0; i < len; i++, off += stride) out[off] = (samples[i] >> 8) & 0xff;
     } else {
       const fn = fromSample16[bits];
       for (let i = 0; i < len; i++, off += stride) fn(out, off, samples[i]);
