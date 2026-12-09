@@ -37,11 +37,37 @@ const END = [0xff, 0xff, 0xff];
 const CODE = { invalid: 0x00, ok: 0x01, component: 0x02, page: 0x03, baud: 0x11, variable: 0x1a, operation: 0x1b, params: 0x1e, escape: 0x20 };
 /* TJC baud 页列出的设备波特率 */
 const BAUDS = [2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 256000, 512000, 921600];
+const BAUDS_SET = new Set(BAUDS);
 /* 文档里有、但模型不画像素或没有对应事实的指令：计 unmodeled，不当成“无效指令” */
 const UNMODELED = new Set(['cls', 'fill', 'line', 'draw', 'cir', 'cirs', 'xstr', 'xpic', 'pic', 'picq', 'add', 'addt', 'cle', 'covx', 'cov', 'wept', 'rept', 'wepo', 'repo', 'doevents', 'strlen', 'btlen', 'substr', 'spstr', 'touch_j', 'randset', 'beep', 'play', 'twfile', 'delfile', 'refile', 'findfile', 'rdfile', 'newfile', 'newdir', 'deldir', 'redir', 'findir', 'udelete', 'crcrest', 'crcputs', 'crcputh', 'crcputu', 'setlayer', 'move', 'movepanel', 'gmov', 'gvid', 'gpic', 'code_c', 'tsw_all', 'cfgpio', 'ucopy', 'lock', 'unlock', 'zstr']);
 const SYSTEM = { sys0: 0, sys1: 0, sys2: 0, dim: 100, dims: 100, thup: 0, sendxy: 0, ussp: 0, thsp: 0, usup: 0, wup: 255, volume: 100 };
 const INT32 = (v) => v | 0;
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const DIGITS_RE = /^\d+$/;
+const INT_RE = /^-?\d+$/;
+const TOKEN_RE = /-?\d+|[A-Za-z_][A-Za-z0-9_.[\]]*/y;
+const ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_.[\]]*)\s*(\+\+|--|\+=|-=|=)\s*(.*)$/s;
+const ASSIGN_TEST_RE = /^[A-Za-z_][A-Za-z0-9_.[\]]*\s*(=|\+=|-=|\+\+|--)/;
+const CMD_PREFIX_RE = /^(page|get|click|vis|tsw|ref|sendme|printh|prints)\b/;
+const HEX_PAIRS_RE = /^([0-9a-fA-F]{2})+$/;
+
+function bytesToLatin1(bytes) {
+  const n = bytes.length;
+  if (n === 0) return '';
+  if (n <= 64) {
+    let s = '';
+    for (let i = 0; i < n; i++) s += String.fromCharCode(bytes[i]);
+    return s;
+  }
+  return Buffer.from(bytes).toString('latin1');
+}
+
+function latin1Bytes(str) {
+  const n = str.length;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = str.charCodeAt(i) & 0xff;
+  return out;
+}
 
 /** 工程数据：pages: [{name, init?: [指令], components: [{name, id?, attrs?: {txt?, val?, …}, global?, sendPress?, sendRelease?, press?: [指令], release?: [指令]}]}] */
 export function hmiProjectProblem(pages) {
@@ -117,8 +143,25 @@ export const serialHmi = {
     };
     const touches = [];
     const pageByName = new Map(project.map((p, i) => [p.name, i]));
-    /* 每页控件的当前属性；全局控件跨页保留 */
-    const fresh = (p) => Object.fromEntries((project[p].components ?? []).map((c, j) => [c.name, { id: c.id ?? j + 1, def: c, attrs: { vis: 1, tsw: 1, ...structuredClone(c.attrs ?? {}) } }]));
+    const pageIdMaps = project.map((p) => {
+      const m = new Map();
+      const list = p.components;
+      if (list) for (let j = 0; j < list.length; j++) m.set(list[j].id ?? j + 1, list[j].name);
+      return m;
+    });
+    let pubRev = 1; let lastPubRev = 0;
+    /* 每页控件的当前属性；全局控件跨页保留（attrs 经 hmiProjectProblem 校验只含原始字符串/整数，无需 structuredClone） */
+    const fresh = (p) => {
+      const out = {};
+      const list = project[p].components;
+      if (list) {
+        for (let j = 0; j < list.length; j++) {
+          const c = list[j];
+          out[c.name] = { id: c.id ?? j + 1, def: c, attrs: { vis: 1, tsw: 1, ...c.attrs } };
+        }
+      }
+      return out;
+    };
     let comps = project.map((_, p) => fresh(p));
     const gap = (reason, extra = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...extra }); io.mark(); };
     const timers = new Set();
@@ -130,15 +173,12 @@ export const serialHmi = {
       ffs = byte === 0xff ? ffs + 1 : 0;
       if (ffs < 3) return;
       rx.length -= 3;
-      const line = Buffer.from(rx).toString('latin1'); rx.length = 0; ffs = 0;
+      const line = bytesToLatin1(rx); rx.length = 0; ffs = 0;
       onInstruction(line);
     }, later);
     const send = (bytes) => wire([...bytes, ...END]);
 
     /* ---------------- 名字与表达式 ---------------- */
-    const DIGITS_RE = /^\d+$/;
-    const INT_RE = /^-?\d+$/;
-    const TOKEN_RE = /-?\d+|[A-Za-z_][A-Za-z0-9_.[\]]*/y;
     const pageIndex = (token) => {
       if (DIGITS_RE.test(token)) { const n = Number(token); return n < project.length ? n : -1; }
       return pageByName.get(token) ?? -1;
@@ -150,7 +190,7 @@ export const serialHmi = {
         if (name === 'dp') return { kind: 'number', get: () => page, set: (v) => loadPage(v) };
         if (name === 'bkcmd') return { kind: 'number', get: () => bkcmd, set: (v) => { if (v < 0 || v > 3) return CODE.operation; bkcmd = v; return null; } };
         if (name === 'sleep') return { kind: 'number', get: () => sleeping, set: (v) => { sleeping = v ? 1 : 0; io.emit('sleep', { sleeping }); return null; } };
-        if (name === 'baud' || name === 'bauds') return { kind: 'number', get: () => baud, set: (v) => { if (!BAUDS.includes(v)) return CODE.baud; later(0, () => wire.whenQuiet(() => { wire.setBaud(v); io.mark(); })); baud = v; return null; } };
+        if (name === 'baud' || name === 'bauds') return { kind: 'number', get: () => baud, set: (v) => { if (!BAUDS_SET.has(v)) return CODE.baud; later(0, () => wire.whenQuiet(() => { wire.setBaud(v); io.mark(); })); baud = v; return null; } };
         if (name in system) return { kind: 'number', get: () => system[name], set: (v) => { if ((name === 'dim' || name === 'dims') && (v < 0 || v > 100)) v = Math.max(0, Math.min(100, v)); system[name] = INT32(v); if (name === 'dims') system.dim = system.dims; return null; } };
         return { error: CODE.variable };
       }
@@ -163,7 +203,7 @@ export const serialHmi = {
       const attr = rest[1];
       if (!(attr in c.attrs)) return { error: CODE.variable };
       const kind = typeof c.attrs[attr] === 'string' ? 'text' : 'number';
-      return { kind, get: () => c.attrs[attr], set: (v) => { c.attrs[attr] = kind === 'number' ? INT32(v) : v; io.mark(); return null; }, where: { page: p, component: rest[0], attr } };
+      return { kind, get: () => c.attrs[attr], set: (v) => { c.attrs[attr] = kind === 'number' ? INT32(v) : v; if (p === page) pubRev++; io.mark(); return null; }, where: { page: p, component: rest[0], attr } };
     };
     /* 字面量：文字 "…"（\" \\ \r 转义）或整数；引用；返回 {kind, value} | {error} */
     const tokenize = (expr) => {
@@ -215,7 +255,7 @@ export const serialHmi = {
     /* ---------------- 指令 ---------------- */
     /* 结果：null 成功；数字 返回码；'unmodeled'（已计）；'silent' 成功但没有“指令成功”这回事（不会发生在这里） */
     const assign = (line) => {
-      const m = /^([A-Za-z_][A-Za-z0-9_.[\]]*)\s*(\+\+|--|\+=|-=|=)\s*(.*)$/s.exec(line);
+      const m = ASSIGN_RE.exec(line);
       if (!m) return CODE.invalid;
       const [, name, op, rhs] = m;
       const target = ref(name);
@@ -235,18 +275,20 @@ export const serialHmi = {
     };
     const args = (rest) => rest.split(',').map((s) => s.trim());
     const compOnPage = (token) => {
-      const list = Object.entries(comps[page]);
-      const hit = /^\d+$/.test(token) ? list.find(([, c]) => c.id === Number(token)) : list.find(([n]) => n === token);
-      return hit ? { name: hit[0], ...hit[1] } : null;
+      const pageComps = comps[page];
+      const name = DIGITS_RE.test(token) ? pageIdMaps[page].get(Number(token)) : token;
+      const c = name !== undefined ? pageComps[name] : undefined;
+      return c ? { name, id: c.id, def: c.def, attrs: c.attrs } : null;
     };
     const runEvent = (lines, from) => { for (const l of lines ?? []) { const r = execute(l, from); if (typeof r === 'number' && r !== CODE.ok) send([r]); } };
     const loadPage = (p) => {
       if (!Number.isInteger(p) || p < 0 || p >= project.length) return CODE.page;
-      const globals = comps;
-      comps = project.map((_, i) => (i === p ? fresh(i) : globals[i]));
+      const prev = comps[p];
+      const next = fresh(p);
       /* 全局控件的值跨页保留 */
-      for (const [name, c] of Object.entries(globals[p])) if (c.def.global) comps[p][name] = c;
-      page = p; io.emit('page', { page, name: project[p].name }); io.mark();
+      for (const name in prev) if (prev[name].def.global) next[name] = prev[name];
+      comps[p] = next;
+      page = p; pubRev++; io.emit('page', { page, name: project[p].name }); io.mark();
       later(0, () => runEvent(project[p].init, 'init'));
       return null;
     };
@@ -258,7 +300,7 @@ export const serialHmi = {
     };
     const printBytes = (rest) => {
       const hex = rest.replace(/\s+/g, '');
-      if (!/^([0-9a-fA-F]{2})+$/.test(hex)) return CODE.params;
+      if (!HEX_PAIRS_RE.test(hex)) return CODE.params;
       wire([...Buffer.from(hex, 'hex')]);
       return null;
     };
@@ -268,15 +310,25 @@ export const serialHmi = {
       const sp = text.indexOf(' ');
       const name = sp < 0 ? text : text.slice(0, sp); const rest = sp < 0 ? '' : text.slice(sp + 1);
       if (sleeping && from === 'serial' && text.replace(/\s/g, '') !== 'sleep=0') { gap('which serial instructions a sleeping screen executes is not documented', { instruction: text }); return 'unmodeled'; }
-      if (/^[A-Za-z_][A-Za-z0-9_.[\]]*\s*(=|\+=|-=|\+\+|--)/.test(text) && !/^(page|get|click|vis|tsw|ref|sendme|printh|prints)\b/.test(text)) return assign(text);
+      if (ASSIGN_TEST_RE.test(text) && !CMD_PREFIX_RE.test(text)) return assign(text);
       switch (name) {
         case 'page': { if (!rest.trim()) return CODE.params; const p = pageIndex(rest.trim()); return p < 0 ? CODE.page : loadPage(p); }
-        case 'sendme': send([0x66, page]); return null;
+        case 'sendme': wire([0x66, page, 0xff, 0xff, 0xff]); return null;
         case 'get': {
           const r = ref(rest.trim());
           if (r.error !== undefined) return r.error;
-          if (r.kind === 'text') send([0x70, ...Buffer.from(r.get(), 'latin1')]);
-          else { const b = Buffer.alloc(4); b.writeInt32LE(r.get()); send([0x71, ...b]); }
+          if (r.kind === 'text') {
+            const s = r.get();
+            const n = s.length;
+            const out = new Array(n + 4);
+            out[0] = 0x70;
+            for (let i = 0; i < n; i++) out[i + 1] = s.charCodeAt(i) & 0xff;
+            out[n + 1] = 0xff; out[n + 2] = 0xff; out[n + 3] = 0xff;
+            wire(out);
+          } else {
+            const v = r.get();
+            wire([0x71, v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff, 0xff, 0xff, 0xff]);
+          }
           return null;
         }
         case 'click': {
@@ -290,9 +342,16 @@ export const serialHmi = {
           const a = args(rest); if (a.length !== 2) return CODE.params;
           if (a[1] !== '0' && a[1] !== '1') return CODE.params;
           /* NIS：255 = 本页全部控件 */
-          const names = a[0] === '255' ? Object.keys(comps[page]) : [compOnPage(a[0])?.name];
-          if (!names[0]) return CODE.component;
-          for (const n of names) comps[page][n].attrs[name] = Number(a[1]);
+          const val = Number(a[1]);
+          if (a[0] === '255') {
+            const pageComps = comps[page];
+            for (const n in pageComps) pageComps[n].attrs[name] = val;
+          } else {
+            const hit = compOnPage(a[0]);
+            if (!hit) return CODE.component;
+            hit.attrs[name] = val;
+          }
+          pubRev++;
           io.mark();
           return null;
         }
@@ -302,7 +361,13 @@ export const serialHmi = {
         case 'prints': {
           const [attr, n] = args(rest); const r = ref(attr ?? '');
           if (r.error !== undefined) return r.error;
-          if (r.kind === 'text') wire([...Buffer.from(r.get(), 'latin1')]); else { const b = Buffer.alloc(4); b.writeInt32LE(r.get()); wire([...b.subarray(0, Number(n) || 4)]); }
+          if (r.kind === 'text') wire(latin1Bytes(r.get()));
+          else {
+            const v = r.get();
+            const count = Number(n) || 4;
+            const out = [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+            wire(count < 4 ? out.slice(0, count) : out);
+          }
           return null;
         }
         default: break;
@@ -345,23 +410,48 @@ export const serialHmi = {
       return out;
     };
     const pubState = () => ({ page, pageName: project[page].name, attributes: pageAttributes(page) });
-    const state = () => ({
-      model: io.params.model, baud, bkcmd, sleep: sleeping, page, pageName: project[page].name,
-      attributes: pageAttributes(page),
-      pages: Object.fromEntries(project.map((p, i) => [p.name, Object.fromEntries(Object.entries(comps[i]).filter(([, c]) => i === page || c.def.global).map(([n, c]) => [n, Object.fromEntries(Object.entries(c.attrs).map(([k, v]) => [k, typeof v === 'string' ? show(v) : v]))]))])),
-      system: { ...system }, log: readLog(), touches: touches.map((t) => ({ ...t })), commands, unmodeled,
-    });
+    const rawPublish = publisher(OUTPUTS, pubState);
+    const state = () => {
+      const pagesOut = {};
+      for (let i = 0; i < project.length; i++) {
+        const src = comps[i];
+        const pOut = {};
+        const isCurrent = i === page;
+        for (const n in src) {
+          const c = src[n];
+          if (!isCurrent && !c.def.global) continue;
+          const attrs = c.attrs;
+          const copy = {};
+          for (const k in attrs) {
+            const v = attrs[k];
+            copy[k] = typeof v === 'string' ? show(v) : v;
+          }
+          pOut[n] = copy;
+        }
+        pagesOut[project[i].name] = pOut;
+      }
+      return {
+        model: io.params.model, baud, bkcmd, sleep: sleeping, page, pageName: project[page].name,
+        attributes: pageAttributes(page),
+        pages: pagesOut,
+        system: { ...system }, log: readLog(), touches: touches.map((t) => ({ ...t })), commands, unmodeled,
+      };
+    };
     return {
       state,
-      publish: publisher(OUTPUTS, pubState),
+      publish() {
+        if (pubRev === lastPubRev) return null;
+        lastPubRev = pubRev;
+        return rawPublish();
+      },
       power: (on) => { for (const cancel of [...timers]) cancel(); wire.cancel(); if (on) later(0, boot); },
       actions: {
         touch({ component, event = 'tap', value }) {
           const entry = comps[page][component];
           const record = { component, event, page, us: Math.round(io.nowUs()) };
           if (!entry || !entry.attrs.vis || !entry.attrs.tsw) { record.ignored = !entry ? 'not on the current page' : 'hidden or touch disabled'; touches.push(record); io.emit('touch', record); io.mark(); return; }
-          const c = { name: component, ...entry };
-          if (value !== undefined && 'val' in entry.attrs) { entry.attrs.val = INT32(value); }
+          const c = { name: component, id: entry.id, def: entry.def, attrs: entry.attrs };
+          if (value !== undefined && 'val' in entry.attrs) { entry.attrs.val = INT32(value); pubRev++; }
           touches.push(record); io.emit('touch', record);
           if (event !== 'release') touchEvent(c, 'press', true);
           if (event !== 'press') touchEvent(c, 'release', true);

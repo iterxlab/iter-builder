@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 core/errors 的 fail、EXIT；../define 的 chipsByParam、int、noArgs、oneOf、orModel、text、flag、inputs、observe、observeInputs、publishes、publisher；
- *          ../input/uart-peer 的 byteLog、peerBytes、serialEvent。
+ * [INPUT]: 依赖 core/errors 的 fail、EXIT；../define 的 chipsByParam、int、noArgs、oneOf、orModel、text、observe、publishes；
+ *          ../input/uart-peer 的 byteLog、peerBytes、serialEvent；../reply 的 replyPort。
  * [OUTPUT]: 对外提供 uartBridge（串口透传模组：经典蓝牙 SPP、BLE 透传、433/LoRa 数传、Zigbee 透传、串口转以太网）设备定义与 BRIDGE_MODELS。
  * [POS]: sim/devices/uart 的透传模组：数据模式下 MCU 发的字节原样到“空中”一侧（场景可观测，state.air 与 serial 事件），场景注入的空中字节
  *        （动作 send，参数与 uart-peer 同一编码：text / hex / bytes / data）原样回到 MCU；配置态按各型号手册应答 AT 或十六进制命令。
@@ -27,14 +27,41 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { fail, EXIT } from '../../../core/errors.mjs';
-import { chipsByParam, int, noArgs, oneOf, orModel, text, observe, publishes, publisher } from '../define.mjs';
+import { chipsByParam, int, noArgs, oneOf, orModel, text, observe, publishes } from '../define.mjs';
 import { byteLog, peerBytes, serialEvent } from '../input/uart-peer.mjs';
 import { replyPort } from '../reply.mjs';
 
 const HC12_BAUDS = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
+const HC12_BAUDS_SET = new Set(HC12_BAUDS);
 const HC06_BAUDS = { 1: 1200, 2: 2400, 3: 4800, 4: 9600, 5: 19200, 6: 38400, 7: 57600, 8: 115200 };
 const SPED_BAUDS = [1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200];
 const HC12_DBM = { 1: -1, 2: 2, 3: 5, 4: 8, 5: 11, 6: 14, 7: 17, 8: 20 };
+const HC05_AT_RE = /^AT(\+[A-Z]+)?(\?|=)?(.*)$/;
+const HC05_QUOTE_RE = /^"|"$/g;
+const HC06_PIN_RE = /^AT\+PIN\d{4}$/;
+const HC06_BAUD_RE = /^AT\+BAUD([1-8])$/;
+const HC12_B_RE = /^AT\+B(\d+)$/;
+const HC12_C_RE = /^AT\+C(\d{3})$/;
+const HC12_FU_RE = /^AT\+FU([1-4])$/;
+const HC12_P_RE = /^AT\+P([1-8])$/;
+const TRAIL_CRLF_RE = /[\r\n]+$/;
+
+function latin1Bytes(str) {
+  const n = str.length;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = str.charCodeAt(i) & 0xff;
+  return out;
+}
+
+function bytesToLatin1(bytes, len = bytes.length) {
+  if (len === 0) return '';
+  if (len <= 64) {
+    let s = '';
+    for (let i = 0; i < len; i++) s += String.fromCharCode(bytes[i]);
+    return s;
+  }
+  return Buffer.from(len === bytes.length ? bytes : bytes.slice(0, len)).toString('latin1');
+}
 
 export const BRIDGE_MODELS = {
   hc05: { chips: ['HC-05'], baud: 9600, link: 'connection', pins: ['key', 'state'], source: 'HC-05 AT Command Set（HC-03/05 命令表）；iTead HC-05 datasheet：KEY 高上电进 AT 模式 38400' },
@@ -80,15 +107,21 @@ export const uartBridge = {
     ...OUTPUTS,
   ],
   create(io) {
-    const m = BRIDGE_MODELS[io.params.model];
+    const model = io.params.model;
+    const isHc05 = model === 'hc05';
+    const isHc06 = model === 'hc06';
+    const isHc12 = model === 'hc12';
+    const isEbyte = model === 'e32' || model === 'e49';
+    const m = BRIDGE_MODELS[model];
+    const hasStatePin = m.pins.includes('state') && io.has('state');
     const stray = Object.keys(io.pins).filter((k) => !['tx', 'rx', ...m.pins].includes(k));
-    if (stray.length) throw invalid(`device "${io.id}" (uart-bridge ${io.params.model}): pin ${stray.join(', ')} does not exist on this module`, `pins: tx, rx${m.pins.length ? `, ${m.pins.join(', ')}` : ''}`);
+    if (stray.length) throw invalid(`device "${io.id}" (uart-bridge ${model}): pin ${stray.join(', ')} does not exist on this module`, `pins: tx, rx${m.pins.length ? `, ${m.pins.join(', ')}` : ''}`);
     const link = io.params.link ?? m.link;
     const air = byteLog();
     /* 掉电保存的设置 */
     const saved = {
       baud: io.params.baud ?? m.baud,
-      name: io.params.name ?? (io.params.model === 'hc05' ? 'HC-05' : io.params.model === 'hc06' ? 'linvor' : null),
+      name: io.params.name ?? (isHc05 ? 'HC-05' : isHc06 ? 'linvor' : null),
       pswd: '1234', role: 0, uartStop: 0, uartParity: 0,
       hc12: { channel: 1, fu: 3, power: 8 },
       ebyte: m.params ? [...m.params] : null,
@@ -96,7 +129,13 @@ export const uartBridge = {
     let ebyteVolatile = null;
     let mode = 'data'; let connected = link === 'broadcast'; let airReceived = 0; let dropped = 0; let unmodeled = 0;
     let atBuffer = []; let atTimer = null; let settle = null; let pendingBaud = null; let wireBaud = saved.baud;
-    const commands = [];
+    const CMD_CAP = 200;
+    const cmdRing = new Array(CMD_CAP); let cmdHead = 0; let cmdLen = 0;
+    const readCommands = () => {
+      const out = new Array(cmdLen);
+      for (let i = 0; i < cmdLen; i++) out[i] = cmdRing[(cmdHead + i) % CMD_CAP];
+      return out;
+    };
     const timers = new Set();
     const later = (us, fn) => {
       const cancel = () => { stop(); timers.delete(cancel); };
@@ -109,17 +148,22 @@ export const uartBridge = {
     const wire = replyPort(io, saved.baud, (byte) => receive(byte), later);
     const setWireBaud = (rate) => { wireBaud = rate; wire.setBaud(rate); };
     /* 配置态的应答在命令收完、端口安静一个字符时间后开始（../reply.mjs）；then 在应答发完时执行 */
-    const reply = (text, then = null) => wire.afterSent([...Buffer.from(text, 'latin1')], then);
-    const stateLevel = () => { if (m.pins.includes('state') && io.has('state')) io.drive('state', connected && mode === 'data' ? 1 : 0); };
-    const setMode = (next) => { mode = next; atBuffer = []; atTimer?.(); atTimer = null; stateLevel(); io.mark(); io.emit('mode', { mode }); };
-    const record = (line) => { commands.push(line); if (commands.length > 200) commands.shift(); io.emit('command', { line }); };
+    const reply = (text, then = null) => wire.afterSent(latin1Bytes(text), then);
+    const stateLevel = () => { if (hasStatePin) io.drive('state', connected && mode === 'data' ? 1 : 0); };
+    const setMode = (next) => { mode = next; atBuffer.length = 0; atTimer?.(); atTimer = null; stateLevel(); io.mark(); io.emit('mode', { mode }); };
+    const record = (line) => {
+      if (cmdLen < CMD_CAP) cmdRing[(cmdHead + cmdLen++) % CMD_CAP] = line;
+      else { cmdRing[cmdHead] = line; cmdHead = (cmdHead + 1) % CMD_CAP; }
+      io.emit('command', { line });
+    };
 
     /* ---------- HC-05：\r\n 结束的 AT 行 ---------- */
     const hc05 = (lineText) => {
       record(lineText);
       const ok = (info, then = null) => reply(`${info ? `${info}\r\n` : ''}OK\r\n`, then);
-      const [, cmd, op, arg] = /^AT(\+[A-Z]+)?(\?|=)?(.*)$/.exec(lineText) ?? [];
       if (lineText === 'AT') return ok();
+      const mAt = HC05_AT_RE.exec(lineText);
+      const cmd = mAt?.[1]; const op = mAt?.[2]; const arg = mAt?.[3];
       switch (`${cmd}${op ?? ''}`) {
         /* 重启时长手册没给：OK 发完即按 KEY 的电平重新进入 AT 或数据模式 */
         case '+RESET': ok(null, () => powerUp(false)); return;
@@ -127,9 +171,9 @@ export const uartBridge = {
         case '+NAME?': return ok(`+NAME:${saved.name}`);
         case '+NAME=': saved.name = arg; return ok();
         case '+ROLE?': return ok(`+ROLE:${saved.role}`);
-        case '+ROLE=': if (!['0', '1', '2'].includes(arg)) break; saved.role = Number(arg); return ok();
+        case '+ROLE=': if (arg !== '0' && arg !== '1' && arg !== '2') break; saved.role = Number(arg); return ok();
         case '+PSWD?': return ok(`+PSWD:${saved.pswd}`);
-        case '+PSWD=': saved.pswd = arg.replace(/^"|"$/g, ''); return ok();
+        case '+PSWD=': saved.pswd = arg.replace(HC05_QUOTE_RE, ''); return ok();
         case '+UART?': return ok(`+UART:${saved.baud},${saved.uartStop},${saved.uartParity}`);
         case '+UART=': {
           const [rate, stop = '0', parity = '0'] = arg.split(',');
@@ -148,8 +192,8 @@ export const uartBridge = {
       if (cmd === 'AT') return reply('OK');
       if (cmd === 'AT+VERSION') return reply('OKlinvorV1.8');
       if (cmd.startsWith('AT+NAME') && cmd.length > 7) { saved.name = cmd.slice(7); return reply('OKsetname'); }
-      if (/^AT\+PIN\d{4}$/.test(cmd)) { saved.pswd = cmd.slice(6); return reply('OKsetPIN'); }
-      const baud = /^AT\+BAUD([1-8])$/.exec(cmd);
+      if (HC06_PIN_RE.test(cmd)) { saved.pswd = cmd.slice(6); return reply('OKsetPIN'); }
+      const baud = HC06_BAUD_RE.exec(cmd);
       if (baud) {
         const rate = HC06_BAUDS[baud[1]]; saved.baud = rate;
         reply(`OK${rate}`, () => setWireBaud(rate));
@@ -161,13 +205,13 @@ export const uartBridge = {
       record(cmd);
       const s = saved.hc12;
       if (cmd === 'AT') return reply('OK\r\n');
-      const b = /^AT\+B(\d+)$/.exec(cmd);
-      if (b && HC12_BAUDS.includes(Number(b[1]))) { pendingBaud = Number(b[1]); return reply(`OK+B${b[1]}\r\n`); }
-      const c = /^AT\+C(\d{3})$/.exec(cmd);
+      const b = HC12_B_RE.exec(cmd);
+      if (b && HC12_BAUDS_SET.has(Number(b[1]))) { pendingBaud = Number(b[1]); return reply(`OK+B${b[1]}\r\n`); }
+      const c = HC12_C_RE.exec(cmd);
       if (c && Number(c[1]) >= 1 && Number(c[1]) <= 127) { s.channel = Number(c[1]); return reply(`OK+C${c[1]}\r\n`); }
-      const fu = /^AT\+FU([1-4])$/.exec(cmd);
+      const fu = HC12_FU_RE.exec(cmd);
       if (fu) { s.fu = Number(fu[1]); return reply(`OK+FU${fu[1]}\r\n`); }
-      const p = /^AT\+P([1-8])$/.exec(cmd);
+      const p = HC12_P_RE.exec(cmd);
       if (p) { s.power = Number(p[1]); return reply(`OK+P${p[1]}\r\n`); }
       const ch = String(s.channel).padStart(3, '0');
       const rp = `OK+RP:${HC12_DBM[s.power] >= 0 ? '+' : ''}${HC12_DBM[s.power]}dBm\r\n`;
@@ -189,7 +233,7 @@ export const uartBridge = {
       atTimer?.();
       atTimer = later(io.params.atGapMs * 1000, () => {
         atTimer = null;
-        const cmd = Buffer.from(atBuffer).toString('latin1').replace(/[\r\n]+$/, ''); atBuffer = [];
+        const cmd = bytesToLatin1(atBuffer).replace(TRAIL_CRLF_RE, ''); atBuffer.length = 0;
         if (cmd) run(cmd);
       });
     };
@@ -220,19 +264,25 @@ export const uartBridge = {
     function receive(byte) {
       if (settle) { dropped++; return; }
       if (mode === 'config') {
-        if (io.params.model === 'hc05') {
-          if (byte === 0x0a) { const text = Buffer.from(lineBuf).toString('latin1').replace(/\r$/, ''); lineBuf = []; hc05(text); return; }
-          lineBuf.push(byte); if (lineBuf.length > 256) lineBuf = [];
+        if (isHc05) {
+          if (byte === 0x0a) {
+            const len = lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
+            const text = bytesToLatin1(lineBuf, len);
+            lineBuf.length = 0;
+            hc05(text);
+            return;
+          }
+          lineBuf.push(byte); if (lineBuf.length > 256) lineBuf.length = 0;
           return;
         }
-        if (io.params.model === 'hc12') { gapCommand(byte, hc12); return; }
+        if (isHc12) { gapCommand(byte, hc12); return; }
         ebyte(byte);
         return;
       }
       if (mode === 'other') { dropped++; return; }
-      if (io.params.model === 'hc06' && !connected) { gapCommand(byte, hc06); return; }
+      if (isHc06 && !connected) { gapCommand(byte, hc06); return; }
       if (!connected) { dropped++; io.mark(); return; }
-      if (io.params.model !== 'transparent' && (io.params.model === 'e32' || io.params.model === 'e49') && ebyteFixed()) { gap('Ebyte fixed-point transmission (OPTION bit 7) is not modeled'); return; }
+      if (isEbyte && ebyteFixed()) { gap('Ebyte fixed-point transmission (OPTION bit 7) is not modeled'); return; }
       air.push(byte); io.mark();
     }
 
@@ -283,25 +333,27 @@ export const uartBridge = {
     if (m.config && io.has('m0') !== io.has('m1')) throw invalid(`device "${io.id}" (uart-bridge ${io.params.model}): wire both m0 and m1, or neither (both low = transparent)`);
     powerUp(true);
 
-    const pubState = () => ({ mode, connected, airSent: air.count, airReceived });
     const state = () => ({
-      model: io.params.model, link, baud: wireBaud, mode, connected, dropped, unmodeled,
+      model, link, baud: wireBaud, mode, connected, dropped, unmodeled,
       air: { ...air.view(), sent: air.count, received: airReceived },
       airSent: air.count, airReceived,
       settings: {
         name: saved.name, pswd: saved.pswd, role: saved.role, dataBaud: saved.baud,
-        ...(io.params.model === 'hc12' ? { channel: saved.hc12.channel, fu: saved.hc12.fu, power: saved.hc12.power } : {}),
+        ...(isHc12 ? { channel: saved.hc12.channel, fu: saved.hc12.fu, power: saved.hc12.power } : {}),
         ...(saved.ebyte ? { ebyte: Buffer.from(ebyteParams()).toString('hex') } : {}),
       },
-      commands: [...commands],
+      commands: readCommands(),
     });
-    const status = publisher(OUTPUTS, pubState);
+    let hasPub = false; let lastPubMode = ''; let lastPubConn = false; let lastPubSent = -1; let lastPubRecv = -1;
     return {
       state,
       /* 空中发出的字节合并发布（与 uart-peer 同一 serial 事件），bridge 事件发布模式与连接 */
       publish() {
         if (air.pending) io.emit('serial', serialEvent('rx', air.take()));
-        return status();
+        const airSent = air.count;
+        if (hasPub && mode === lastPubMode && connected === lastPubConn && airSent === lastPubSent && airReceived === lastPubRecv) return null;
+        hasPub = true; lastPubMode = mode; lastPubConn = connected; lastPubSent = airSent; lastPubRecv = airReceived;
+        return { kind: 'bridge', data: { mode, connected, airSent, airReceived } };
       },
       power: (on) => { if (on) powerUp(false); else { for (const cancel of [...timers]) cancel(); wire.cancel(); connected = false; air.dropPartial(); } },
       actions: {

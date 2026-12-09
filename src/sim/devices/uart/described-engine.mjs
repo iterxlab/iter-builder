@@ -373,6 +373,26 @@ function validateModbusRegisters(list, where, problems) {
   return out;
 }
 
+function indexModbusWords(entries) {
+  const byWord = new Map();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    for (let w = 0; w < entry.words; w++) {
+      byWord.set(entry.addr + w, { entry, wordIdx: w });
+    }
+  }
+  return byWord;
+}
+
+function indexWritableHolding(entries) {
+  const map = new Map();
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.writable && e.words === 1 && !map.has(e.addr)) map.set(e.addr, e);
+  }
+  return map;
+}
+
 function validateModbus(raw, where, problems) {
   if (raw === undefined || raw === null) return null;
   if (!isObject(raw)) { problems.push(`${where} must be an object`); return null; }
@@ -388,11 +408,16 @@ function validateModbus(raw, where, problems) {
   if (!Array.isArray(functions) || !functions.every((f) => isIntRange(f, 1, 127))) problems.push(`${where}.functions must be an array of Modbus function codes`);
   const checksumError = raw.checksumError ?? 'drop';
   if (!['drop', 'unmodeled'].includes(checksumError)) problems.push(`${where}.checksumError must be "drop" or "unmodeled"`);
+  const holding = validateModbusRegisters(raw.holding, `${where}.holding`, problems);
+  const input = validateModbusRegisters(raw.input, `${where}.input`, problems);
   return {
     address, acceptAny: [...acceptAny], acceptBroadcast: Boolean(raw.acceptBroadcast), functions: [...functions],
     checksumError,
-    holding: validateModbusRegisters(raw.holding, `${where}.holding`, problems),
-    input: validateModbusRegisters(raw.input, `${where}.input`, problems),
+    holding,
+    input,
+    holdingByWord: indexModbusWords(holding),
+    inputByWord: indexModbusWords(input),
+    writableHolding: indexWritableHolding(holding),
   };
 }
 
@@ -424,7 +449,7 @@ function validateCommands(list, frames, where, problems) {
       if (!isObject(e)) { problems.push(`${w}.effects[${ei}] must be an object`); continue; }
       if (e.reply !== undefined && !(e.reply in frames)) problems.push(`${w}.effects[${ei}].reply references unknown frame "${e.reply}"`);
     }
-    return { ...c, args, effects };
+    return { ...c, args, argList: Object.entries(args), effects };
   }).filter(Boolean);
 }
 
@@ -653,9 +678,19 @@ function buildFrameBytes(frameDef, ctx) {
     encodeFieldInto(out, resolveValue(field, ctx), field);
   }
   if (lengthOffset >= 0) {
-    const afterLen = out.length - (lengthOffset + lengthByteCount);
-    const enc = encodeField(afterLen + (lengthSpec.add ?? 0), { type: lengthSpec.type });
-    for (let j = 0; j < enc.length; j++) out[lengthOffset + j] = enc[j];
+    const lenVal = Math.round(out.length - (lengthOffset + lengthByteCount) + (lengthSpec.add ?? 0));
+    if (lengthSpec.type === 'u8') {
+      out[lengthOffset] = lenVal & 0xff;
+    } else if (lengthSpec.type === 'u16be') {
+      out[lengthOffset] = (lenVal >> 8) & 0xff;
+      out[lengthOffset + 1] = lenVal & 0xff;
+    } else if (lengthSpec.type === 'u16le') {
+      out[lengthOffset] = lenVal & 0xff;
+      out[lengthOffset + 1] = (lenVal >> 8) & 0xff;
+    } else {
+      const enc = encodeField(lenVal, { type: lengthSpec.type });
+      for (let j = 0; j < enc.length; j++) out[lengthOffset + j] = enc[j];
+    }
   }
   const tail = frameDef.tail;
   const cs = frameDef.checksum;
@@ -722,20 +757,27 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     periodicTimer = null;
   };
 
+  const derivedReadState = (k) => (k in s ? s[k] : evaluateDerived(k));
+  const derivedCtx = { q, p, args: {}, readState: derivedReadState };
   const evaluateDerived = (name) => {
     const def = spec.derived[name];
-    const ctx = { q, p, args: {}, readState: (k) => (k in s ? s[k] : evaluateDerived(k)) };
-    for (const rule of def.rules) {
-      if (checkCondition(rule.when, ctx)) return rule.value;
+    const rules = def.rules;
+    for (let i = 0; i < rules.length; i++) {
+      if (checkCondition(rules[i].when, derivedCtx)) return rules[i].value;
     }
     return def.default;
   };
   const readState = (name) => (name in s ? s[name] : name in spec.derived ? evaluateDerived(name) : undefined);
+  const sharedCtx = { q, p, args: {}, rxFrame: null, readState };
+  const modbusTmp = [];
+  const stateEntries = Object.entries(spec.states);
+  const profileStateDefaultEntries = Object.entries(profile.stateDefaults);
 
+  const cloneVal = (v) => (typeof v === 'object' && v !== null ? structuredClone(v) : v);
   const resetVolatile = () => {
     s = {};
-    for (const [k, def] of Object.entries(spec.states)) s[k] = structuredClone(def.default);
-    Object.assign(s, structuredClone(profile.stateDefaults));
+    for (let i = 0; i < stateEntries.length; i++) s[stateEntries[i][0]] = cloneVal(stateEntries[i][1].default);
+    for (let i = 0; i < profileStateDefaultEntries.length; i++) s[profileStateDefaultEntries[i][0]] = cloneVal(profileStateDefaultEntries[i][1]);
     if (modeOverride && modeOverride !== 'auto' && 'mode' in s) s.mode = modeOverride;
   };
 
@@ -779,25 +821,33 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     return true;
   };
 
+  const resolveLimit = (eff, key) => {
+    if (eff[`${key}Quantity`] !== undefined) return q[eff[`${key}Quantity`]];
+    if (eff[`${key}State`] !== undefined) return readState(eff[`${key}State`]);
+    return eff[key];
+  };
+  const sendFrame = (frameName, ctx, immediateReply) => {
+    const bytes = buildFrameBytes(profile.frames[frameName], ctx);
+    if (immediateReply) wire(bytes);
+    else wire.whenQuiet(() => wire(bytes));
+  };
+
   const executeCommand = (cmd, frame, rxSpec, immediateReply = false) => {
+    const argList = cmd.argList;
     const args = {};
-    for (const [name, a] of Object.entries(cmd.args ?? {})) {
-      const at = a.fromPayload ? (rxSpec?.payloadOffset ?? 0) + a.offset : a.offset;
-      args[name] = decodeField(frame, at, { type: a.type, scale: a.scale, offset: a.valueOffset, clamp: a.clamp });
+    if (argList && argList.length) {
+      const payloadOffset = rxSpec?.payloadOffset ?? 0;
+      for (let i = 0; i < argList.length; i++) {
+        const name = argList[i][0];
+        const a = argList[i][1];
+        const at = a.fromPayload ? payloadOffset + a.offset : a.offset;
+        args[name] = decodeField(frame, at, { type: a.type, scale: a.scale, offset: a.valueOffset, clamp: a.clamp });
+      }
     }
     const ctx = { q, p, args, rxFrame: frame, readState };
-    const resolveLimit = (eff, key) => {
-      if (eff[`${key}Quantity`] !== undefined) return q[eff[`${key}Quantity`]];
-      if (eff[`${key}State`] !== undefined) return readState(eff[`${key}State`]);
-      return eff[key];
-    };
-    const sendReply = (frameName) => {
-      const bytes = buildFrameBytes(profile.frames[frameName], ctx);
-      if (immediateReply) wire(bytes);
-      else wire.whenQuiet(() => wire(bytes));
-    };
-
-    for (const eff of cmd.effects ?? []) {
+    const effects = cmd.effects;
+    for (let i = 0; i < effects.length; i++) {
+      const eff = effects[i];
       if (eff.check) {
         const val = 'arg' in eff.check ? args[eff.check.arg] : 'state' in eff.check ? readState(eff.check.state) : q[eff.check.quantity];
         const lo = resolveLimit(eff.check, 'min');
@@ -835,11 +885,11 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
         continue;
       }
       if (eff.countRead) { reads++; continue; }
-      if (eff.reply) { sendReply(eff.reply); continue; }
+      if (eff.reply) { sendFrame(eff.reply, ctx, immediateReply); continue; }
     }
     if (cmd.reply) {
       reads++;
-      sendReply(cmd.reply);
+      sendFrame(cmd.reply, ctx, immediateReply);
     }
     io.mark();
   };
@@ -848,7 +898,11 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
   const handleFramed = (frame) => {
     const rxSpec = profile.rx;
     commands++;
-    const matched = profile.commands.find((c) => matchCommand(c, frame, rxSpec));
+    let matched = null;
+    const cmds = profile.commands;
+    for (let i = 0; i < cmds.length; i++) {
+      if (matchCommand(cmds[i], frame, rxSpec)) { matched = cmds[i]; break; }
+    }
     io.emit('command', { bytes: frame, handled: Boolean(matched) });
     if (!matched) {
       markUnmodeled('command not in the UART descriptor command table', { command: frame[rxSpec.cmdOffset], bytes: frame });
@@ -898,21 +952,6 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
   };
 
   /* ---------------- Modbus RTU 寄存器映射与应答 ---------------- */
-  const buildModbusWordMap = (entries) => {
-    const map = new Map();
-    const ctx = { q, p, args: {}, rxFrame: null, readState };
-    const tmp = [];
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      tmp.length = 0;
-      encodeFieldInto(tmp, resolveValue(entry, ctx), entry);
-      for (let w = 0; w < entry.words; w++) {
-        map.set(entry.addr + w, (tmp[w * 2] << 8) | tmp[w * 2 + 1]);
-      }
-    }
-    return map;
-  };
-
   const modbusReply = (addr, pdu) => {
     const out = new Array(pdu.length + 3);
     out[0] = addr;
@@ -938,7 +977,8 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
       if (mb.checksumError === 'unmodeled') markUnmodeled('Modbus CRC-16 mismatch', { bytes: frame });
       return;
     }
-    const [addr, fn] = frame;
+    const addr = frame[0];
+    const fn = frame[1];
     const isBroadcast = addr === 0 && mb.acceptBroadcast;
     const addressed = addr === address || mb.acceptAny.includes(addr) || isBroadcast;
     if (!addressed) return;
@@ -951,15 +991,31 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
       const start = (frame[2] << 8) | frame[3];
       const quantity = (frame[4] << 8) | frame[5];
       if (quantity < 1 || quantity > 125) { modbusReply(addr, [fn | 0x80, 0x03]); return; }
-      const table = buildModbusWordMap(fn === 0x03 ? mb.holding : mb.input);
-      const data = [];
-      for (let a = start; a < start + quantity; a++) {
-        if (!table.has(a)) { modbusReply(addr, [fn | 0x80, 0x02]); return; }
-        const word = table.get(a);
-        data.push((word >> 8) & 0xff, word & 0xff);
+      const byWord = fn === 0x03 ? mb.holdingByWord : mb.inputByWord;
+      const byteCount = quantity * 2;
+      const out = new Array(byteCount + 5);
+      out[0] = addr;
+      out[1] = fn;
+      out[2] = byteCount;
+      let lastEntry = null;
+      for (let i = 0; i < quantity; i++) {
+        const hit = byWord.get(start + i);
+        if (!hit) { modbusReply(addr, [fn | 0x80, 0x02]); return; }
+        const entry = hit.entry;
+        if (entry !== lastEntry) {
+          modbusTmp.length = 0;
+          encodeFieldInto(modbusTmp, resolveValue(entry, sharedCtx), entry);
+          lastEntry = entry;
+        }
+        const byteOff = hit.wordIdx * 2;
+        out[3 + i * 2] = modbusTmp[byteOff];
+        out[4 + i * 2] = modbusTmp[byteOff + 1];
       }
+      const replyCrc = crc16Modbus(out, 0, byteCount + 3);
+      out[byteCount + 3] = replyCrc & 0xff;
+      out[byteCount + 4] = (replyCrc >> 8) & 0xff;
       reads++;
-      modbusReply(addr, [fn, data.length, ...data]);
+      wire(out);
       io.mark();
       return;
     }
@@ -967,7 +1023,7 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     if (fn === 0x06 && mb.functions.includes(0x06)) {
       if (frame.length !== 8) { if (!isBroadcast) modbusReply(addr, [fn | 0x80, 0x03]); return; }
       const regAddr = (frame[2] << 8) | frame[3];
-      const entry = mb.holding.find((e) => e.addr === regAddr && e.writable && e.words === 1);
+      const entry = mb.writableHolding.get(regAddr);
       if (!entry) { if (!isBroadcast) modbusReply(addr, [fn | 0x80, 0x02]); return; }
       const decoded = decodeField(frame, 4, entry);
       if ('state' in entry) s[entry.state] = decoded;
@@ -977,9 +1033,14 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
       return;
     }
 
-    const custom = profile.commands.find((c) => matchCommand(c, frame, { cmdOffset: 1, payloadOffset: 2 }));
+    const mbRx = { cmdOffset: 1, payloadOffset: 2 };
+    let custom = null;
+    const cmds = profile.commands;
+    for (let i = 0; i < cmds.length; i++) {
+      if (matchCommand(cmds[i], frame, mbRx)) { custom = cmds[i]; break; }
+    }
     if (custom) {
-      executeCommand(custom, frame, { cmdOffset: 1, payloadOffset: 2 }, true);
+      executeCommand(custom, frame, mbRx, true);
       return;
     }
 
@@ -1016,9 +1077,8 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
   const sendPeriodic = () => {
     const per = profile.periodic;
     if (!per) return;
-    const ctx = { q, p, args: {}, rxFrame: null, readState };
-    if (checkCondition(per.when, ctx)) {
-      const bytes = buildFrameBytes(profile.frames[per.frame], ctx);
+    if (checkCondition(per.when, sharedCtx)) {
+      const bytes = buildFrameBytes(profile.frames[per.frame], sharedCtx);
       frames++;
       wire(bytes);
       io.mark();
@@ -1123,7 +1183,8 @@ function createUartDescribed(spec, io, { model, baud, address, intervalMs, modeO
     actions: {
       set(args) {
         let changed = false;
-        for (const k of Object.keys(spec.quantities)) {
+        for (let i = 0; i < quantityKeys.length; i++) {
+          const k = quantityKeys[i];
           if (args[k] !== undefined) {
             q[k] = validateSetValue(k, args[k]);
             changed = true;
