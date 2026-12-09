@@ -69,13 +69,45 @@ function firstAtLeast(lo, hi, f, y) {
   return a;
 }
 
-/* 补偿值正好为 y 的整段码，按离中点由近到远排列；y 落在两码之间时只给更近的那个，超出量程钳在端点 */
-function codesFor(lo, hi, f, y) {
+/* 补偿值正好为 y 的整段码，按离中点由近到远（等距取较小码）找 score 最小的码，score === 0 立即返回；y 落在两码之间取更近者，超出量程钳在端点 */
+function pickBestCode(lo, hi, f, y, score) {
   const first = firstAtLeast(lo, hi, f, y);
-  if (first > hi) return [hi];
-  if (f(first) !== y) return [first > lo && y - f(first - 1) <= f(first) - y ? first - 1 : first];
-  const last = firstAtLeast(first, hi, f, y + 1) - 1; const mid = (first + last) / 2;
-  return Array.from({ length: last - first + 1 }, (_, i) => first + i).sort((a, b) => Math.abs(a - mid) - Math.abs(b - mid));
+  if (first > hi) return hi;
+  if (f(first) !== y) return first > lo && y - f(first - 1) <= f(first) - y ? first - 1 : first;
+  const last = firstAtLeast(first, hi, f, y + 1) - 1;
+  if (first === last) return first;
+  /* 与 Array.from(first..last).sort(|a - mid| - |b - mid|) 同序：偶数长度先 (m, m+1, m-1, m+2, ...)，奇数长度先 (m, m-1, m+1, m-2, ...) */
+  const len = last - first + 1;
+  const midLo = (first + last) >> 1;
+  let best = midLo;
+  let bestScore = score(midLo);
+  if (bestScore === 0) return best;
+  if ((len & 1) === 0) {
+    let right = midLo + 1;
+    let left = midLo - 1;
+    while (right <= last) {
+      const sr = score(right);
+      if (sr < bestScore) { best = right; bestScore = sr; if (sr === 0) return best; }
+      right++;
+      if (left >= first) {
+        const sl = score(left);
+        if (sl < bestScore) { best = left; bestScore = sl; if (sl === 0) return best; }
+        left--;
+      }
+    }
+  } else {
+    let left = midLo - 1;
+    let right = midLo + 1;
+    while (left >= first) {
+      const sl = score(left);
+      if (sl < bestScore) { best = left; bestScore = sl; if (sl === 0) return best; }
+      left--;
+      const sr = score(right);
+      if (sr < bestScore) { best = right; bestScore = sr; if (sr === 0) return best; }
+      right++;
+    }
+  }
+  return best;
 }
 
 /* X1 + MD > 0 以上 T 随 UT 单调 */
@@ -84,18 +116,20 @@ const UT_MIN = firstAtLeast(0, 0xffff, (ut) => floorDiv((ut - CAL.AC6) * CAL.AC5
 /* 两种读法在这个温度码上的分歧：T 不同记 100，每个 oss 的 B3、B4 各不同一处记 1；0 即两类主机读回同一数值 */
 const split = (ut) => {
   const a = compensateTemperature(ut, HOST); const b = compensateTemperature(ut, EXAMPLE);
-  return (a.t !== b.t) * 100 + OSS.reduce((n, oss) => {
+  let diff = a.t !== b.t ? 100 : 0;
+  for (let oss = 0; oss < 4; oss++) {
     const x = pressureTerms(a.b5, oss); const y = pressureTerms(b.b5, oss);
-    return n + (x.b3 !== y.b3) + (x.b4 !== y.b4);
-  }, 0);
+    if (x.b3 !== y.b3) diff++;
+    if (x.b4 !== y.b4) diff++;
+  }
+  return diff;
 };
 
 /* 例题读法下 T 正好等于设定值的码段，从中点往外取分歧最少的码（15.0 °C 得例题的 UT 27898） */
 let tempMemo = null;
 function rawTemperature(celsius) {
   if (tempMemo && tempMemo.celsius === celsius) return tempMemo.ut;
-  const codes = codesFor(UT_MIN, 0xffff, (ut) => compensateTemperature(ut, EXAMPLE).t, Math.round(celsius * 10));
-  const ut = codes.reduce((best, cur) => (split(cur) < split(best) ? cur : best));
+  const ut = pickBestCode(UT_MIN, 0xffff, (u) => compensateTemperature(u, EXAMPLE).t, Math.round(celsius * 10), split);
   tempMemo = { celsius, ut };
   return ut;
 }
@@ -107,9 +141,13 @@ function rawPressure(pa, celsius, oss) {
   const ut = rawTemperature(celsius); const target = Math.round(pa);
   const host = pressureTerms(compensateTemperature(ut, HOST).b5, oss);
   const example = pressureTerms(compensateTemperature(ut, EXAMPLE).b5, oss);
-  const codes = codesFor(Math.max(0, host.b3), 2 ** (16 + oss) - 1, (up) => compensatePressure(host, up, oss), target);
-  const miss = (up) => Math.abs(compensatePressure(example, up, oss) - target);
-  const up = codes.reduce((best, cur) => (miss(cur) < miss(best) ? cur : best));
+  const up = pickBestCode(
+    Math.max(0, host.b3),
+    (1 << (16 + oss)) - 1,
+    (u) => compensatePressure(host, u, oss),
+    target,
+    (u) => Math.abs(compensatePressure(example, u, oss) - target),
+  );
   pressMemo = { pa, celsius, oss, up };
   return up;
 }

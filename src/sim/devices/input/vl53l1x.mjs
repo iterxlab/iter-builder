@@ -103,11 +103,22 @@ export const vl53l1x = {
     }
 
     function timingProfile() {
-      const spec = MODES[`${config(REG.vcselA)}/${config(REG.vcselB)}`];
-      const timing = spec?.budgets.find(([, a, b]) => a === configWord(REG.timeoutA) && b === configWord(REG.timeoutB));
-      if (!timing || !(config(REG.sequence) & ULD_RANGE_STEP) || config(REG.irqConfig) !== NEW_SAMPLE_IRQ) return null;
-      const [budgetMs] = timing;
-      return { budgetMs, maxMm: budgetMs >= LONG_EXTENSION_BUDGET_MS && spec.extendedMm ? spec.extendedMm : spec.maxMm };
+      if (!(config(REG.sequence) & ULD_RANGE_STEP) || config(REG.irqConfig) !== NEW_SAMPLE_IRQ) return null;
+      const va = config(REG.vcselA);
+      const vb = config(REG.vcselB);
+      const spec = va === 7 && vb === 5 ? MODES['7/5'] : va === 15 && vb === 13 ? MODES['15/13'] : null;
+      if (!spec) return null;
+      const ta = configWord(REG.timeoutA);
+      const tb = configWord(REG.timeoutB);
+      const budgets = spec.budgets;
+      for (let i = 0; i < budgets.length; i++) {
+        const entry = budgets[i];
+        if (entry[1] === ta && entry[2] === tb) {
+          const budgetMs = entry[0];
+          return { budgetMs, maxMm: budgetMs >= LONG_EXTENSION_BUDGET_MS && spec.extendedMm ? spec.extendedMm : spec.maxMm };
+        }
+      }
+      return null;
     }
     function measure({ maxMm }) {
       peak = scene.signal === 'present' ? VIRTUAL_SIGNAL_MCPS * COUNT_RATE_SCALE : 0;
@@ -174,10 +185,13 @@ export const vl53l1x = {
         case REG.rangeStatus: return rawStatus;
         case REG.stream: return measurements === 0 ? 0 : (measurements - 1) & 0xff;
         case REG.ambient: case REG.ambient + 1: return 0; // The virtual scene has no ambient IR.
+        case REG.actualSpads: return (spads >> 8) & 0xff;
+        case REG.actualSpads + 1: return spads & 0xff;
+        case REG.peakSignal: case REG.correctedSignal: return (peak >> 8) & 0xff;
+        case REG.peakSignal + 1: case REG.correctedSignal + 1: return peak & 0xff;
+        case REG.distance: return (rawRangeWord >> 8) & 0xff;
+        case REG.distance + 1: return rawRangeWord & 0xff;
         default:
-          for (const [base, value] of [[REG.actualSpads, spads], [REG.peakSignal, peak], [REG.correctedSignal, peak], [REG.distance, rawRangeWord]]) {
-            if (reg === base || reg === base + 1) return wordBytes(value, reg === base + 1);
-          }
           if (reg >= CONFIG_START && reg <= CONFIG_END) return config(reg);
           return undefined; // Unmodeled registers have no data; the bus returns its idle value.
       }

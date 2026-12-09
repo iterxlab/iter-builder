@@ -119,6 +119,11 @@ function monitor(type, chip) {
       let pending = null; let conversions = 0; let alert = false;
 
       const hasAlert = io.has('alert');
+      const hasAlertRegs = chip.registers[0x06] !== undefined;
+      const hasIdRegs = chip.registers[0xfe] !== undefined;
+      const readyClearReg = chip.readyClearedBy === 'power' ? 0x03 : 0x06;
+      let powerDownMask = 0;
+      for (const m of chip.powerDownModes) powerDownMask |= 1 << m;
       const fresh = () => ({ config: chip.configReset, shunt: 0, bus: 0, power: 0, current: 0, calibration: 0, maskEnable: 0, alertLimit: 0, ready: 0, overflow: 0, currentOverflow: 0, powerOverflow: 0, aff: 0 });
       const cancel = () => { pending?.(); pending = null; };
       const cycleUs = () => chip.cycleUs(s.config);
@@ -179,25 +184,30 @@ function monitor(type, chip) {
 
       const writeConfig = (value) => {
         if (value & RST) { reset(); return; }
-        const wake = chip.powerDownModes.includes(s.config & 7);
+        const wake = ((powerDownMask >> (s.config & 7)) & 1) !== 0;
         s.config = value;
         if (value & (MODE.shunt | MODE.bus)) s.ready = 0;
         if (s.maskEnable & LEN) s.aff = 0;
         start(wake);
         driveAlert();
       };
-      const WRITERS = {
-        config: writeConfig,
-        calibration: (v) => { s.calibration = v & chip.calibrationMask; },
-        maskEnable: (v) => { s.maskEnable = v & MASK_WRITABLE; driveAlert(); },
-        alertLimit: (v) => { s.alertLimit = v; },
-      };
 
       const readRegister = (reg) => {
-        const name = chip.registers[reg];
-        if (!name) return 0;
-        const value = WORDS[name](s, chip);
-        if (name === chip.readyClearedBy) {
+        let value;
+        switch (reg) {
+          case 0x00: value = s.config; break;
+          case 0x01: value = s.shunt & 0xffff; break;
+          case 0x02: value = chip.busWord(s); break;
+          case 0x03: value = s.power; break;
+          case 0x04: value = s.current & 0xffff; break;
+          case 0x05: value = s.calibration; break;
+          case 0x06: if (!hasAlertRegs) return 0; value = (s.maskEnable & MASK_WRITABLE) | (s.aff << 4) | (s.ready << 3) | (s.overflow << 2); break;
+          case 0x07: if (!hasAlertRegs) return 0; value = s.alertLimit; break;
+          case 0xfe: return hasIdRegs ? chip.manufacturer : 0;
+          case 0xff: return hasIdRegs ? chip.die : 0;
+          default: return 0;
+        }
+        if (reg === readyClearReg) {
           s.ready = 0;
           if (s.maskEnable & LEN) s.aff = 0;
           driveAlert();
@@ -205,9 +215,13 @@ function monitor(type, chip) {
         return value;
       };
       const writeRegister = (reg, value) => {
-        const name = chip.registers[reg];
-        if (!WRITERS[name]) return;
-        WRITERS[name](value);
+        switch (reg) {
+          case 0x00: writeConfig(value); break;
+          case 0x05: s.calibration = value & chip.calibrationMask; break;
+          case 0x06: if (!hasAlertRegs) return; s.maskEnable = value & MASK_WRITABLE; driveAlert(); break;
+          case 0x07: if (!hasAlertRegs) return; s.alertLimit = value; break;
+          default: return;
+        }
         io.emit('write', { register: reg, value });
       };
 
