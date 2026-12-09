@@ -37,8 +37,8 @@ const SF_CLEAR = 0x06;
 const PON = 0x01; const AEN = 0x02; const WEN = 0x08; const AIEN = 0x10;
 const WLONG = 0x02; const AVALID = 0x01; const AINT = 0x10;
 const REG = { enable: 0x00, atime: 0x01, wtime: 0x03, ailt: 0x04, aiht: 0x06, pers: 0x0c, config: 0x0d, control: 0x0f, id: 0x12, status: 0x13 };
-const WRITABLE = new Set([0x00, 0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0c, 0x0d, 0x0f]);
-const READ_ONLY = new Set([0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b]);
+const WRITABLE_MASK = (1 << 0x00) | (1 << 0x01) | (1 << 0x03) | (1 << 0x04) | (1 << 0x05) | (1 << 0x06) | (1 << 0x07) | (1 << 0x0c) | (1 << 0x0d) | (1 << 0x0f);
+const READ_ONLY_MASK = (1 << 0x12) | (1 << 0x13) | (1 << 0x14) | (1 << 0x15) | (1 << 0x16) | (1 << 0x17) | (1 << 0x18) | (1 << 0x19) | (1 << 0x1a) | (1 << 0x1b);
 const CHANNELS = ['clear', 'red', 'green', 'blue'];
 const GAINS = [1, 4, 16, 60];
 const STEP_US = 2400;
@@ -60,9 +60,12 @@ export const tcs34725 = {
     const part = PARTS[io.params.part];
     const light = Object.fromEntries(CHANNELS.map((k) => [k, io.params[k]]));
     const regs = new Uint8Array(0x20);
-    let status = 0; let data = [0, 0, 0, 0]; let shadow = [0, 0, 0, 0];
+    const data = new Uint16Array(4); const shadow = new Uint8Array(4);
+    let status = 0;
     let pointer = 0; let type = TYPE.repeated; let phase = 'idle'; let stage = 'sleep'; let ponAt = 0;
-    let timer = null; let adc = null; let outOfRange = 0; let cycles = 0; let ignored = 0; let unmodeled = 0; let driven;
+    let timer = null; let adcActive = false; let adcSteps = 0; let adcAgain = 0; let adcStartUs = 0; let adcFromUs = 0;
+    let sum0 = 0; let sum1 = 0; let sum2 = 0; let sum3 = 0;
+    let outOfRange = 0; let cycles = 0; let ignored = 0; let unmodeled = 0; let driven;
 
     const hasInt = io.has('int');
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
@@ -76,17 +79,16 @@ export const tcs34725 = {
     const waitUs = () => (256 - regs[REG.wtime]) * STEP_US * (regs[REG.config] & WLONG ? 12 : 1);
 
     const integrate = () => {
-      if (!adc) return;
+      if (!adcActive) return;
       const now = io.nowUs();
-      const dt = now - adc.fromUs;
-      const s = adc.sum;
-      s[0] += light.clear * dt;
-      s[1] += light.red * dt;
-      s[2] += light.green * dt;
-      s[3] += light.blue * dt;
-      adc.fromUs = now;
+      const dt = now - adcFromUs;
+      sum0 += light.clear * dt;
+      sum1 += light.red * dt;
+      sum2 += light.green * dt;
+      sum3 += light.blue * dt;
+      adcFromUs = now;
     };
-    const cancel = () => { timer?.(); timer = null; adc = null; };
+    const cancel = () => { if (timer) { timer(); timer = null; } adcActive = false; };
     const after = (us, next, name) => { stage = name; timer = io.after(us, next); };
     const interrupts = (c) => {
       const low = word(REG.ailt); const high = word(REG.aiht);
@@ -97,24 +99,28 @@ export const tcs34725 = {
     };
     function finish() {
       integrate();
-      const { steps, again, sum, startUs } = adc;
-      const span = io.nowUs() - startUs; const max = steps * 1024 < 65535 ? steps * 1024 : 65535;
-      const factor = span > 0 ? (GAINS[again] * steps) / span : 0;
-      for (let i = 0; i < 4; i++) {
-        const v = Math.floor(sum[i] * factor + FLOOR_SLACK);
-        data[i] = v < max ? v : max;
-      }
-      adc = null; timer = null; status |= AVALID; cycles++;
+      const span = io.nowUs() - adcStartUs;
+      const max = adcSteps * 1024 < 65535 ? adcSteps * 1024 : 65535;
+      const factor = span > 0 ? (GAINS[adcAgain] * adcSteps) / span : 0;
+      let v = Math.floor(sum0 * factor + FLOOR_SLACK); data[0] = v < max ? v : max;
+      v = Math.floor(sum1 * factor + FLOOR_SLACK); data[1] = v < max ? v : max;
+      v = Math.floor(sum2 * factor + FLOOR_SLACK); data[2] = v < max ? v : max;
+      v = Math.floor(sum3 * factor + FLOOR_SLACK); data[3] = v < max ? v : max;
+      adcActive = false; timer = null; status |= AVALID; cycles++;
       interrupts(data[0]);
       updateInt();
-      io.emit('rgbc', { clear: data[0], red: data[1], green: data[2], blue: data[3], gain: GAINS[again], integrationMs: steps * 2.4, status, cycles });
+      io.emit('rgbc', { clear: data[0], red: data[1], green: data[2], blue: data[3], gain: GAINS[adcAgain], integrationMs: adcSteps * 2.4, status, cycles });
       io.mark();
       cycle();
     }
     const convert = () => {
-      const now = io.nowUs(); const steps = 256 - regs[REG.atime];
-      adc = { steps, again: regs[REG.control] & 0x03, startUs: now, fromUs: now, sum: [0, 0, 0, 0] };
-      after(steps * STEP_US, finish, 'integrating');
+      const now = io.nowUs();
+      adcSteps = 256 - regs[REG.atime];
+      adcAgain = regs[REG.control] & 0x03;
+      adcStartUs = now; adcFromUs = now;
+      sum0 = 0; sum1 = 0; sum2 = 0; sum3 = 0;
+      adcActive = true;
+      after(adcSteps * STEP_US, finish, 'integrating');
     };
     const init = () => after(STEP_US, convert, 'init');
     /* 一个周期：WEN 时先 Wait，再 RGBC Init、RGBC ADC（图 9） */
@@ -132,14 +138,14 @@ export const tcs34725 = {
     const reset = () => {
       cancel();
       regs.fill(0); regs[REG.atime] = 0xff; regs[REG.wtime] = 0xff;
-      status = 0; data = [0, 0, 0, 0]; shadow = [0, 0, 0, 0];
+      status = 0; data.fill(0); shadow.fill(0);
       pointer = 0; type = TYPE.repeated; phase = 'idle'; stage = 'sleep'; outOfRange = 0;
       updateInt();
     };
 
     const writeRegister = (a, value) => {
-      if (READ_ONLY.has(a)) { ignored++; return; }
-      if (!WRITABLE.has(a)) { report('write to a reserved register address', { register: a }); return; }
+      if ((READ_ONLY_MASK >>> a) & 1) { ignored++; return; }
+      if (!((WRITABLE_MASK >>> a) & 1)) { report('write to a reserved register address', { register: a }); return; }
       const prev = regs[a];
       regs[a] = value;
       if (a === REG.enable) {
@@ -156,7 +162,7 @@ export const tcs34725 = {
       }
       if (a === REG.id) return part.id;
       if (a === REG.status) return status;
-      if (WRITABLE.has(a)) return regs[a];
+      if ((WRITABLE_MASK >>> a) & 1) return regs[a];
       report('read of a reserved register address', { register: a });
       return 0;
     };

@@ -50,9 +50,9 @@ for (let i = 0; i < 256; i++) {
   for (let b = 0; b < 8; b++) c = (c & 1) ? (c >> 1) ^ 0x8c : (c >> 1);
   CRC8_DALLAS[i] = c;
 }
-function crc8(bytes) {
+function crc8(bytes, len = bytes.length) {
   let crc = 0;
-  for (let i = 0; i < bytes.length; i++) crc = CRC8_DALLAS[crc ^ bytes[i]];
+  for (let i = 0; i < len; i++) crc = CRC8_DALLAS[crc ^ bytes[i]];
   return crc;
 }
 
@@ -69,70 +69,41 @@ function encode(celsius, bits) {
   return Math.round((t * 16) / step) * step;
 }
 
-/* ---------------- 每颗芯片的会话：生成器按时隙推进，产出 {tx: 位或求值函数} 或 RX，RX 收回主机写入的位 ---------------- */
-const RX = Object.freeze({});
-const TX_0 = Object.freeze({ tx: 0 });
-const TX_1 = Object.freeze({ tx: 1 });
-function* receive() { let v = 0; for (let i = 0; i < 8; i++) v |= (yield RX) << i; return v; }
-function* send(bytes) { for (let j = 0; j < bytes.length; j++) { const b = bytes[j]; for (let i = 0; i < 8; i++) yield ((b >> i) & 1) ? TX_1 : TX_0; } }
-function* repeat(tx) { const item = tx === 0 ? TX_0 : tx === 1 ? TX_1 : { tx }; for (;;) yield item; }
-
-/* 搜索：每位先发原码再发反码，再收主机选定的方向，不一致就退出等复位；64 位全中即被选中 */
-function* search(chip) {
-  for (let i = 0; i < 64; i++) {
-    const bit = bitOf(chip.rom, i);
-    yield bit ? TX_1 : TX_0;
-    yield bit ? TX_0 : TX_1;
-    if ((yield RX) !== bit) return false;
-  }
-  return true;
-}
-
-/* ROM 命令：返回是否被选中、可以接功能命令（图 13） */
-const ROM_COMMANDS = {
-  0x33: function* readRom(chip) { yield* send(chip.rom); return true; },
-  0x55: function* matchRom(chip) {
-    for (let i = 0; i < 64; i++) if ((yield RX) !== bitOf(chip.rom, i)) return false;
-    return true;
-  },
-  0xcc: function* skipRom() { return true; },
-  0xf0: search,
-  0xec: function* alarmSearch(chip) { return chip.alarm && (yield* search(chip)); },
-};
-
-/* 功能命令（图 14）；做完就不再驱动总线，读时隙得 1，直到下一次复位 */
-const FUNCTIONS = {
-  0x44: function* convertT(chip) { chip.convert(); yield* repeat(() => (chip.converting() ? 0 : 1)); },
-  0xbe: function* readScratchpad(chip) { yield* send(chip.scratchpad()); },
-  0x4e: function* writeScratchpad(chip) {
-    chip.th = yield* receive();
-    chip.tl = yield* receive();
-    chip.config = configFor(((yield* receive()) >> 5) & 3);
-  },
-  0x48: function* copyScratchpad(chip) { chip.copy(); yield* repeat(() => (chip.copying() ? 0 : 1)); },
-  0xb8: function* recallE2(chip) { chip.recall(); yield* repeat(1); },
-  0xb4: function* readPowerSupply() { yield* repeat(1); },
-};
-
-function* session(chip) {
-  const rom = ROM_COMMANDS[yield* receive()];
-  if (!rom || !(yield* rom(chip))) return;
-  const fn = FUNCTIONS[yield* receive()];
-  if (fn) yield* fn(chip);
-}
+/* ---------------- 每颗芯片的会话：显式有限状态机按时隙推进（零生成器 / 零逐位对象分配） ---------------- */
+const S_IDLE = 0;
+const S_ROM_CMD = 1;
+const S_READ_ROM = 2;
+const S_MATCH_ROM = 3;
+const S_SEARCH = 4;
+const S_FN_CMD = 5;
+const S_SEND_SCRATCH = 6;
+const S_WRITE_SCRATCH = 7;
+const S_POLL_CONVERT = 8;
+const S_POLL_COPY = 9;
+const S_REPEAT_1 = 10;
 
 function createChip(io, index, serial, eeprom) {
   const rom = romFor(serial);
-  let convertTimer = null; let copyTimer = null; let gen = null; let op;
+  const romHex = hex(rom);
+  const scratchBuf = new Uint8Array(9);
+  scratchBuf[5] = RESERVED[0]; scratchBuf[6] = RESERVED[1]; scratchBuf[7] = RESERVED[2];
+  let convertTimer = null; let copyTimer = null;
+  let st = S_IDLE; let bitPos = 0; let rxByte = 0; let sub = 0; let bytePos = 0;
+
+  const fillScratchpad = () => {
+    scratchBuf[0] = chip.raw & 0xff;
+    scratchBuf[1] = (chip.raw >> 8) & 0xff;
+    scratchBuf[2] = chip.th;
+    scratchBuf[3] = chip.tl;
+    scratchBuf[4] = chip.config;
+    scratchBuf[8] = crc8(scratchBuf, 8);
+  };
+
   const chip = {
     rom, index, temperature: io.params.temperature, raw: POWER_UP_RAW, alarm: false, conversions: 0,
     th: eeprom.th, tl: eeprom.tl, config: eeprom.config, eeprom,
     converting: () => convertTimer !== null,
     copying: () => copyTimer !== null,
-    scratchpad() {
-      const bytes = [chip.raw & 0xff, (chip.raw >> 8) & 0xff, chip.th, chip.tl, chip.config, ...RESERVED];
-      return [...bytes, crc8(bytes)];
-    },
     convert() {
       if (convertTimer) return;
       const { bits, convUs } = resolutionOf(chip.config);
@@ -142,25 +113,91 @@ function createChip(io, index, serial, eeprom) {
         const whole = chip.raw >> 4;
         chip.alarm = whole <= signed8(chip.tl) || whole >= signed8(chip.th);
         chip.conversions++;
-        io.emit('convert', { sensor: index, rom: hex(rom), temperature: chip.temperature, celsius: chip.raw / 16, alarm: chip.alarm });
+        io.emit('convert', { sensor: index, rom: romHex, temperature: chip.temperature, celsius: chip.raw / 16, alarm: chip.alarm });
       });
     },
     copy() {
       if (copyTimer) return;
-      const data = { th: chip.th, tl: chip.tl, config: chip.config };
-      copyTimer = io.after(COPY_US, () => { copyTimer = null; Object.assign(chip.eeprom, data); });
+      const th = chip.th; const tl = chip.tl; const cfg = chip.config;
+      copyTimer = io.after(COPY_US, () => { copyTimer = null; chip.eeprom.th = th; chip.eeprom.tl = tl; chip.eeprom.config = cfg; });
     },
     recall() { chip.th = chip.eeprom.th; chip.tl = chip.eeprom.tl; chip.config = chip.eeprom.config; },
     /* 复位开启新会话；上电是一次 RECALL E2，温度寄存器回到 +85 °C */
-    start() { gen = session(chip); op = gen.next().value; },
-    output: () => (op?.tx === undefined ? 1 : typeof op.tx === 'function' ? op.tx() : op.tx),
-    advance(bit) { if (gen) op = gen.next(bit).value; },
+    start() { st = S_ROM_CMD; bitPos = 0; rxByte = 0; sub = 0; bytePos = 0; },
+    output() {
+      if (st === S_SEND_SCRATCH) return bitOf(scratchBuf, bitPos);
+      if (st === S_READ_ROM) return bitOf(rom, bitPos);
+      if (st === S_SEARCH) return sub === 0 ? bitOf(rom, bitPos) : sub === 1 ? (bitOf(rom, bitPos) ^ 1) : 1;
+      if (st === S_POLL_CONVERT) return convertTimer !== null ? 0 : 1;
+      if (st === S_POLL_COPY) return copyTimer !== null ? 0 : 1;
+      return 1;
+    },
+    advance(bit) {
+      if (st === S_SEND_SCRATCH) {
+        if (++bitPos === 72) st = S_IDLE;
+        return;
+      }
+      if (st === S_ROM_CMD) {
+        rxByte |= bit << bitPos++;
+        if (bitPos === 8) {
+          const cmd = rxByte; bitPos = 0; rxByte = 0;
+          if (cmd === 0xcc) st = S_FN_CMD;
+          else if (cmd === 0x55) st = S_MATCH_ROM;
+          else if (cmd === 0x33) st = S_READ_ROM;
+          else if (cmd === 0xf0) { st = S_SEARCH; sub = 0; }
+          else if (cmd === 0xec) { if (chip.alarm) { st = S_SEARCH; sub = 0; } else st = S_IDLE; }
+          else st = S_IDLE;
+        }
+        return;
+      }
+      if (st === S_FN_CMD) {
+        rxByte |= bit << bitPos++;
+        if (bitPos === 8) {
+          const fn = rxByte; bitPos = 0; rxByte = 0;
+          if (fn === 0xbe) { fillScratchpad(); st = S_SEND_SCRATCH; }
+          else if (fn === 0x44) { chip.convert(); st = S_POLL_CONVERT; }
+          else if (fn === 0x4e) { bytePos = 0; st = S_WRITE_SCRATCH; }
+          else if (fn === 0x48) { chip.copy(); st = S_POLL_COPY; }
+          else if (fn === 0xb8) { chip.recall(); st = S_REPEAT_1; }
+          else if (fn === 0xb4) st = S_REPEAT_1;
+          else st = S_IDLE;
+        }
+        return;
+      }
+      if (st === S_MATCH_ROM) {
+        if (bit !== bitOf(rom, bitPos)) st = S_IDLE;
+        else if (++bitPos === 64) { st = S_FN_CMD; bitPos = 0; rxByte = 0; }
+        return;
+      }
+      if (st === S_SEARCH) {
+        if (sub < 2) { sub++; return; }
+        sub = 0;
+        if (bit !== bitOf(rom, bitPos)) st = S_IDLE;
+        else if (++bitPos === 64) { st = S_FN_CMD; bitPos = 0; rxByte = 0; }
+        return;
+      }
+      if (st === S_READ_ROM) {
+        if (++bitPos === 64) { st = S_FN_CMD; bitPos = 0; rxByte = 0; }
+        return;
+      }
+      if (st === S_WRITE_SCRATCH) {
+        rxByte |= bit << bitPos++;
+        if (bitPos === 8) {
+          if (bytePos === 0) chip.th = rxByte;
+          else if (bytePos === 1) chip.tl = rxByte;
+          else { chip.config = configFor((rxByte >> 5) & 3); st = S_IDLE; }
+          bytePos++; bitPos = 0; rxByte = 0;
+        }
+      }
+    },
     power(on) {
-      convertTimer?.(); copyTimer?.(); convertTimer = null; copyTimer = null; gen = null; op = undefined;
+      if (convertTimer) { convertTimer(); convertTimer = null; }
+      if (copyTimer) { copyTimer(); copyTimer = null; }
+      st = S_IDLE; bitPos = 0; rxByte = 0;
       if (on) { chip.raw = POWER_UP_RAW; chip.alarm = false; chip.recall(); }
     },
     state: () => ({
-      rom: hex(rom), temperature: chip.temperature, celsius: chip.raw / 16, raw: chip.raw, resolution: resolutionOf(chip.config).bits,
+      rom: romHex, temperature: chip.temperature, celsius: chip.raw / 16, raw: chip.raw, resolution: resolutionOf(chip.config).bits,
       th: signed8(chip.th), tl: signed8(chip.tl), alarm: chip.alarm, converting: chip.converting(), conversions: chip.conversions,
       eeprom: { th: signed8(chip.eeprom.th), tl: signed8(chip.eeprom.tl), resolution: resolutionOf(chip.eeprom.config).bits },
     }),
@@ -195,48 +232,56 @@ export const ds18b20 = {
     const release = (then) => {
       releaseTimer = null; io.drive('dq', null);
       if (io.level('dq') === 0 && lowAt === null) lowAt = io.nowUs();
-      then?.();
+      if (then) then();
     };
-    const pull = (us, then) => {
+    const onReleasePlain = () => release(null);
+    const onPresenceEnd = () => { presenting = false; };
+    const onReleasePresence = () => release(onPresenceEnd);
+    const pull = (us, onDone) => {
       ownEdge = true; io.drive('dq', 0); ownEdge = false;
-      releaseTimer = io.after(us, () => release(then));
+      releaseTimer = io.after(us, onDone);
     };
     const stopPull = () => { if (!releaseTimer) return; releaseTimer(); releaseTimer = null; io.drive('dq', null); };
     const cancel = () => {
-      stopPull(); presenceTimer?.(); presenceTimer = null;
+      stopPull(); if (presenceTimer) { presenceTimer(); presenceTimer = null; }
       lowAt = null; presenting = false; pulledThisSlot = false;
     };
 
+    const onPresenceStart = () => { presenceTimer = null; pull(PRESENCE_LOW_US, onReleasePresence); };
     const reset = () => {
       resets++;
-      stopPull(); presenceTimer?.();
-      for (const chip of chips) chip.start();
+      stopPull(); if (presenceTimer) { presenceTimer(); presenceTimer = null; }
+      for (let i = 0; i < count; i++) chips[i].start();
       presenting = true;
-      presenceTimer = io.after(PRESENCE_WAIT_US, () => { presenceTimer = null; pull(PRESENCE_LOW_US, () => { presenting = false; }); });
+      presenceTimer = io.after(PRESENCE_WAIT_US, onPresenceStart);
+    };
+    const busOutput = () => {
+      let acc = 1;
+      for (let i = 0; i < count; i++) acc &= chips[i].output();
+      return acc;
     };
     /* 时隙从主机下降沿开始：所有芯片的输出线与，有 0 就拉低 READ_HOLD_US */
     const slotStart = () => {
       pulledThisSlot = false;
       if (presenting) return;
-      const bus = chips.reduce((acc, chip) => acc & chip.output(), 1);
-      if (!bus) { pulledThisSlot = true; pull(READ_HOLD_US); }
+      if (!busOutput()) { pulledThisSlot = true; pull(READ_HOLD_US, onReleasePlain); }
     };
     /* 时隙在上升沿结束：低够复位门限就是复位，否则按采样点的电平把这一位交给每颗芯片 */
     const slotEnd = (lowUs) => {
       if (lowUs >= RESET_LOW_US) { reset(); return; }
       if (presenting) return;
       const bit = pulledThisSlot || lowUs >= SAMPLE_US ? 0 : 1;
-      for (const chip of chips) chip.advance(bit);
+      for (let i = 0; i < count; i++) chips[i].advance(bit);
     };
 
     /* 逻辑时隙（ESP 替身）：0 复位 → 应答；1 一个时隙（写 0/1，读 = 写 1）→ 采样位；2 写一个字节；3 读一个字节 → 字节。全部 LSB 先 */
     const slot = (bit) => {
-      const sampled = chips.reduce((acc, chip) => acc & chip.output(), 1) & (bit ? 1 : 0);
-      for (const chip of chips) chip.advance(sampled);
+      const sampled = busOutput() & (bit ? 1 : 0);
+      for (let i = 0; i < count; i++) chips[i].advance(sampled);
       return sampled;
     };
     const LOGIC = {
-      0: () => { resets++; for (const chip of chips) chip.start(); return 1; },
+      0: () => { resets++; for (let i = 0; i < count; i++) chips[i].start(); return 1; },
       1: (bit) => slot(bit),
       2: (byte) => { for (let i = 0; i < 8; i++) slot((byte >> i) & 1); return 0; },
       3: () => { let v = 0; for (let i = 0; i < 8; i++) v |= slot(1) << i; return v; },

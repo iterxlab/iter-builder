@@ -98,101 +98,121 @@ export const sgp30 = {
       phase: () => (chip.iaqAt === null ? 'off' : io.nowUs() - chip.iaqAt < INIT_PHASE_US ? 'init' : 'running'),
       iaq: () => (chip.phase() === 'running' ? { eco2: signals.eco2, tvoc: signals.tvoc } : INIT_OUTPUT),
     };
-    /* rx / general：进行中的写事务（掉电或复位后为 null，余下字节 NACK）；out / sent：进行中的读事务 */
-    let job = null; let answer = null; let rx = null; let general = null; let out = []; let sent = 0;
+    /* rxActive / general：进行中的写事务（掉电或复位后为 false，余下字节 NACK）；outBuf / sent：进行中的读事务 */
+    let jobName = null; let jobCancel = null; let jobEntry = null; let jobParams = null; let jobAt = 0;
+    let ansName = null; let ansValues = null; let ansLen = 0;
+    const ansBuf = new Uint8Array(9);
+    const outBuf = new Uint8Array(9);
+    let outLen = 0; let sent = 0;
+    const rxBytes = new Uint8Array(8);
+    let rxActive = false; let rxLen = 0; let rxDone = false; let rxEntry = null;
+    let generalActive = false; let generalBytes = 0;
     let measurements = 0; let reads = 0; let unmodeled = 0; let crcErrors = 0; let softResets = 0; let last = null;
+    const EMPTY_PARAMS = [];
 
     const supported = (code) => {
       const entry = COMMANDS[code];
       return entry && featureSet >= (entry.since ?? 0) ? entry : null;
     };
-    const finish = (entry, params, at) => {
-      job = null;
+    const onJobDone = () => {
+      const entry = jobEntry; const params = jobParams; const at = jobAt;
+      jobName = null; jobCancel = null; jobEntry = null; jobParams = null;
       const words = entry.run(chip, params, at);
-      if (!words) { answer = null; return; }
+      if (!words) { ansName = null; ansValues = null; ansLen = 0; return; }
       let values = null;
       if (entry.fields) {
         values = {};
         for (let i = 0; i < entry.fields.length; i++) values[entry.fields[i]] = words[i];
         measurements++; last = values;
       }
-      const bytes = new Uint8Array(words.length * 3);
-      for (let i = 0, p = 0; i < words.length; i++) {
+      let p = 0;
+      for (let i = 0; i < words.length; i++) {
         const w = words[i];
         const hi = (w >> 8) & 0xff; const lo = w & 0xff;
-        bytes[p++] = hi; bytes[p++] = lo; bytes[p++] = crc8Word(hi, lo);
+        ansBuf[p++] = hi; ansBuf[p++] = lo; ansBuf[p++] = crc8Word(hi, lo);
       }
-      answer = { name: entry.name, values, bytes };
+      ansName = entry.name; ansValues = values; ansLen = p;
     };
+    const onSoftResetDone = () => { jobName = null; jobCancel = null; };
     const start = (entry, params) => {
-      answer = null;
-      const at = io.nowUs();
-      job = { name: entry.name, cancel: io.after(entry.us, () => finish(entry, params, at)) };
+      ansName = null; ansValues = null; ansLen = 0;
+      jobName = entry.name; jobEntry = entry; jobParams = params; jobAt = io.nowUs();
+      jobCancel = io.after(entry.us, onJobDone);
     };
     /* 上电、断电、软复位：停掉进行中的命令并丢弃进行中的事务，回到睡眠模式，湿度补偿关闭，基线回初值 */
     const reset = () => {
-      job?.cancel(); job = null; answer = null; rx = null; general = null; out = [];
+      if (jobCancel) { jobCancel(); jobCancel = null; }
+      jobName = null; jobEntry = null; jobParams = null;
+      ansName = null; ansValues = null; ansLen = 0;
+      rxActive = false; rxLen = 0; rxDone = false; rxEntry = null;
+      generalActive = false; generalBytes = 0; outLen = 0; sent = 0;
       Object.assign(chip, { iaqAt: null, baseline: { ...chip.initialBaseline }, inceptive: false, humidity: 0 });
     };
     const softReset = () => {
       reset(); softResets++;
-      job = { name: 'soft_reset', cancel: io.after(SOFT_RESET_US, () => { job = null; }) };
+      jobName = 'soft_reset';
+      jobCancel = io.after(SOFT_RESET_US, onSoftResetDone);
     };
 
     /* 写方向：前两字节是命令；带参数的命令每 3 字节（字 + CRC）校验一次，收齐即执行 */
     const receive = (byte) => {
-      const b = rx.bytes; b.push(byte);
-      if (rx.done || b.length < 2) return;
-      if (b.length === 2) {
-        rx.entry = supported((b[0] << 8) | b[1]);
+      if (rxLen < rxBytes.length) rxBytes[rxLen] = byte;
+      rxLen++;
+      if (rxDone || rxLen < 2) return;
+      if (rxLen === 2) {
+        const code = (rxBytes[0] << 8) | rxBytes[1];
+        rxEntry = supported(code);
         /* 表 10 没有的命令、所选 feature set 还没有的命令：模型不知道真片怎样反应，照常应答但不执行，计 unmodeled（HOST_CONTRACT §9.1） */
-        if (!rx.entry) {
-          rx.done = true; unmodeled++;
-          const code = (b[0] << 8) | b[1];
+        if (!rxEntry) {
+          rxDone = true; unmodeled++;
           io.emit('unmodeled', { reason: COMMANDS[code] ? `command needs feature set 0x${COMMANDS[code].since.toString(16)}` : 'command not in Table 10', command: code });
           return;
         }
       }
-      const got = b.length - 2;
+      const got = rxLen - 2;
       if (got > 0 && got % PARAM_BYTES === 0) {
-        const len = b.length;
-        const hi = b[len - 3]; const lo = b[len - 2]; const crc = b[len - 1];
+        const hi = rxBytes[rxLen - 3]; const lo = rxBytes[rxLen - 2]; const crc = rxBytes[rxLen - 1];
         if (crc8Word(hi, lo) !== crc) {
-          rx.done = true; crcErrors++;
-          io.emit('crc-error', { command: rx.entry.name, word: got / PARAM_BYTES - 1 });
+          rxDone = true; crcErrors++;
+          io.emit('crc-error', { command: rxEntry.name, word: got / PARAM_BYTES - 1 });
           return;
         }
       }
-      if (got === rx.entry.params * PARAM_BYTES) {
-        rx.done = true;
-        const params = Array.from({ length: rx.entry.params }, (_, i) => (b[2 + i * PARAM_BYTES] << 8) | b[3 + i * PARAM_BYTES]);
-        start(rx.entry, params);
+      if (got === rxEntry.params * PARAM_BYTES) {
+        rxDone = true;
+        let params = EMPTY_PARAMS;
+        if (rxEntry.params > 0) {
+          params = new Array(rxEntry.params);
+          for (let i = 0; i < rxEntry.params; i++) params[i] = (rxBytes[2 + i * PARAM_BYTES] << 8) | rxBytes[3 + i * PARAM_BYTES];
+        }
+        start(rxEntry, params);
       }
     };
 
     io.i2c(ADDRESS, {
       /* 执行中所有地址头 NACK；读头有结果才应答 */
-      accept: (write) => !job && (write || answer !== null),
+      accept: (write) => jobName === null && (write || ansName !== null),
       begin(write) {
-        if (write) { rx = { bytes: [], done: false, entry: null }; return; }
-        out = answer.bytes; sent = 0;
-        if (answer.values) { reads++; io.emit('read', { command: answer.name, ...answer.values, reads }); }
-        answer = null;
+        if (write) { rxActive = true; rxLen = 0; rxDone = false; rxEntry = null; return; }
+        for (let i = 0; i < ansLen; i++) outBuf[i] = ansBuf[i];
+        outLen = ansLen; sent = 0;
+        if (ansValues) { reads++; io.emit('read', { command: ansName, ...ansValues, reads }); }
+        ansName = null; ansValues = null; ansLen = 0;
       },
       write(byte) {
-        if (job || !rx) return false;
+        if (jobName !== null || !rxActive) return false;
         receive(byte);
         return true;
       },
-      read: () => out[sent++] ?? 0xff,
+      read: () => (sent < outLen ? outBuf[sent++] : (sent++, 0xff)),
     });
 
     /* General Call（6.4 节）：只认 0x00 后的第一个字节 0x06；软复位清掉 general，之后的字节 NACK */
     io.i2c(GENERAL_CALL, {
-      accept: (write) => write && !job,
-      begin() { general = { bytes: 0 }; },
+      accept: (write) => write && jobName === null,
+      begin() { generalActive = true; generalBytes = 0; },
       write(byte) {
-        if (!general || general.bytes++ > 0 || byte !== GENERAL_RESET) return false;
+        if (!generalActive || generalBytes++ > 0 || byte !== GENERAL_RESET) return false;
         softReset();
         return true;
       },
@@ -214,7 +234,7 @@ export const sgp30 = {
         baseline: { ...chip.baseline }, inceptive: chip.inceptive,
         humidity: chip.humidity ? chip.humidity / 256 : null, humidityRaw: chip.humidity,
         featureSet, serial: `0x${serial.toString(16).padStart(12, '0')}`,
-        busy: job?.name ?? null, pending: answer?.name ?? null,
+        busy: jobName, pending: ansName,
         measurements, reads, unmodeled, crcErrors, softResets, last,
       }),
       /* 断电取消进行中的命令与事务（余下写字节 NACK、读字节 0xFF）；上电即空闲（见文件头） */
