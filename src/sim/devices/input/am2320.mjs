@@ -18,11 +18,6 @@ const environment = inputs({ temperature: num(-40, 80, 25), humidity: num(0, 100
   humidity: ['%RH', 'Relative humidity'],
 });
 
-function withCrc(bytes) {
-  const crc = crc16Modbus(bytes);
-  return [...bytes, crc & 0xff, crc >> 8];
-}
-
 export const am2320 = {
   type: 'am2320',
   chips: ['AM2320', 'AM2320B', 'AM2321', 'AM2322'],
@@ -34,21 +29,31 @@ export const am2320 = {
   create(io) {
     let { temperature, humidity } = io.params;
     let awake = false, wakeups = 0, reads = 0, writes = 0, unmodeled = 0;
-    let cancelSleep, reading = false, request = [], reply = [];
+    let cancelSleep = null, sleepAt = 0, reading = false;
+    const reqBuf = [];
+    const replyBuf = new Uint8Array(16);
+    let replyLen = 0, replyPos = 0;
     const registers = new Uint8Array(0x20);
     registers.set([0x02, 0x32, 0x01, 0x01, 0x02, 0x03, 0x04], 0x08);
 
     function sleep() {
       awake = false;
       reading = false;
-      request = [];
-      reply = [];
-      cancelSleep = undefined;
+      reqBuf.length = 0;
+      replyLen = 0; replyPos = 0;
+      cancelSleep = null;
     }
 
+    const onSleepTimer = () => {
+      cancelSleep = null;
+      const rem = sleepAt - io.nowUs();
+      if (rem > 0) { cancelSleep = io.after(rem, onSleepTimer); return; }
+      sleep();
+    };
+
     function activity() {
-      cancelSleep?.();
-      cancelSleep = io.after(SLEEP_US, sleep);
+      sleepAt = io.nowUs() + SLEEP_US;
+      if (!cancelSleep) cancelSleep = io.after(SLEEP_US, onSleepTimer);
     }
 
     function unsupported(reason, data = {}) {
@@ -56,36 +61,55 @@ export const am2320 = {
       io.emit('unmodeled', { reason, ...data });
     }
 
-    function execute(bytes) {
-      const [fn, start, count] = bytes;
+    function setReplyByte(b) {
+      replyBuf[0] = b;
+      const crc = crc16Modbus(replyBuf, 0, 1);
+      replyBuf[1] = crc & 0xff; replyBuf[2] = crc >> 8;
+      replyLen = 3; replyPos = 0;
+    }
+
+    function execute() {
+      const len = reqBuf.length;
+      const fn = reqBuf[0]; const start = reqBuf[1]; const count = reqBuf[2];
       if (fn === 0x03) {
-        if (bytes.length !== 3 || !count || count > 10 || start + count > registers.length) return [0x81];
+        if (len !== 3 || !count || count > 10 || start + count > registers.length) { setReplyByte(0x81); return; }
         const rh = Math.round(humidity * 10);
         const temp = Math.round(Math.abs(temperature) * 10) | (temperature < 0 ? 0x8000 : 0);
-        registers.set([rh >> 8, rh & 0xff, temp >> 8, temp & 0xff]);
+        registers[0] = rh >> 8; registers[1] = rh & 0xff;
+        registers[2] = temp >> 8; registers[3] = temp & 0xff;
         reads++;
-        return [fn, count, ...registers.subarray(start, start + count)];
+        replyBuf[0] = fn; replyBuf[1] = count;
+        for (let i = 0; i < count; i++) replyBuf[2 + i] = registers[start + i];
+        const bodyLen = 2 + count;
+        const crc = crc16Modbus(replyBuf, 0, bodyLen);
+        replyBuf[bodyLen] = crc & 0xff; replyBuf[bodyLen + 1] = crc >> 8;
+        replyLen = bodyLen + 2; replyPos = 0;
+        return;
       }
       if (fn === 0x10) {
-        if (!count || count > 10 || bytes.length !== count + 5) return [0x82];
-        if (crc16Modbus(bytes) !== 0) return [0x83];
-        if (start < 0x0f || start + count > 0x14 || (start === 0x0f && count !== 1)) return [0x84];
-        registers.set(bytes.slice(3, -2), start);
+        if (!count || count > 10 || len !== count + 5) { setReplyByte(0x82); return; }
+        if (crc16Modbus(reqBuf, 0, len) !== 0) { setReplyByte(0x83); return; }
+        if (start < 0x0f || start + count > 0x14 || (start === 0x0f && count !== 1)) { setReplyByte(0x84); return; }
+        for (let i = 0; i < count; i++) registers[start + i] = reqBuf[3 + i];
         writes++;
-        return [fn, start, count];
+        replyBuf[0] = fn; replyBuf[1] = start; replyBuf[2] = count;
+        const crc = crc16Modbus(replyBuf, 0, 3);
+        replyBuf[3] = crc & 0xff; replyBuf[4] = crc >> 8;
+        replyLen = 5; replyPos = 0;
+        return;
       }
-      unsupported('unknown function', { bytes });
-      return [0x80];
+      unsupported('unknown function', { bytes: reqBuf.slice() });
+      setReplyByte(0x80);
     }
 
     // Both STOP and a repeated address phase terminate the preceding command.
     function finish() {
-      if (reading) reply = [];
+      if (reading) { replyLen = 0; replyPos = 0; }
       reading = false;
-      if (request.length) {
+      if (reqBuf.length) {
         // A single zero is also used as a wake pulse by the Adafruit driver.
-        if (!(request.length === 1 && request[0] === 0)) reply = withCrc(execute(request));
-        request = [];
+        if (!(reqBuf.length === 1 && reqBuf[0] === 0)) execute();
+        reqBuf.length = 0;
       }
     }
 
@@ -97,7 +121,7 @@ export const am2320 = {
         }
         finish();
         activity();
-        if (!write && !reply.length) {
+        if (!write && replyPos >= replyLen) {
           unsupported('read without a prepared response');
           return false;
         }
@@ -107,13 +131,13 @@ export const am2320 = {
       write(byte) {
         if (!awake) return false;
         activity();
-        request.push(byte);
+        reqBuf.push(byte);
         return true;
       },
       read() {
         if (!awake) return 0xff;
         activity();
-        return reply.shift() ?? 0xff;
+        return replyPos < replyLen ? replyBuf[replyPos++] : 0xff;
       },
       end() { if (awake) { finish(); activity(); } },
     });
@@ -121,7 +145,7 @@ export const am2320 = {
     return {
       state: () => ({ temperature, humidity, awake, wakeups, reads, writes, unmodeled }),
       power() {
-        cancelSleep?.();
+        if (cancelSleep) { cancelSleep(); cancelSleep = null; }
         sleep();
         registers.fill(0, 0x0f, 0x14);
       },

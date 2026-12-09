@@ -14,22 +14,11 @@ import { observe } from '../define.mjs';
 const freshChip = () => ({
   sysEn: false, lcdOn: false, bias: '1/2', commons: 2, clockSource: 'rc-256k',
   toneOn: false, toneHz: 4096, testMode: false, timerMode: 'off', timeBaseHz: 128, irqEn: false,
-  ram: Array(32).fill(0), writes: 0, commands: 0, unmodeled: 0,
+  ram: new Uint8Array(32), writes: 0, commands: 0, unmodeled: 0,
 });
 
-const settings = {
-  0x00: { sysEn: false }, 0x01: { sysEn: true },
-  0x02: { lcdOn: false }, 0x03: { lcdOn: true },
-  0x04: { timerMode: 'off' }, 0x05: { timerMode: 'off' },
-  0x06: { timerMode: 'timer' }, 0x07: { timerMode: 'wdt' },
-  0x08: { toneOn: false }, 0x09: { toneOn: true },
-  0x14: { clockSource: 'xtal-32k' }, 0x18: { clockSource: 'rc-256k' }, 0x1c: { clockSource: 'ext-256k' },
-  0x40: { toneHz: 4096 }, 0x60: { toneHz: 2048 },
-  0x80: { irqEn: false }, 0x88: { irqEn: true },
-  0xe0: { testMode: false }, 0xe3: { testMode: true },
-};
-
-const segmentCounts = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+const P_IDLE = 0; const P_ID = 1; const P_CMD = 2; const P_ADDR = 3; const P_WRITE = 4; const P_READ = 5;
+const segmentCounts = new Uint8Array([0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4]);
 
 export const ht1621b = {
   type: 'ht1621b', chips: ['HT1621', 'HT1621B', 'TM1621', 'TM1621B'],
@@ -40,13 +29,14 @@ export const ht1621b = {
   }, { toneHz: 'Hz', timeBaseHz: 'Hz' }),
   create(io) {
     let chip = freshChip();
-    let phase = 'idle', mode = 0, count = 0, word = 0, address = 0;
+    const hasRd = io.has('rd');
+    let phase = P_IDLE, mode = 0, count = 0, word = 0, address = 0;
     let wr = io.level('wr');
-    let rd = io.has('rd') ? io.level('rd') : null;
+    let rd = hasRd ? io.level('rd') : null;
 
     function frame(selected) {
-      if (phase === 'read') io.drive('data', null);
-      phase = selected ? 'id' : 'idle';
+      if (phase === P_READ) io.drive('data', null);
+      phase = selected ? P_ID : P_IDLE;
       count = 0;
       word = 0;
     }
@@ -58,15 +48,35 @@ export const ht1621b = {
 
     function command(cmd) {
       chip.commands++;
-      if (settings[cmd]) Object.assign(chip, settings[cmd]);
-      else if (cmd >= 0x20 && cmd <= 0x2b) {
-        chip.bias = cmd & 1 ? '1/3' : '1/2';
-        chip.commons = 2 + ((cmd >> 2) & 3);
-      } else if (cmd >= 0xa0 && cmd <= 0xa7) {
-        chip.timeBaseHz = 2 ** (cmd & 7);
-      } else if (cmd < 0x0c || cmd > 0x0f) {
-        unsupported({ command: cmd });
-      } // CLR TIMER / CLR WDT clear internal counters with no connected IRQ output.
+      switch (cmd) {
+        case 0x00: chip.sysEn = false; break;
+        case 0x01: chip.sysEn = true; break;
+        case 0x02: chip.lcdOn = false; break;
+        case 0x03: chip.lcdOn = true; break;
+        case 0x04: case 0x05: chip.timerMode = 'off'; break;
+        case 0x06: chip.timerMode = 'timer'; break;
+        case 0x07: chip.timerMode = 'wdt'; break;
+        case 0x08: chip.toneOn = false; break;
+        case 0x09: chip.toneOn = true; break;
+        case 0x14: chip.clockSource = 'xtal-32k'; break;
+        case 0x18: chip.clockSource = 'rc-256k'; break;
+        case 0x1c: chip.clockSource = 'ext-256k'; break;
+        case 0x40: chip.toneHz = 4096; break;
+        case 0x60: chip.toneHz = 2048; break;
+        case 0x80: chip.irqEn = false; break;
+        case 0x88: chip.irqEn = true; break;
+        case 0xe0: chip.testMode = false; break;
+        case 0xe3: chip.testMode = true; break;
+        default:
+          if (cmd >= 0x20 && cmd <= 0x2b) {
+            chip.bias = cmd & 1 ? '1/3' : '1/2';
+            chip.commons = 2 + ((cmd >> 2) & 3);
+          } else if (cmd >= 0xa0 && cmd <= 0xa7) {
+            chip.timeBaseHz = 1 << (cmd & 7);
+          } else if (cmd < 0x0c || cmd > 0x0f) {
+            unsupported({ command: cmd });
+          } // CLR TIMER / CLR WDT clear internal counters with no connected IRQ output.
+      }
       io.mark();
     }
 
@@ -74,48 +84,42 @@ export const ht1621b = {
     io.onPin('wr', (level) => {
       const rising = wr === 0 && level === 1;
       wr = level;
-      if (!rising || phase === 'idle' || phase === 'read') return;
+      if (!rising || phase === P_IDLE || phase === P_READ) return;
       const bit = io.level('data') === 1 ? 1 : 0;
-      if (phase === 'write') word |= bit << count;
-      else word = (word << 1) | bit;
+      if (phase === P_WRITE) {
+        word |= bit << count;
+        if (++count < 4) return;
+        chip.ram[address] = word;
+        address = (address + 1) & 31;
+        chip.writes++;
+        io.mark();
+        count = 0; word = 0;
+        return;
+      }
+      word = (word << 1) | bit;
       count++;
-      switch (phase) {
-        case 'id':
-          if (count < 3) return;
-          mode = word;
-          if (mode === 4) phase = 'command';
-          else if (mode === 5 || mode === 6) phase = 'address';
-          else {
-            phase = 'idle';
-            unsupported({ mode });
-            io.mark();
-          }
-          break;
-        case 'command':
-          if (count < 9) return;
-          command(word >> 1);
-          break;
-        case 'address':
-          if (count < 6) return;
-          address = word & 31;
-          phase = mode === 5 ? 'write' : 'read';
-          break;
-        case 'write':
-          if (count < 4) return;
-          chip.ram[address] = word;
-          address = (address + 1) & 31;
-          chip.writes++;
-          io.mark();
-          break;
+      if (phase === P_ADDR) {
+        if (count < 6) return;
+        address = word & 31;
+        phase = mode === 5 ? P_WRITE : P_READ;
+      } else if (phase === P_ID) {
+        if (count < 3) return;
+        mode = word;
+        if (mode === 4) phase = P_CMD;
+        else if (mode === 5 || mode === 6) phase = P_ADDR;
+        else { phase = P_IDLE; unsupported({ mode }); io.mark(); }
+      } else { // P_CMD
+        if (count < 9) return;
+        command(word >> 1);
       }
       count = 0;
       word = 0;
     });
 
-    if (io.has('rd')) io.onPin('rd', (level) => {
+    if (hasRd) io.onPin('rd', (level) => {
       const falling = rd === 1 && level === 0;
       rd = level;
-      if (!falling || phase !== 'read') return;
+      if (!falling || phase !== P_READ) return;
       io.drive('data', (chip.ram[address] >> count) & 1);
       if (++count === 4) {
         count = 0;
@@ -124,15 +128,17 @@ export const ht1621b = {
     });
 
     return {
-      state: () => ({
-        ...chip, ram: chip.ram.slice(), on: chip.sysEn && chip.lcdOn,
-        litSegments: chip.ram.reduce((sum, nibble) => sum + segmentCounts[nibble], 0),
-      }),
+      state: () => {
+        let lit = 0;
+        const ramArr = new Array(32);
+        for (let i = 0; i < 32; i++) { const n = chip.ram[i]; ramArr[i] = n; lit += segmentCounts[n]; }
+        return { ...chip, ram: ramArr, on: chip.sysEn && chip.lcdOn, litSegments: lit };
+      },
       power() {
         frame(false);
         chip = freshChip();
         wr = io.level('wr');
-        rd = io.has('rd') ? io.level('rd') : null;
+        rd = hasRd ? io.level('rd') : null;
         io.mark();
       },
     };

@@ -14,8 +14,14 @@ const le16 = (a, i) => a[i] | ((a[i + 1] ?? 0) << 8);
 const freshRegs = (xBytes, lines) => ({ entry: 3, xMin: 0, xMax: xBytes - 1, yMin: 0, yMax: lines - 1, x: 0, y: 0, sleeping: false, bwOption: 0, redOption: 0 });
 
 /* Display Update Control 1 的 RAM 内容选项（每个 RAM 一个半字节）：0 原样、4 当作全 0、8 反相；刷新时按它把 RAM 落到面板，所以电子纸的“反色”就在面板内容里 */
-const RAM_OPTION = { 0: (ram) => ram, 4: (ram) => new Uint8Array(ram.length), 8: (ram) => ram.map((b) => b ^ 0xff) };
-const shown = (ram, option) => (RAM_OPTION[option] ?? RAM_OPTION[0])(ram);
+function applyRamOption(dst, src, option) {
+  if (option === 4) { dst.fill(0); return; }
+  if (option === 8) {
+    for (let i = 0, len = src.length; i < len; i++) dst[i] = src[i] ^ 0xff;
+    return;
+  }
+  dst.set(src);
+}
 
 /* 设置类命令：收够字节数即生效 */
 const SETTERS = {
@@ -57,12 +63,14 @@ export const ssd1680 = {
     const xBytes = Math.ceil(width / 8); const size = xBytes * height;
     const panelBw = new Uint8Array(size).fill(0xff); const panelRed = new Uint8Array(size);
     let ramBw = new Uint8Array(size).fill(0xff); let ramRed = new Uint8Array(size);
-    let r = freshRegs(xBytes, height); let cmd = null; let args = []; let busy = false; let refreshes = 0;
+    let r = freshRegs(xBytes, height); let cmd = null; const args = []; let busy = false; let refreshes = 0;
     let cachedBw = null; let cachedRed = null;
     const setBusy = (on) => { busy = on; io.drive('busy', on ? 1 : 0); };
     const hold = (ms, done) => { setBusy(true); io.after(ms * 1000, () => { setBusy(false); done?.(); }); };
     const refresh = () => hold(refreshMs, () => {
-      panelBw.set(shown(ramBw, r.bwOption)); panelRed.set(shown(ramRed, r.redOption)); refreshes++;
+      applyRamOption(panelBw, ramBw, r.bwOption);
+      applyRamOption(panelRed, ramRed, r.redOption);
+      refreshes++;
       cachedBw = null; cachedRed = null;
       io.emit('refresh', { refreshes, ...panelFrames() });
     });
@@ -71,13 +79,18 @@ export const ssd1680 = {
     const softReset = () => { const sleeping = r.sleeping; r = freshRegs(xBytes, height); r.sleeping = sleeping; hold(10); };
     const command = (b) => {
       if (r.sleeping) return;
-      cmd = b; args = [];
+      cmd = b; args.length = 0;
       if (b === CMD.SWRESET) softReset();
       if (b === CMD.ACTIVATE) refresh();
     };
     const writeRam = (ram, b) => {
       if (r.y < height && r.x < xBytes) ram[r.y * xBytes + r.x] = b;
-      step(r);
+      if (r.entry === 3) {
+        if (++r.x > r.xMax) {
+          r.x = r.xMin;
+          if (++r.y > r.yMax) r.y = r.yMin;
+        }
+      } else step(r);
     };
     const data = (b) => {
       if (r.sleeping) return;
@@ -87,7 +100,7 @@ export const ssd1680 = {
       const op = SETTERS[cmd];
       if (!op) return;
       args.push(b);
-      if (args.length === op.n) { op.run(r, args); args = []; }
+      if (args.length === op.n) { op.run(r, args); args.length = 0; }
     };
     const hardReset = () => { r = freshRegs(xBytes, height); cmd = null; setBusy(false); };
     dcSpi(io, { command, data, reset: hardReset });
