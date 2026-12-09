@@ -535,6 +535,13 @@ export const espAt = {
     const restart = () => { halt(); io.emit('restart', {}); boot(); io.mark(); };
     boot();
 
+    const pubState = () => ({
+      connected: Boolean(joined),
+      ip: joined?.ip ?? null,
+      links: linkCount(),
+      bytesSent,
+      bytesReceived,
+    });
     const state = () => ({
       baud: wireBaud, ready, mode: cur.mode, connected: Boolean(joined), ip: joined?.ip ?? null,
       wifi: joined ? { ssid: joined.ssid, ip: joined.ip, gateway: joined.gateway, netmask: joined.netmask, mac: joined.mac } : null,
@@ -547,7 +554,7 @@ export const espAt = {
     });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power: (on) => { halt(); if (on) boot(); io.mark(); },
     };
   },

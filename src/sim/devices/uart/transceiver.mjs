@@ -82,7 +82,9 @@ export const rs485 = {
       }
     }
     const charUs = (BITS_PER_CHAR * 1e6) / baud;
-    const level = (pin) => (io.has(pin) ? io.level(pin) : tied[pin] ?? null);
+    const hasDe = io.has('de');
+    const hasRe = io.has('re');
+    const level = (pin) => (pin === 'de' ? (hasDe ? io.level('de') : tied.de ?? null) : (hasRe ? io.level('re') : tied.re ?? null));
     let sent = 0; let dropped = 0; let truncated = 0; let blocked = 0; let delivered = 0; let echoed = 0; let collisions = 0; let unmodeled = 0; let busBytes = 0;
     const bus = []; const collisionsAt = [];
     const gap = (reason, extra = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...extra }); io.mark(); };
@@ -163,12 +165,23 @@ export const rs485 = {
       io.emit('bus', { from: 'mcu', byte: b });
     }
 
-    const state = () => {
+    const pubState = () => {
       const autoDriving = autoDirection ? Boolean(ro.hostSending?.()) : false;
+      const de = autoDirection ? null : level('de');
+      const re = autoDirection ? null : level('re');
+      return {
+        driver: autoDirection ? autoDriving : (de === null ? null : de === 1),
+        receiver: autoDirection ? !autoDriving : (re === null ? null : re === 0),
+        busBytes,
+        collisions,
+      };
+    };
+    const state = () => {
+      const pub = pubState();
       return {
         chip, baud, autoDirection,
-        driver: autoDirection ? autoDriving : (level('de') === null ? null : level('de') === 1),
-        receiver: autoDirection ? !autoDriving : (level('re') === null ? null : level('re') === 0),
+        driver: pub.driver,
+        receiver: pub.receiver,
         busBytes, sent, dropped, truncated, blocked, delivered, echoed, collisions, collisionsAt: [...collisionsAt], unmodeled,
         bus: bus.map(({ from, atUs, bytes }) => ({ from, atUs, hex: Buffer.from(bytes).toString('hex'), bytes: bytes.length })),
         modbus: slave ? slave.state() : null,
@@ -176,7 +189,7 @@ export const rs485 = {
     };
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power: (on) => { if (!on) { for (const cancel of [...timers]) cancel(); slave?.cancel(); otherBusyUntil = -Infinity; queueEnd = -Infinity; } },
       actions: {
         send(args) { const bytes = peerBytes(args); io.emit('serial', serialEvent('tx', bytes)); sendSequence('scene', [...bytes]); },

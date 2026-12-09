@@ -330,15 +330,30 @@ export const serialHmi = {
     };
     later(0, boot);
 
+    const pageAttributes = (pageIndex) => {
+      const src = comps[pageIndex];
+      const out = {};
+      for (const n in src) {
+        const attrs = src[n].attrs;
+        const copy = {};
+        for (const k in attrs) {
+          const v = attrs[k];
+          copy[k] = typeof v === 'string' ? show(v) : v;
+        }
+        out[n] = copy;
+      }
+      return out;
+    };
+    const pubState = () => ({ page, pageName: project[page].name, attributes: pageAttributes(page) });
     const state = () => ({
       model: io.params.model, baud, bkcmd, sleep: sleeping, page, pageName: project[page].name,
-      attributes: Object.fromEntries(Object.entries(comps[page]).map(([n, c]) => [n, Object.fromEntries(Object.entries(c.attrs).map(([k, v]) => [k, typeof v === 'string' ? show(v) : v]))])),
+      attributes: pageAttributes(page),
       pages: Object.fromEntries(project.map((p, i) => [p.name, Object.fromEntries(Object.entries(comps[i]).filter(([, c]) => i === page || c.def.global).map(([n, c]) => [n, Object.fromEntries(Object.entries(c.attrs).map(([k, v]) => [k, typeof v === 'string' ? show(v) : v]))]))])),
       system: { ...system }, log: readLog(), touches: touches.map((t) => ({ ...t })), commands, unmodeled,
     });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power: (on) => { for (const cancel of [...timers]) cancel(); wire.cancel(); if (on) later(0, boot); },
       actions: {
         touch({ component, event = 'tap', value }) {

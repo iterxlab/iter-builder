@@ -491,6 +491,12 @@ export const atModem = {
     };
     powerUp();
 
+    const pubState = () => ({
+      registered: registered(),
+      smsSent: sent.length,
+      lastSms: sent.length ? { to: sent[sent.length - 1].to, text: sent[sent.length - 1].text } : null,
+      call: call.state,
+    });
     const state = () => ({
       model: io.params.model, baud, ready, ...scene, registered: registered(), commands, unmodeled,
       settings: { echo: line.settings.echo, verbose: line.settings.verbose, cmee: settings.cmee, cmgf: settings.cmgf, cscs: settings.cscs, cnmi: settings.cnmi, csdh: settings.csdh, clip: settings.clip, cfun: settings.cfun, reg: { ...settings.reg }, vendor: { ...settings.vendor } },
@@ -499,7 +505,7 @@ export const atModem = {
     });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power: (on) => {
         for (const cancel of [...timers]) cancel();
         wire.cancel();
