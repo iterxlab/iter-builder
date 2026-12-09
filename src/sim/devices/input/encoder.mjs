@@ -69,7 +69,7 @@ export const rotaryEncoder = {
     let powered = true; let position = 0; let quadrature = 0; let pressed = false; let presses = 0;
     /* hold 的松开时刻（绝对微秒）；手的动作与供电无关，断电也保留 */
     let releaseAt = null;
-    let timer = null; let holdTimer = null; let published = null;
+    let timer = null; let holdTimer = null; let pubPos = NaN; let pubQuad = NaN;
     /* 机械时间线：排好的转动 { t0, stepUs, dir, count, done, edge }，t0 是绝对时刻；done = 这一段已到达的定位数，edge = 当前这一格已发生的触点变化数 */
     const plan = [];
     const on = { a: false, b: false };
@@ -86,22 +86,24 @@ export const rotaryEncoder = {
       }
     };
 
-    /* 从定位 d 向 dir 走一格途中的触点变化，按走过的比例排序；接通区边界在 onFrom + 180k */
-    const crossings = (d, dir) => {
-      const lo = Math.min(d, d + dir) * degPerDetent; const hi = lo + degPerDetent; const out = [];
+    /* 从定位 0 向 dir 走一格途中的触点变化，按走过的比例排序；每格电角度均为 180° 的整数倍，因此各格比例相同 */
+    const crossings = (dir) => {
+      const lo = Math.min(0, dir) * degPerDetent; const hi = lo + degPerDetent; const out = [];
       for (const key of CONTACTS) {
         for (let e = onFrom[key] + 180 * Math.ceil((lo - onFrom[key]) / 180); e < hi; e += 180) {
-          if (e > lo) out.push({ key, frac: Math.abs(e / degPerDetent - d) });
+          if (e > lo) out.push({ key, frac: Math.abs(e / degPerDetent) });
         }
       }
       return out.sort((x, y) => x.frac - y.frac);
     };
+    const crossingsPos = crossings(1);
+    const crossingsNeg = crossings(-1);
     /* 时间线上的下一件机械事件：当前这一格里还没发生的触点变化，否则是到达下一个定位点 */
     const next = () => {
       const job = plan[0];
       if (!job) return null;
       const startAt = job.t0 + job.done * job.stepUs;
-      const edge = crossings(position, job.dir)[job.edge];
+      const edge = (job.dir > 0 ? crossingsPos : crossingsNeg)[job.edge];
       return edge ? { at: startAt + edge.frac * job.stepUs, key: edge.key } : { at: startAt + job.stepUs, key: null };
     };
     /* 执行一件机械事件；live 为真时按需抖动地送到引脚，补齐（断电期间到点的）只记进触点状态，不抖动 */
@@ -151,9 +153,8 @@ export const rotaryEncoder = {
       },
       publish() {
         sync();
-        const key = `${position}|${quadrature}`;
-        if (key === published) return null;
-        published = key;
+        if (position === pubPos && quadrature === pubQuad) return null;
+        pubPos = position; pubQuad = quadrature;
         return { kind: 'position', data: { position, quadrature } };
       },
       power: (up) => {

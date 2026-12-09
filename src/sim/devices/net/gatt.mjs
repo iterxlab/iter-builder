@@ -46,18 +46,59 @@ export function canonicalUuid(text) {
   return full.endsWith(SIG_BASE_TAIL) ? shortSig(full.slice(0, 8)) : full;
 }
 
+const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const SIG_BASE_LE = [0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00];
+const UUID128_HEX_OFF = [34, 32, 30, 28, 26, 24, 21, 19, 16, 14, 11, 9, 6, 4, 2, 0];
+const hexNibble = (c) => (c <= 57 ? c - 48 : c <= 70 ? c - 55 : c - 87);
+const hexByte = (s, i) => (hexNibble(s.charCodeAt(i)) << 4) | hexNibble(s.charCodeAt(i + 1));
+
 /** 线上的 UUID 是小端字节（2、4 或 16 字节）；输出规范形式 */
 export function uuidText(bytes) {
-  if (bytes.length === 2) return bytes.readUInt16LE(0).toString(16).padStart(4, '0');
+  const len = bytes.length;
+  if (len === 2) return HEX_BYTE[bytes[1]] + HEX_BYTE[bytes[0]];
+  if (len === 4) {
+    if (bytes[3] === 0 && bytes[2] === 0) return HEX_BYTE[bytes[1]] + HEX_BYTE[bytes[0]];
+    return HEX_BYTE[bytes[3]] + HEX_BYTE[bytes[2]] + HEX_BYTE[bytes[1]] + HEX_BYTE[bytes[0]];
+  }
+  if (len === 16) {
+    if (
+      bytes[0] === 0xfb && bytes[1] === 0x34 && bytes[2] === 0x9b && bytes[3] === 0x5f
+      && bytes[4] === 0x80 && bytes[5] === 0 && bytes[6] === 0 && bytes[7] === 0x80
+      && bytes[8] === 0 && bytes[9] === 0x10 && bytes[10] === 0 && bytes[11] === 0
+    ) {
+      if (bytes[15] === 0 && bytes[14] === 0) return HEX_BYTE[bytes[13]] + HEX_BYTE[bytes[12]];
+      return HEX_BYTE[bytes[15]] + HEX_BYTE[bytes[14]] + HEX_BYTE[bytes[13]] + HEX_BYTE[bytes[12]];
+    }
+    return `${HEX_BYTE[bytes[15]]}${HEX_BYTE[bytes[14]]}${HEX_BYTE[bytes[13]]}${HEX_BYTE[bytes[12]]}-${HEX_BYTE[bytes[11]]}${HEX_BYTE[bytes[10]]}-${HEX_BYTE[bytes[9]]}${HEX_BYTE[bytes[8]]}-${HEX_BYTE[bytes[7]]}${HEX_BYTE[bytes[6]]}-${HEX_BYTE[bytes[5]]}${HEX_BYTE[bytes[4]]}${HEX_BYTE[bytes[3]]}${HEX_BYTE[bytes[2]]}${HEX_BYTE[bytes[1]]}${HEX_BYTE[bytes[0]]}`;
+  }
   const h = Buffer.from(bytes).reverse().toString('hex');
   return canonicalUuid(h) ?? h;
 }
 
+function writeUuidBytes(out, pos, canonical) {
+  const len = canonical.length;
+  if (len === 4) {
+    out[pos] = hexByte(canonical, 2);
+    out[pos + 1] = hexByte(canonical, 0);
+    return pos + 2;
+  }
+  if (len === 8) {
+    for (let i = 0; i < 12; i++) out[pos + i] = SIG_BASE_LE[i];
+    out[pos + 12] = hexByte(canonical, 6);
+    out[pos + 13] = hexByte(canonical, 4);
+    out[pos + 14] = hexByte(canonical, 2);
+    out[pos + 15] = hexByte(canonical, 0);
+    return pos + 16;
+  }
+  for (let i = 0; i < 16; i++) out[pos + i] = hexByte(canonical, UUID128_HEX_OFF[i]);
+  return pos + 16;
+}
+
 /** 规范形式 → 线上字节：4 位是 16 位 UUID（2 字节）；其余一律展开成 128 位（16 字节）——ATT 只有 16 位与 128 位两种（Vol 3 Part F §3.2.1），32 位 UUID 上线前要展开 */
 export function uuidBytes(canonical) {
-  if (canonical.length === 4) return Buffer.from([parseInt(canonical.slice(2), 16), parseInt(canonical.slice(0, 2), 16)]);
-  const full = canonical.length === 8 ? `${canonical}${SIG_BASE_TAIL}` : canonical;
-  return Buffer.from(full.replace(/-/g, ''), 'hex').reverse();
+  const out = Buffer.allocUnsafe(canonical.length === 4 ? 2 : 16);
+  writeUuidBytes(out, 0, canonical);
+  return out;
 }
 
 /* 广播数据的 AD 类型（Core Specification Supplement Part A §1，Assigned Numbers 2.3） */
@@ -69,38 +110,124 @@ export const AD_TYPE = {
 /** 广播数据 [长度, 类型, 内容]* → {name, services, manufacturerData（hex）, serviceData: [{uuid, data（hex）}], txPower, flags} */
 export function parseAd(data) {
   const out = { name: null, services: [], manufacturerData: null, serviceData: [], txPower: null, flags: null };
-  for (let at = 0; at < data.length && data[at];) {
-    const length = data[at]; const type = data[at + 1]; const value = data.subarray(at + 2, at + 1 + length);
-    if (type === AD_TYPE.NAME || type === AD_TYPE.NAME_SHORT) out.name = value.toString();
-    if (type === AD_TYPE.UUID16 || type === AD_TYPE.UUID16_MORE) for (let i = 0; i + 2 <= value.length; i += 2) out.services.push(uuidText(value.subarray(i, i + 2)));
-    if (type === AD_TYPE.UUID32 || type === AD_TYPE.UUID32_MORE) for (let i = 0; i + 4 <= value.length; i += 4) out.services.push(uuidText(value.subarray(i, i + 4)));
-    if (type === AD_TYPE.UUID128 || type === AD_TYPE.UUID128_MORE) for (let i = 0; i + 16 <= value.length; i += 16) out.services.push(uuidText(value.subarray(i, i + 16)));
-    if (type === AD_TYPE.MANUFACTURER) out.manufacturerData = value.toString('hex');
-    if (type === AD_TYPE.SERVICE_DATA16 && value.length >= 2) out.serviceData.push({ uuid: uuidText(value.subarray(0, 2)), data: value.subarray(2).toString('hex') });
-    if (type === AD_TYPE.TX_POWER && value.length === 1) out.txPower = value.readInt8(0);
-    if (type === AD_TYPE.FLAGS && value.length >= 1) out.flags = value[0];
+  const total = data.length;
+  for (let at = 0; at < total && data[at];) {
+    const length = data[at];
+    const type = data[at + 1];
+    const valStart = at + 2;
+    const valEnd = Math.min(total, at + 1 + length);
+    const valLen = valEnd > valStart ? valEnd - valStart : 0;
+    switch (type) {
+      case AD_TYPE.NAME:
+      case AD_TYPE.NAME_SHORT:
+        out.name = Buffer.isBuffer(data) ? data.toString('utf8', valStart, valEnd) : Buffer.from(data.subarray(valStart, valEnd)).toString();
+        break;
+      case AD_TYPE.UUID16:
+      case AD_TYPE.UUID16_MORE:
+        for (let i = valStart; i + 2 <= valEnd; i += 2) out.services.push(HEX_BYTE[data[i + 1]] + HEX_BYTE[data[i]]);
+        break;
+      case AD_TYPE.UUID32:
+      case AD_TYPE.UUID32_MORE:
+        for (let i = valStart; i + 4 <= valEnd; i += 4) out.services.push(uuidText(data.subarray(i, i + 4)));
+        break;
+      case AD_TYPE.UUID128:
+      case AD_TYPE.UUID128_MORE:
+        for (let i = valStart; i + 16 <= valEnd; i += 16) out.services.push(uuidText(data.subarray(i, i + 16)));
+        break;
+      case AD_TYPE.MANUFACTURER:
+        out.manufacturerData = Buffer.isBuffer(data) ? data.toString('hex', valStart, valEnd) : Buffer.from(data.subarray(valStart, valEnd)).toString('hex');
+        break;
+      case AD_TYPE.SERVICE_DATA16:
+        if (valLen >= 2) {
+          const hex = Buffer.isBuffer(data) ? data.toString('hex', valStart + 2, valEnd) : Buffer.from(data.subarray(valStart + 2, valEnd)).toString('hex');
+          out.serviceData.push({ uuid: HEX_BYTE[data[valStart + 1]] + HEX_BYTE[data[valStart]], data: hex });
+        }
+        break;
+      case AD_TYPE.TX_POWER:
+        if (valLen === 1) { const b = data[valStart]; out.txPower = b > 127 ? b - 256 : b; }
+        break;
+      case AD_TYPE.FLAGS:
+        if (valLen >= 1) out.flags = data[valStart];
+        break;
+    }
     at += length + 1;
   }
   return out;
 }
 
-const field = (type, value) => Buffer.concat([Buffer.from([value.length + 1, type]), value]);
-
 /** 按 AD 结构编码：flags、name（Complete Local Name）、services（16 位与 128 位各一条完整列表）、txPower、serviceData、manufacturerData（hex，含小端公司 ID）。 */
 export function encodeAd({ flags = null, name = null, services = [], txPower = null, serviceData = [], manufacturerData = null }) {
-  const parts = [];
-  if (flags !== null) parts.push(field(AD_TYPE.FLAGS, Buffer.from([flags])));
-  const short = services.filter((u) => u.length === 4).map(uuidBytes); const long = services.filter((u) => u.length !== 4).map(uuidBytes);
-  if (short.length) parts.push(field(AD_TYPE.UUID16, Buffer.concat(short)));
-  if (long.length) parts.push(field(AD_TYPE.UUID128, Buffer.concat(long)));
-  if (txPower !== null) parts.push(field(AD_TYPE.TX_POWER, Buffer.from([txPower & 0xff])));
-  for (const s of serviceData) parts.push(field(AD_TYPE.SERVICE_DATA16, Buffer.concat([uuidBytes(s.uuid), Buffer.from(s.data, 'hex')])));
-  if (manufacturerData !== null) parts.push(field(AD_TYPE.MANUFACTURER, Buffer.from(manufacturerData, 'hex')));
-  if (name) parts.push(field(AD_TYPE.NAME, Buffer.from(name)));
-  return Buffer.concat(parts);
+  let shortCount = 0;
+  let longCount = 0;
+  for (let i = 0; i < services.length; i++) {
+    if (services[i].length === 4) shortCount++;
+    else longCount++;
+  }
+  const mfgLen = manufacturerData !== null ? manufacturerData.length >> 1 : 0;
+  const nameLen = name ? Buffer.byteLength(name, 'utf8') : 0;
+  let total = 0;
+  if (flags !== null) total += 3;
+  if (shortCount) total += 2 + shortCount * 2;
+  if (longCount) total += 2 + longCount * 16;
+  if (txPower !== null) total += 3;
+  for (let i = 0; i < serviceData.length; i++) {
+    const s = serviceData[i];
+    total += 2 + (s.uuid.length === 4 ? 2 : 16) + (s.data.length >> 1);
+  }
+  if (manufacturerData !== null) total += 2 + mfgLen;
+  if (name) total += 2 + nameLen;
+
+  const out = Buffer.allocUnsafe(total);
+  let pos = 0;
+  if (flags !== null) {
+    out[pos++] = 2; out[pos++] = AD_TYPE.FLAGS; out[pos++] = flags;
+  }
+  if (shortCount) {
+    out[pos++] = 1 + shortCount * 2; out[pos++] = AD_TYPE.UUID16;
+    for (let i = 0; i < services.length; i++) {
+      if (services[i].length === 4) pos = writeUuidBytes(out, pos, services[i]);
+    }
+  }
+  if (longCount) {
+    out[pos++] = 1 + longCount * 16; out[pos++] = AD_TYPE.UUID128;
+    for (let i = 0; i < services.length; i++) {
+      if (services[i].length !== 4) pos = writeUuidBytes(out, pos, services[i]);
+    }
+  }
+  if (txPower !== null) {
+    out[pos++] = 2; out[pos++] = AD_TYPE.TX_POWER; out[pos++] = txPower & 0xff;
+  }
+  for (let i = 0; i < serviceData.length; i++) {
+    const s = serviceData[i];
+    const uLen = s.uuid.length === 4 ? 2 : 16;
+    const dLen = s.data.length >> 1;
+    out[pos++] = 1 + uLen + dLen;
+    out[pos++] = AD_TYPE.SERVICE_DATA16;
+    pos = writeUuidBytes(out, pos, s.uuid);
+    if (dLen) { out.write(s.data, pos, dLen, 'hex'); pos += dLen; }
+  }
+  if (manufacturerData !== null) {
+    out[pos++] = 1 + mfgLen; out[pos++] = AD_TYPE.MANUFACTURER;
+    if (mfgLen) { out.write(manufacturerData, pos, mfgLen, 'hex'); pos += mfgLen; }
+  }
+  if (name) {
+    out[pos++] = 1 + nameLen; out[pos++] = AD_TYPE.NAME;
+    out.write(name, pos, nameLen, 'utf8');
+  }
+  return out;
 }
 
 /* 设备地址：文本按 Core Spec 惯例最高字节在前（"c0:de:00:00:00:01"），线上是小端（最低字节在前） */
 export const MAC = /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i;
-export const macBytes = (text) => Buffer.from(text.split(':').reverse().map((h) => parseInt(h, 16)));
-export const macText = (bytes) => [...bytes].reverse().map((b) => b.toString(16).padStart(2, '0')).join(':');
+export function macBytes(text) {
+  const out = Buffer.allocUnsafe(6);
+  out[0] = hexByte(text, 15); out[1] = hexByte(text, 12); out[2] = hexByte(text, 9);
+  out[3] = hexByte(text, 6); out[4] = hexByte(text, 3); out[5] = hexByte(text, 0);
+  return out;
+}
+export function macText(bytes) {
+  if (bytes.length === 6) {
+    return `${HEX_BYTE[bytes[5]]}:${HEX_BYTE[bytes[4]]}:${HEX_BYTE[bytes[3]]}:${HEX_BYTE[bytes[2]]}:${HEX_BYTE[bytes[1]]}:${HEX_BYTE[bytes[0]]}`;
+  }
+  return [...bytes].reverse().map((b) => HEX_BYTE[b]).join(':');
+}

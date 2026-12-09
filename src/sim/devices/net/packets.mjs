@@ -13,9 +13,21 @@ const TCP_HEADER = 20;
 const UDP_HEADER = 8;
 
 const EMPTY_BUF = Buffer.alloc(0);
+const ZERO_MAC = Buffer.alloc(6);
+const BCAST_MAC = Buffer.alloc(6, 0xff);
 
 export const ipText = (b) => `${b[0]}.${b[1]}.${b[2]}.${b[3]}`;
-export const ipBytes = (text) => Buffer.from(text.split('.').map(Number));
+export function ipBytes(text) {
+  const out = Buffer.allocUnsafe(4);
+  let octet = 0; let val = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 46 /* '.' */) { out[octet++] = val; val = 0; }
+    else val = val * 10 + (c - 48);
+  }
+  out[octet] = val;
+  return out;
+}
 
 function sumRange(buf, start, end, init = 0) {
   let sum = init;
@@ -47,13 +59,18 @@ const transportChecksum = (src, dst, proto, segment) => {
 };
 
 export function parseFrame(frame) {
-  const type = frame.readUInt16BE(12);
-  const base = { dstMac: frame.subarray(0, 6), srcMac: frame.subarray(6, 12), type };
-  if (type === ETH.ARP) return { ...base, arp: { op: frame.readUInt16BE(20), senderIp: frame.subarray(28, 32), targetIp: frame.subarray(38, 42) } };
-  if (type !== ETH.IP) return base;
-  const headerLength = (frame[14] & 0x0f) * 4; const total = frame.readUInt16BE(16);
-  const ip = { proto: frame[23], src: frame.subarray(26, 30), dst: frame.subarray(30, 34), payload: frame.subarray(ETH_HEADER + headerLength, ETH_HEADER + total) };
-  return { ...base, ip };
+  const type = (frame[12] << 8) | frame[13];
+  const dstMac = frame.subarray(0, 6);
+  const srcMac = frame.subarray(6, 12);
+  if (type === ETH.IP) {
+    const headerLength = (frame[14] & 0x0f) * 4;
+    const total = (frame[16] << 8) | frame[17];
+    return { dstMac, srcMac, type, ip: { proto: frame[23], src: frame.subarray(26, 30), dst: frame.subarray(30, 34), payload: frame.subarray(ETH_HEADER + headerLength, ETH_HEADER + total) } };
+  }
+  if (type === ETH.ARP) {
+    return { dstMac, srcMac, type, arp: { op: (frame[20] << 8) | frame[21], senderIp: frame.subarray(28, 32), targetIp: frame.subarray(38, 42) } };
+  }
+  return { dstMac, srcMac, type };
 }
 
 export function parseUdp(payload) {
@@ -143,21 +160,26 @@ export function tcpPayload({ src, dst, srcPort, dstPort, seq, ack, flags, data =
 }
 
 /* ARP 请求 / 应答（RFC 826，以太网 + IPv4）：op 1 请求（目标 MAC 全 0、以太网广播），op 2 应答（发给 targetMac）；发送方地址与目标地址相同的请求是免费 ARP 宣告（RFC 5227 §3） */
-export function arpFrame({ op, senderMac, senderIp, targetMac = Buffer.alloc(6), targetIp }) {
-  const out = Buffer.alloc(42);
-  (op === 1 ? Buffer.alloc(6, 0xff) : targetMac).copy(out, 0); senderMac.copy(out, 6); out.writeUInt16BE(ETH.ARP, 12);
-  out.writeUInt16BE(1, 14); out.writeUInt16BE(ETH.IP, 16); out[18] = 6; out[19] = 4; out.writeUInt16BE(op, 20);
-  senderMac.copy(out, 22); senderIp.copy(out, 28); targetMac.copy(out, 32); targetIp.copy(out, 38);
+export function arpFrame({ op, senderMac, senderIp, targetMac = ZERO_MAC, targetIp }) {
+  const out = Buffer.allocUnsafe(42);
+  (op === 1 ? BCAST_MAC : targetMac).copy(out, 0, 0, 6); senderMac.copy(out, 6, 0, 6);
+  out[12] = ETH.ARP >> 8; out[13] = ETH.ARP & 0xff;
+  out[14] = 0; out[15] = 1; out[16] = ETH.IP >> 8; out[17] = ETH.IP & 0xff;
+  out[18] = 6; out[19] = 4; out[20] = op >> 8; out[21] = op & 0xff;
+  senderMac.copy(out, 22, 0, 6); senderIp.copy(out, 28, 0, 4); targetMac.copy(out, 32, 0, 6); targetIp.copy(out, 38, 0, 4);
   return out;
 }
 /* parseFrame 只取 ARP 的 op 与两个 IP；站点回应答时还要发送方 MAC */
 export const arpSenderMac = (frame) => frame.subarray(22, 28);
 
 /* ICMP 回显请求（RFC 792 type 8）：标识、序号与数据由调用方给出 */
-export function icmpEchoRequest({ id, seq, data = Buffer.alloc(0) }) {
-  const out = Buffer.alloc(8 + data.length);
-  out[0] = 8; out.writeUInt16BE(id, 4); out.writeUInt16BE(seq, 6); data.copy(out, 8);
-  out.writeUInt16BE(checksum(out), 2);
+export function icmpEchoRequest({ id, seq, data = EMPTY_BUF }) {
+  const out = Buffer.allocUnsafe(8 + data.length);
+  out[0] = 8; out[1] = 0; out[2] = 0; out[3] = 0;
+  out[4] = id >> 8; out[5] = id & 0xff; out[6] = seq >> 8; out[7] = seq & 0xff;
+  if (data.length) data.copy(out, 8);
+  const sum = checksum(out);
+  out[2] = sum >> 8; out[3] = sum & 0xff;
   return out;
 }
 
@@ -169,17 +191,44 @@ export function icmpEchoReply(payload) {
 }
 
 function dnsName(query) {
-  const labels = [];
-  for (let at = 12; query[at]; at += query[at] + 1) labels.push(query.subarray(at + 1, at + 1 + query[at]).toString());
-  return labels.join('.');
+  let out = '';
+  for (let at = 12; query[at];) {
+    const len = query[at];
+    if (out) out += '.';
+    out += query.toString('utf8', at + 1, at + 1 + len);
+    at += len + 1;
+  }
+  return out;
 }
 
 /* 标准递归查询（RFC 1035 §4.1：头 12 字节，RD = 1，一个问题，QTYPE A、QCLASS IN） */
 export function dnsQuery(id, name) {
-  const labels = name.split('.').filter(Boolean).map((l) => Buffer.concat([Buffer.from([Buffer.byteLength(l)]), Buffer.from(l)]));
-  const header = Buffer.alloc(12);
-  header.writeUInt16BE(id, 0); header[2] = 0x01; header.writeUInt16BE(1, 4);
-  return Buffer.concat([header, ...labels, Buffer.from([0, 0, 1, 0, 1])]);
+  let qlen = 0;
+  let pos = 0;
+  while (pos < name.length) {
+    let dot = name.indexOf('.', pos);
+    if (dot < 0) dot = name.length;
+    if (dot > pos) qlen += 1 + Buffer.byteLength(name.slice(pos, dot), 'utf8');
+    pos = dot + 1;
+  }
+  const out = Buffer.alloc(12 + qlen + 5);
+  out[0] = id >> 8; out[1] = id & 0xff; out[2] = 0x01; out[5] = 1;
+  let w = 12;
+  pos = 0;
+  while (pos < name.length) {
+    let dot = name.indexOf('.', pos);
+    if (dot < 0) dot = name.length;
+    if (dot > pos) {
+      const seg = name.slice(pos, dot);
+      const blen = Buffer.byteLength(seg, 'utf8');
+      out[w++] = blen;
+      out.write(seg, w, blen, 'utf8');
+      w += blen;
+    }
+    pos = dot + 1;
+  }
+  out[w++] = 0; out[w++] = 0; out[w++] = 1; out[w++] = 0; out[w] = 1;
+  return out;
 }
 
 /* 应答 → {id, rcode, address}：address 是答案段里第一条 A 记录（IN）的地址，没有为 null；名字按 §4.1.4 压缩指针跳过 */
@@ -203,12 +252,28 @@ export function dnsAnswer(query, lookup) {
   const name = dnsName(query); const address = lookup(name);
   let end = 12;
   while (query[end]) end += query[end] + 1;
-  const question = query.subarray(12, end + 5);
-  const header = Buffer.alloc(12);
-  query.copy(header, 0, 0, 2); header[2] = 0x81; header[3] = address ? 0x80 : 0x83; header.writeUInt16BE(1, 4); header.writeUInt16BE(address ? 1 : 0, 6);
-  if (!address) return { name, answer: null, reply: Buffer.concat([header, question]) };
-  const record = Buffer.from([0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, ...ipBytes(address)]);
-  return { name, answer: address, reply: Buffer.concat([header, question, record]) };
+  const qEnd = end + 5;
+  const qLen = qEnd - 12;
+  const reply = Buffer.alloc(12 + qLen + (address ? 16 : 0));
+  reply[0] = query[0]; reply[1] = query[1];
+  reply[2] = 0x81; reply[3] = address ? 0x80 : 0x83;
+  reply[5] = 1; reply[7] = address ? 1 : 0;
+  query.copy(reply, 12, 12, qEnd);
+  if (!address) return { name, answer: null, reply };
+  let w = 12 + qLen;
+  reply[w++] = 0xc0; reply[w++] = 0x0c;
+  reply[w++] = 0; reply[w++] = 1;
+  reply[w++] = 0; reply[w++] = 1;
+  reply[w++] = 0; reply[w++] = 0; reply[w++] = 0; reply[w++] = 60;
+  reply[w++] = 0; reply[w++] = 4;
+  let val = 0;
+  for (let i = 0; i < address.length; i++) {
+    const c = address.charCodeAt(i);
+    if (c === 46 /* '.' */) { reply[w++] = val; val = 0; }
+    else val = val * 10 + (c - 48);
+  }
+  reply[w] = val;
+  return { name, answer: address, reply };
 }
 
 

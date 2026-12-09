@@ -85,30 +85,42 @@ export function httpRequestHead(bytes) {
   const end = bytes.indexOf(HEADER_END);
   if ((end < 0 ? bytes.length : end) > MAX_HEADER) return { status: 431 };
   if (end < 0) return null;
-  const [line, ...fields] = bytes.toString('latin1', 0, end).split('\r\n');
+  const raw = bytes.toString('latin1', 0, end);
+  let lineEnd = raw.indexOf('\r\n');
+  const line = lineEnd < 0 ? raw : raw.slice(0, lineEnd);
   const match = REQUEST_LINE.exec(line);
   if (!match || !TOKEN.test(match[1])) return { status: 400 };
-  const [, method, path] = match;
-  const request = { method, path, bodyAt: end + 4 };
+  const method = match[1];
+  const path = match[2];
+  const bodyAt = end + 4;
   const headers = new Map();
-  for (const field of fields) {
-    const colon = field.indexOf(':');
-    const name = field.slice(0, colon).toLowerCase();
-    const fieldValue = field.slice(colon + 1);
-    if (colon <= 0 || !TOKEN.test(name) || BAD_HEADER_VALUE.test(fieldValue)) return { ...request, status: 400 };
-    const value = fieldValue.replace(/^[ \t]+|[ \t]+$/g, '');
-    headers.set(name, headers.has(name) ? `${headers.get(name)}, ${value}` : value);
+  let pos = lineEnd < 0 ? raw.length : lineEnd + 2;
+  while (pos < raw.length) {
+    let next = raw.indexOf('\r\n', pos);
+    if (next < 0) next = raw.length;
+    const colon = raw.indexOf(':', pos);
+    if (colon <= pos || colon >= next) return { method, path, bodyAt, status: 400 };
+    const name = raw.slice(pos, colon).toLowerCase();
+    const fieldValue = raw.slice(colon + 1, next);
+    if (!TOKEN.test(name) || BAD_HEADER_VALUE.test(fieldValue)) return { method, path, bodyAt, status: 400 };
+    let vs = 0; let ve = fieldValue.length;
+    while (vs < ve && (fieldValue.charCodeAt(vs) === 32 || fieldValue.charCodeAt(vs) === 9)) vs++;
+    while (ve > vs && (fieldValue.charCodeAt(ve - 1) === 32 || fieldValue.charCodeAt(ve - 1) === 9)) ve--;
+    const value = vs === 0 && ve === fieldValue.length ? fieldValue : fieldValue.slice(vs, ve);
+    const prev = headers.get(name);
+    headers.set(name, prev !== undefined ? `${prev}, ${value}` : value);
+    pos = next + 2;
   }
   const coding = headers.get('transfer-encoding')?.toLowerCase();
   const lengthText = headers.get('content-length');
-  if (coding !== undefined && lengthText !== undefined) return { ...request, status: 400 };
-  if (coding !== undefined && coding !== 'chunked') return { ...request, status: 501 };
+  if (coding !== undefined && lengthText !== undefined) return { method, path, bodyAt, status: 400 };
+  if (coding !== undefined && coding !== 'chunked') return { method, path, bodyAt, status: 501 };
   const length = lengthText === undefined ? 0 : Number(lengthText);
-  if (lengthText !== undefined && !/^\d+$/.test(lengthText)) return { ...request, status: 400 };
-  if (length > MAX_BODY) return { ...request, status: 413 };
+  if (lengthText !== undefined && !/^\d+$/.test(lengthText)) return { method, path, bodyAt, status: 400 };
+  if (length > MAX_BODY) return { method, path, bodyAt, status: 413 };
   const expectation = headers.get('expect')?.toLowerCase();
-  if (expectation !== undefined && expectation !== '100-continue') return { ...request, status: 417 };
-  return { ...request, chunked: coding === 'chunked', length, continue: expectation === '100-continue' && match[0].endsWith('HTTP/1.1') };
+  if (expectation !== undefined && expectation !== '100-continue') return { method, path, bodyAt, status: 417 };
+  return { method, path, bodyAt, chunked: coding === 'chunked', length, continue: expectation === '100-continue' && match[0].endsWith('HTTP/1.1') };
 }
 
 /* 增量 O(N) 分块解码器：服务端（限长 MAX_BODY）与虚拟客户端共用，只保留未消费尾段，避免每片到达整包拼接重解 */
@@ -183,22 +195,41 @@ export function createHttpRequestBody(request) {
     const part = fragment.subarray(0, remaining);
     if (part.length) parts.push(part);
     remaining -= part.length;
-    return remaining === 0 ? { body: Buffer.concat(parts, request.length) } : null;
+    return remaining === 0 ? { body: parts.length === 1 ? parts[0] : Buffer.concat(parts, request.length) } : null;
   };
 }
 
 export function httpResponse(routes, request, { status: error, body: requestBody = EMPTY }) {
   const { method, path } = request;
-  const keys = [`${method} ${path}`, ...(method === 'HEAD' ? [`GET ${path}`] : []), path];
-  const key = !error && keys.find((name) => Object.hasOwn(routes, name));
+  let key = null;
+  if (!error) {
+    const methodKey = `${method} ${path}`;
+    if (Object.hasOwn(routes, methodKey)) key = methodKey;
+    else if (method === 'HEAD' && Object.hasOwn(routes, `GET ${path}`)) key = `GET ${path}`;
+    else if (Object.hasOwn(routes, path)) key = path;
+  }
   const configured = key ? routes[key] : undefined;
-  const route = configured && typeof configured === 'object' ? configured : { body: key ? String(configured ?? 'not found') : undefined };
-  const status = error ?? route.status ?? (key ? 200 : 404);
-  const text = Buffer.from(route.body ?? (key ? '' : status === 404 ? 'not found' : STATUS_CODES[status] ?? ''));
+  const isObj = configured && typeof configured === 'object';
+  const status = error ?? (isObj ? configured.status : undefined) ?? (key ? 200 : 404);
+  const bodyStr = isObj
+    ? (configured.body ?? (key ? '' : status === 404 ? 'not found' : STATUS_CODES[status] ?? ''))
+    : (key ? String(configured ?? 'not found') : (status === 404 ? 'not found' : STATUS_CODES[status] ?? ''));
+  const bodyLen = Buffer.byteLength(bodyStr, 'utf8');
   const noBody = status === 204 || status === 205 || status === 304;
-  const fields = { ...route.headers, ...(status === 204 || status === 304 ? {} : { 'Content-Length': noBody ? 0 : text.length }), Connection: 'close' };
-  const lines = Object.entries(fields).map(([name, value]) => `${name}: ${value}`);
-  const head = Buffer.from(`HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ''}\r\n${lines.join('\r\n')}\r\n\r\n`, 'latin1');
-  const requestData = route.captureBody ? { body: requestBody.subarray(0, CAPTURE_LIMIT).toString('utf8'), bodyBytes: requestBody.length, truncated: requestBody.length > CAPTURE_LIMIT } : {};
-  return { entry: { method, path, status, ...requestData }, bytes: noBody || method === 'HEAD' ? head : Buffer.concat([head, text]) };
+  let headStr = `HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ''}\r\n`;
+  if (isObj && configured.headers) {
+    const hdrs = configured.headers;
+    for (const name of Object.keys(hdrs)) headStr += `${name}: ${hdrs[name]}\r\n`;
+  }
+  if (status !== 204 && status !== 304) headStr += `Content-Length: ${noBody ? 0 : bodyLen}\r\n`;
+  headStr += 'Connection: close\r\n\r\n';
+  const headLen = headStr.length;
+  const sendBody = !(noBody || method === 'HEAD') && bodyLen > 0;
+  const bytes = Buffer.allocUnsafe(headLen + (sendBody ? bodyLen : 0));
+  bytes.write(headStr, 0, headLen, 'latin1');
+  if (sendBody) bytes.write(bodyStr, headLen, bodyLen, 'utf8');
+  const entry = isObj && configured.captureBody
+    ? { method, path, status, body: requestBody.subarray(0, CAPTURE_LIMIT).toString('utf8'), bodyBytes: requestBody.length, truncated: requestBody.length > CAPTURE_LIMIT }
+    : { method, path, status };
+  return { entry, bytes };
 }
