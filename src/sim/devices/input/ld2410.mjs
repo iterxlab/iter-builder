@@ -105,7 +105,6 @@ const le16 = (v) => [v & 0xff, (v >> 8) & 0xff];
 const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
 const u16 = (b, i) => b[i] | (b[i + 1] << 8);
 const u32 = (b, i) => (b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24)) >>> 0;
-const endsWith = (bytes, tail) => tail.every((b, i) => bytes[bytes.length - tail.length + i] === b);
 
 export const ld2410 = {
   type: 'ld2410', ...chipsByParam('model', MODELS), needs: ['uart'], pins: ['tx', 'rx'], optionalPins: ['out'], actions: ['set'],
@@ -228,9 +227,18 @@ export const ld2410 = {
     };
 
     const ack = (command, status, values = [], then = null) => {
-      const data = [...le16(command | ACK_BIT), ...le16(status), ...values];
-      const bytes = [...CONFIG_HEAD, ...le16(data.length), ...data, ...CONFIG_TAIL];
-      wire.afterSent(bytes, then);
+      const vlen = values.length;
+      const dataLen = 4 + vlen;
+      const out = new Uint8Array(10 + dataLen);
+      out[0] = CONFIG_HEAD[0]; out[1] = CONFIG_HEAD[1]; out[2] = CONFIG_HEAD[2]; out[3] = CONFIG_HEAD[3];
+      out[4] = dataLen & 0xff; out[5] = (dataLen >> 8) & 0xff;
+      const ackCmd = command | ACK_BIT;
+      out[6] = ackCmd & 0xff; out[7] = (ackCmd >> 8) & 0xff;
+      out[8] = status & 0xff; out[9] = (status >> 8) & 0xff;
+      for (let i = 0; i < vlen; i++) out[10 + i] = values[i];
+      const tailAt = 10 + vlen;
+      out[tailAt] = CONFIG_TAIL[0]; out[tailAt + 1] = CONFIG_TAIL[1]; out[tailAt + 2] = CONFIG_TAIL[2]; out[tailAt + 3] = CONFIG_TAIL[3];
+      wire.afterSent(out, then);
     };
     const ok = (command, values) => ack(command, 0, values);
     const failed = (command) => ack(command, 1);
@@ -323,23 +331,41 @@ export const ld2410 = {
       io.mark();
     };
 
+    /* 查找 rx 中最早可能匹配 CONFIG_HEAD 前缀的位置（热路径索引 0 零分配） */
+    const findHead = () => {
+      const len = rx.length;
+      for (let i = 0; i < len; i++) {
+        if (rx[i] !== 0xfd) continue;
+        if (i + 1 >= len || rx[i + 1] === 0xfc) {
+          if (i + 2 >= len || rx[i + 2] === 0xfb) {
+            if (i + 3 >= len || rx[i + 3] === 0xfa) return i;
+          }
+        }
+      }
+      return -1;
+    };
+
     /* 帧：4 字节头 + 2 字节长度 + 帧内数据 + 4 字节尾；坏帧丢掉这个起点，从下一个帧头重新对齐 */
     const receive = (byte) => {
       rx.push(byte);
       for (;;) {
-        const at = rx.findIndex((_, i) => CONFIG_HEAD.every((b, j) => rx[i + j] === b || i + j >= rx.length));
-        if (at < 0) { rx = []; return; }
-        rx = rx.slice(at);
-        if (rx.length < CONFIG_HEAD.length + 2) return;
-        const length = u16(rx, CONFIG_HEAD.length);
+        const at = findHead();
+        if (at < 0) { rx.length = 0; return; }
+        if (at > 0) rx = rx.slice(at);
+        if (rx.length < 6) return;
+        const length = rx[4] | (rx[5] << 8);
         if (length < 2 || length > BUFFER_SIZE) { badFrames++; rx = rx.slice(1); continue; }
-        const total = CONFIG_HEAD.length + 2 + length + CONFIG_TAIL.length;
+        const total = 10 + length;
         if (rx.length < total) return;
-        const frame = rx.slice(0, total);
-        if (!endsWith(frame, CONFIG_TAIL)) { badFrames++; io.emit('bad-frame', { bytes: frame }); rx = rx.slice(1); continue; }
-        rx = rx.slice(total);
-        const body = frame.slice(CONFIG_HEAD.length + 2, CONFIG_HEAD.length + 2 + length);
-        execute(u16(body, 0), body.slice(2));
+        const t = total - 4;
+        if (rx[t] !== 0x04 || rx[t + 1] !== 0x03 || rx[t + 2] !== 0x02 || rx[t + 3] !== 0x01) {
+          badFrames++; io.emit('bad-frame', { bytes: rx.slice(0, total) }); rx = rx.slice(1); continue;
+        }
+        const command = rx[6] | (rx[7] << 8);
+        const value = rx.slice(8, 6 + length);
+        if (rx.length === total) rx.length = 0;
+        else rx = rx.slice(total);
+        execute(command, value);
       }
     };
 
@@ -371,9 +397,18 @@ export const ld2410 = {
         model: io.params.model, gateCm, bluetooth: saved.bluetooth, aux: [...saved.aux], out: io.has('out') ? outLevel() : null,
       };
     };
+    const pubState = () => {
+      const r = reported();
+      return {
+        presence, targetState: r.targetState,
+        reportedMovingCm: r.movingCm, reportedMovingEnergy: r.movingEnergy,
+        reportedStationaryCm: r.stationaryCm, reportedStationaryEnergy: r.stationaryEnergy, detectionCm: r.detectionCm,
+        engineering, maxMovingGate: saved.maxMoving, maxStaticGate: saved.maxStatic, noOneS: saved.noOneS, baud: activeBaud,
+      };
+    };
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(on) { cancelAll(); rx = []; held = null; presence = false; if (on) boot(); },
       actions: { set(args) {
         for (const key of Object.keys(SCENE)) if (args[key] !== undefined) scene[key] = args[key];

@@ -29,6 +29,9 @@ const VALID = new Set([0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0
 /* 抑制自增的寄存器高字节 */
 const NO_INCREMENT = new Set([0x0c, 0x0e, 0x1b]);
 const POLL_US = [0, 5000, 20000, 100000];
+const POWER_MODES = ['NOM', 'LPM1', 'LPM2', 'LPM3'];
+/* 两字节寄存器：地址 → 高字节地址 */
+const PAIRS = Object.fromEntries([R.zpos, R.mpos, R.mang, R.conf, R.raw, R.angle, R.magnitude].flatMap((hi) => [[hi, hi], [hi + 1, hi]]));
 const BZ_ERROR = 8;
 const MIN_RANGE = 204;
 
@@ -84,9 +87,7 @@ export const as5600 = {
       tick();
     };
 
-    /* 两字节寄存器：地址 → 高字节地址 */
-    const PAIRS = Object.fromEntries([R.zpos, R.mpos, R.mang, R.conf, R.raw, R.angle, R.magnitude].flatMap((hi) => [[hi, hi], [hi + 1, hi]]));
-    let reported = new Set(); let special = null;
+    const reported = new Set(); let special = null;
     const once = (key, reason, detail) => { if (!reported.has(key)) { reported.add(key); report(reason, detail); } };
     const word = (hi) => {
       if (hi in WORDS) return words[hi];
@@ -143,7 +144,7 @@ export const as5600 = {
     };
 
     io.i2c(ADDRESS, {
-      begin: (write) => { got = !write; reported = new Set(); },
+      begin: (write) => { got = !write; if (reported.size) reported.clear(); },
       write(byte) {
         if (!got) { got = true; pointer = byte; special = null; return VALID.has(pointer); }
         const a = pointer; pointer = (pointer + 1) & 0xff;
@@ -160,12 +161,16 @@ export const as5600 = {
       return value;
     };
     return {
-      state: () => ({
-        ...scene, supply: io.params.supply, zpos: words[R.zpos], mpos: words[R.mpos], mang: words[R.mang], conf: words[R.conf],
-        powerMode: ['NOM', 'LPM1', 'LPM2', 'LPM3'][words[R.conf] & 3],
-        rawAngle: currentRaw(), outAngle: scaled(currentRaw()), status: statusReg(), md: md(), ml: Boolean(statusReg() & 0x10), mh: Boolean(statusReg() & 0x08),
-        zmco, burns, ignored, unmodeled,
-      }),
+      state: () => {
+        const raw = currentRaw();
+        const st = statusReg();
+        return {
+          ...scene, supply: io.params.supply, zpos: words[R.zpos], mpos: words[R.mpos], mang: words[R.mang], conf: words[R.conf],
+          powerMode: POWER_MODES[words[R.conf] & 3],
+          rawAngle: raw, outAngle: scaled(raw), status: st, md: (st & 0x20) !== 0, ml: (st & 0x10) !== 0, mh: (st & 0x08) !== 0,
+          zmco, burns, ignored, unmodeled,
+        };
+      },
       power: (on) => { poll?.(); poll = null; if (on) reset(); },
       actions: {
         set: (a) => {

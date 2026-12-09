@@ -66,13 +66,6 @@ const EXTRA = {
   humidity: { spec: num(0, 100, 50), unit: '%', meaning: 'Relative humidity (data 15, × 10 in the frame).', word: (v) => Math.round(v * 10) },
 };
 
-const be16 = (v) => [(v >> 8) & 0xff, v & 0xff];
-const sum16 = (bytes) => {
-  let s = 0;
-  for (let i = 0; i < bytes.length; i++) s += bytes[i];
-  return s & 0xffff;
-};
-const withSum = (bytes) => [...bytes, ...be16(sum16(bytes))];
 const wordOf = (v, name) => (name === 'reserved' ? 0 : name === 'versionError' ? (v.version << 8) | v.error : name in EXTRA ? EXTRA[name].word(v[name]) : v[name]);
 const frameOf = (model, v) => {
   const words = model.words;
@@ -93,7 +86,14 @@ const frameOf = (model, v) => {
   out[pos] = sum & 0xff;
   return out;
 };
-const ackOf = (cmd, data) => withSum([...START, ...be16(ACK_LENGTH), cmd, data]);
+const ackOf = (cmd, data) => {
+  const out = new Uint8Array(8);
+  out[0] = 0x42; out[1] = 0x4d; out[2] = 0x00; out[3] = ACK_LENGTH;
+  out[4] = cmd; out[5] = data;
+  const sum = 0x42 + 0x4d + ACK_LENGTH + cmd + data;
+  out[6] = (sum >> 8) & 0xff; out[7] = sum & 0xff;
+  return out;
+};
 
 const paramsOf = (model) => ({
   intervalMs: int(200, 2300, 2300),
@@ -207,7 +207,7 @@ const pmsx003 = (type) => { const model = MODELS[type]; const PARAMS = paramsOf(
       if (rx.length < COMMAND_BYTES) return;
       const frame = rx; rx = [];
       const [, , command, , data, lrcH, lrcL] = frame;
-      const valid = sum16(frame.slice(0, 5)) === ((lrcH << 8) | lrcL);
+      const valid = ((frame[0] + frame[1] + frame[2] + frame[3] + frame[4]) & 0xffff) === ((lrcH << 8) | lrcL);
       /* 命令表里没有的命令字：模型不知道真模块怎样反应，不执行、不应答，计 unmodeled（HOST_CONTRACT §9.1） */
       const known = model.commands && command in handlers;
       const done = valid && known && handlers[command](data);
@@ -243,9 +243,10 @@ const pmsx003 = (type) => { const model = MODELS[type]; const PARAMS = paramsOf(
       mode: active ? 'active' : 'passive', asleep: asleep(), resetHeld: held,
       ...values, frames, reads, ignored, unmodeled,
     });
+    const pubState = () => ({ mode: active ? 'active' : 'passive', asleep: slept || setLow, frames, reads });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power: (on) => { halt(); if (on) powerUp(); },
       actions: {
         set: (a) => { Object.assign(values, Object.fromEntries(SETTABLE.filter((key) => a[key] !== undefined).map((key) => [key, checked(key, a[key])]))); },
