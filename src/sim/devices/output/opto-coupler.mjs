@@ -228,9 +228,22 @@ export const optoCoupler = {
       };
     };
 
+    const pubState = () => {
+      let activeMask = 0;
+      for (let i = 0; i < list.length; i++) if (list[i].conducting) activeMask |= (1 << i);
+      const first = list[0];
+      const outVal = first.outPin ? io.level(first.outPin) : first.output;
+      return {
+        conducting: powered && first.conducting,
+        output: powered ? outVal : null,
+        activeMask,
+        edges,
+      };
+    };
+
     return {
       state,
-      publish: publisher(OPTO_OUTPUTS, state),
+      publish: publisher(OPTO_OUTPUTS, pubState),
       power(on) {
         powered = on;
         const now = io.nowUs();

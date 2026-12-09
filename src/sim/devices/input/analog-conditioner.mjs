@@ -131,6 +131,9 @@ export const analogConditioner = {
     let transitions = 0;
 
     const meter = new EdgeMeter();
+    const hasIn = io.has('in');
+    const hasDout = io.has('dout');
+    const hasAout = io.has('aout');
     let lastSmoothUs = io.nowUs();
     let smoothTimer = null;
     let idleTimer = null;
@@ -142,11 +145,10 @@ export const analogConditioner = {
     };
 
     const writeAnalog = (volts) => {
-      if (!io.has('aout')) return;
-      const v = round6(volts);
-      if (v === lastAnalogWritten) return;
-      lastAnalogWritten = v;
-      io.analog('aout', v);
+      if (!hasAout) return;
+      if (volts === lastAnalogWritten) return;
+      lastAnalogWritten = volts;
+      io.analog('aout', volts);
     };
 
     const driveDout = (nextTriggered, us, countTransition = true) => {
@@ -154,23 +156,23 @@ export const analogConditioner = {
       triggered = nextTriggered;
       if (changed && countTransition) transitions++;
       if (!powered) {
-        if (io.has('dout')) {
+        if (hasDout) {
           if (openCollector && pullup) io.wirePull('dout', null);
           io.drive('dout', null, us);
         }
         dout = null;
         return;
       }
-      if (mode !== 'comparator' && !io.has('dout')) {
+      if (mode !== 'comparator' && !hasDout) {
         dout = null;
         return;
       }
-      if (io.has('dout') && openCollector && pullup) io.wirePull('dout', 1);
+      if (hasDout && openCollector && pullup) io.wirePull('dout', 1);
       const logic = triggered ? activeBit : 1 - activeBit;
-      if (io.has('dout')) {
+      if (hasDout) {
         io.drive('dout', openCollector ? (logic === 0 ? 0 : null) : logic, us);
       }
-      dout = openCollector && logic === 1 && !pullup ? (io.has('dout') ? io.level('dout') : null) : logic;
+      dout = openCollector && logic === 1 && !pullup ? (hasDout ? io.level('dout') : null) : logic;
     };
 
     const evaluateHysteresis = (signalV, initial = false) => {
@@ -205,7 +207,7 @@ export const analogConditioner = {
         const now = io.nowUs();
         advanceSmoothing(now);
         writeAnalog(outputV);
-        if (io.has('dout')) driveDout(evaluateHysteresis(outputV, false), now, true);
+        if (hasDout) driveDout(evaluateHysteresis(outputV, false), now, true);
         io.mark();
         scheduleSmoothStep();
       });
@@ -227,7 +229,7 @@ export const analogConditioner = {
         dutyPct = meter.dutyPct(nowUs) ?? 0;
         frequencyHz = meter.frequencyHz(nowUs);
       } else {
-        const lvl = io.has('in') ? io.level('in') : null;
+        const lvl = hasIn ? io.level('in') : null;
         dutyPct = lvl === 1 ? 100 : 0;
         frequencyHz = 0;
       }
@@ -239,7 +241,7 @@ export const analogConditioner = {
         lastSmoothUs = nowUs;
       }
       writeAnalog(outputV);
-      if (io.has('dout')) driveDout(evaluateHysteresis(outputV, initial), nowUs, !initial);
+      if (hasDout) driveDout(evaluateHysteresis(outputV, initial), nowUs, !initial);
       scheduleSmoothStep();
     };
 
@@ -268,7 +270,7 @@ export const analogConditioner = {
       saturated = rawV < vMin || rawV > vMax;
       outputV = round6(clamped);
       writeAnalog(outputV);
-      if (io.has('dout')) driveDout(evaluateHysteresis(outputV, initial), nowUs, !initial);
+      if (hasDout) driveDout(evaluateHysteresis(outputV, initial), nowUs, !initial);
     };
 
     const refresh = (nowUs = io.nowUs(), initial = false) => {
@@ -276,7 +278,7 @@ export const analogConditioner = {
       else updateAnalogModes(nowUs, initial);
     };
 
-    if (io.has('in')) {
+    if (hasIn) {
       io.onPin('in', (level, us) => {
         const t = us ?? io.nowUs();
         if (mode !== 'pwm-to-voltage') return;
@@ -298,17 +300,17 @@ export const analogConditioner = {
 
     refresh(io.nowUs(), true);
 
-    const state = () => {
-      const now = io.nowUs();
+    const liveOutputs = () => {
       let curDuty = dutyPct;
       let curFreq = frequencyHz;
       let curOutV = outputV;
       if (powered && mode === 'pwm-to-voltage') {
+        const now = io.nowUs();
         if (meter.active(now)) {
           curDuty = meter.dutyPct(now) ?? 0;
           curFreq = meter.frequencyHz(now);
         } else {
-          const lvl = io.has('in') ? io.level('in') : null;
+          const lvl = hasIn ? io.level('in') : null;
           curDuty = lvl === 1 ? 100 : 0;
           curFreq = 0;
         }
@@ -321,37 +323,41 @@ export const analogConditioner = {
           curOutV = Math.abs(est - curTarget) <= SETTLE_EPS_V ? curTarget : round6(est);
         }
       }
-      const outPinLevel = io.has('dout') ? io.level('dout') : dout;
+      const outPinLevel = hasDout ? io.level('dout') : dout;
       return {
         mode,
         outputV: powered ? curOutV : 0,
-        dout: powered ? (mode === 'comparator' || io.has('dout') ? outPinLevel : null) : null,
+        dout: powered ? (mode === 'comparator' || hasDout ? outPinLevel : null) : null,
         triggered: powered && triggered,
         dutyPct: powered ? curDuty : 0,
         frequencyHz: powered ? curFreq : 0,
-        chip,
-        quantity,
-        activeLevel,
-        saturated,
-        pullup,
-        voltage,
-        current,
-        inputV,
-        thresholdV,
-        hysteresisV,
-        offsetV,
-        sensitivity,
-        gain,
-        vMin,
-        vMax,
-        tauMs,
-        transitions,
       };
     };
 
+    const state = () => ({
+      ...liveOutputs(),
+      chip,
+      quantity,
+      activeLevel,
+      saturated,
+      pullup,
+      voltage,
+      current,
+      inputV,
+      thresholdV,
+      hysteresisV,
+      offsetV,
+      sensitivity,
+      gain,
+      vMin,
+      vMax,
+      tauMs,
+      transitions,
+    });
+
     return {
       state,
-      publish: publisher(CONDITIONER_OUTPUTS, state),
+      publish: publisher(CONDITIONER_OUTPUTS, liveOutputs),
       power(on) {
         powered = on;
         cancelTimers();

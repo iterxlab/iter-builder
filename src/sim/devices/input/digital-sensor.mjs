@@ -82,10 +82,11 @@ export const digitalSensor = {
     const stage = outputStage(io, { openCollector, activeLevel: io.params.activeLevel, pullup: io.params.pullup });
     let detected = io.params.detected; let powered = true;
     const state = () => ({ detected, ...meterState(io, stage) });
+    const pubState = () => ({ detected, on: stage.meter.on, onCount: stage.meter.count, lastOnMs: stage.meter.lastMs() });
     stage.start(detected);
     return {
       state,
-      publish: publisher(SENSOR_OUTPUTS, state),
+      publish: publisher(SENSOR_OUTPUTS, pubState),
       power(on) { powered = on; stage.power(on); if (on) stage.set(detected); },
       actions: {
         set: ({ detected: next }) => { detected = Boolean(next); if (powered) stage.set(detected); io.mark(); },
@@ -133,6 +134,7 @@ export const touchKey = {
     let pending = null; let pendingTo = null; let stableTimer = null; let maxOnTimer = null;
     const cancel = (fn) => { fn?.(); return null; };
     const state = () => ({ touched, ...meterState(io, stage) });
+    const pubState = () => ({ touched, on: stage.meter.on, onCount: stage.meter.count, lastOnMs: stage.meter.lastMs() });
 
     const recognize = (next) => {
       pending = null; pendingTo = null;
@@ -172,7 +174,7 @@ export const touchKey = {
     powerUp();
     return {
       state,
-      publish: publisher(TOUCH_OUTPUTS, state),
+      publish: publisher(TOUCH_OUTPUTS, pubState),
       power(on) {
         powered = on;
         if (on) { stage.power(true); powerUp(); } else { powerDown(); stage.power(false); }
@@ -210,6 +212,7 @@ export const pir = {
     let blockedUntilUs = -Infinity; let offTimer = null; let blockTimer = null;
     const cancel = (fn) => { fn?.(); return null; };
     const state = () => ({ motion, ...meterState(io, stage) });
+    const pubState = () => ({ motion, on: stage.meter.on, onCount: stage.meter.count, lastOnMs: stage.meter.lastMs() });
 
     const armOff = () => { offTimer = cancel(offTimer); offTimer = io.after(holdMs * 1000, holdEnded); };
     /* 保持时间到：可重复触发且运动仍在 = 这段时间里一直有触发，保持继续；否则输出回低并进入封锁 */
@@ -231,7 +234,7 @@ export const pir = {
     if (motion) trigger();
     return {
       state,
-      publish: publisher(PIR_OUTPUTS, state),
+      publish: publisher(PIR_OUTPUTS, pubState),
       power(on) {
         powered = on;
         reset();

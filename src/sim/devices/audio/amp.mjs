@@ -73,9 +73,11 @@ export const audioAmp = {
     if (loose.length) throw invalid(`device "${io.id}" (audio-amp ${name}): ${loose.join(', ')} has no internal pull and must be wired or tied`, `wire ${loose.join(', ')} or give tied: {${loose[0]}: 0 | 1}`);
 
     const meter = new DurationMeter();
+    const hasMute = Boolean(chip.controls.mute);
+    const hasPin = { sd: io.has('sd'), mute: io.has('mute'), mode: io.has('mode') };
     let powered = true; let startTimer = null; let starting = false; let unmodeled = 0;
     const floating = new Set(); const driven = new Set();
-    const level = (pin) => (io.has(pin) ? io.level(pin) : tied[pin] ?? chip.controls[pin]?.pull ?? null);
+    const level = (pin) => (hasPin[pin] ? io.level(pin) : tied[pin] ?? chip.controls[pin]?.pull ?? null);
     /* 一只脚此刻的含义：生效 true / 不生效 false / 无定义 null；无定义的悬空每次进入时记一次 unmodeled */
     const asserted = (pin) => {
       if (!chip.controls[pin] && pin !== 'mode') return false;
@@ -116,23 +118,24 @@ export const audioAmp = {
       io.mark();
     };
 
-    const pulls = () => Object.entries(chip.controls).filter(([pin, c]) => c.pull !== null && io.has(pin)).map(([pin, c]) => [pin, c.pull]);
-    for (const [pin, pull] of pulls()) io.wirePull(pin, pull);
+    const pullList = Object.entries(chip.controls).filter(([pin, c]) => c.pull !== null && hasPin[pin]).map(([pin, c]) => [pin, c.pull]);
+    for (const [pin, pull] of pullList) io.wirePull(pin, pull);
     for (const pin of Object.keys(io.pins)) io.onPin(pin, (_, us) => evaluate(us));
     /* 上电即生效：出关断的启动时间从上电算起（上电与出关断对芯片是同一件事：偏置电路开始建立） */
     now = { shutdown: true, muted: null, classMode: null };
     evaluate(io.nowUs());
 
     const state = () => ({
-      chip: name, shutdown: now.shutdown, muted: chip.controls.mute ? now.muted : false, classMode: now.classMode, starting, unmodeled,
+      chip: name, shutdown: now.shutdown, muted: hasMute ? now.muted : false, classMode: now.classMode, starting, unmodeled,
       ...meter.state(io.nowUs(), io.timing),
     });
+    const pubState = () => ({ on: meter.on, shutdown: now.shutdown, muted: hasMute ? now.muted : false });
     return {
       state,
-      publish: publisher(OUTPUTS, state),
+      publish: publisher(OUTPUTS, pubState),
       power(on) {
         powered = on;
-        for (const [pin, pull] of pulls()) io.wirePull(pin, on ? pull : null);
+        for (const [pin, pull] of pullList) io.wirePull(pin, on ? pull : null);
         if (!on) { startTimer?.(); startTimer = null; starting = false; meter.set(false, io.nowUs()); io.mark(); return; }
         now = { shutdown: true, muted: null, classMode: null };
         evaluate(io.nowUs());
