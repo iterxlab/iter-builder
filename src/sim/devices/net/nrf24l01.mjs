@@ -58,15 +58,26 @@ export const nrf24l01 = {
     const addr0 = new Uint8Array(5);
     const addr1 = new Uint8Array(5);
     const txAddr = new Uint8Array(5);
-    const addresses = new Map([[0x0a, addr0], [0x0b, addr1], [TX_ADDR, txAddr]]);
-    const tx = [], rx = [], txFrames = [];
+    const tx = [], rx = [];
+    const TX_FRAMES_CAP = 32;
+    const txFrameRing = new Array(TX_FRAMES_CAP); let txFrameHead = 0; let txFrameLen = 0;
+    const pushTxFrame = (frame) => {
+      if (txFrameLen < TX_FRAMES_CAP) txFrameRing[(txFrameHead + txFrameLen++) % TX_FRAMES_CAP] = frame;
+      else { txFrameRing[txFrameHead] = frame; txFrameHead = (txFrameHead + 1) % TX_FRAMES_CAP; }
+    };
+    const readTxFrames = () => {
+      const out = new Array(txFrameLen);
+      for (let i = 0; i < txFrameLen; i++) out[i] = txFrameRing[(txFrameHead + i) % TX_FRAMES_CAP];
+      return out;
+    };
     let txCount = 0, txFailed = 0, rxCount = 0, unmodeled = 0, lastRxHex = '';
     let flags = 0, reuse = false, previousTx = null, cancelTx = null;
-    let cmd = null, offset = 0, data = [];
+    let cmd = null, offset = 0;
+    const payloadScratch = new Array(32); let payloadLen = 0;
     let readFrame;
     const hasIrq = io.has('irq');
     const ceHigh = () => io.level('ce') === 1;
-    const status = () => flags | ((rx[0]?.pipe ?? 7) << 1) | Number(tx.length === 3);
+    const status = () => flags | ((rx[0]?.pipe ?? 7) << 1) | (tx.length === 3 ? 1 : 0);
     const fifoStatus = () => (reuse ? 0x40 : 0) | (tx.length === 3 ? 0x20 : 0) | (tx.length ? 0 : 0x10)
       | (rx.length === 3 ? 2 : 0) | (rx.length ? 0 : 1);
     const irqLow = () => Boolean(flags & ~reg[CONFIG] & IRQ_FLAGS);
@@ -82,7 +93,9 @@ export const nrf24l01 = {
       reg.fill(0);
       reg.set([8, 0x3f, 3, 3, 3, 2, 0x0e]);
       reg.set([0xc3, 0xc4, 0xc5, 0xc6], 0x0c);
-      for (const [addr, bytes] of addresses) bytes.fill(addr === 0x0b ? 0xc2 : 0xe7);
+      addr0.fill(0xe7);
+      addr1.fill(0xc2);
+      txAddr.fill(0xe7);
       tx.length = rx.length = 0;
       previousTx = null;
       reuse = false;
@@ -90,7 +103,7 @@ export const nrf24l01 = {
       readFrame = undefined;
       cmd = null;
       offset = 0;
-      data = [];
+      payloadLen = 0;
       updateIrq();
     }
 
@@ -107,9 +120,10 @@ export const nrf24l01 = {
       lastRxHex = hex(bytes);
       const event = { pipe, payload: lastRxHex, length: bytes.length };
       let ackPayloadBytes = null;
-      if (withAck) {
-        const index = tx.findIndex((pkt) => pkt.pipe === pipe);
-        if (index >= 0 && (reg[EN_AA] & (1 << pipe))) {
+      if (withAck && (reg[EN_AA] & (1 << pipe))) {
+        let index = -1;
+        for (let i = 0; i < tx.length; i++) if (tx[i].pipe === pipe) { index = i; break; }
+        if (index >= 0) {
           ackPayloadBytes = tx.splice(index, 1)[0].bytes;
           event.ackPayload = hex(ackPayloadBytes);
           flags |= TX_DS;
@@ -167,8 +181,7 @@ export const nrf24l01 = {
             deliverRx(0, Buffer.from(airResult.ackPayload), { withAck: false });
           }
         }
-        txFrames.push(frame);
-        if (txFrames.length > 32) txFrames.shift();
+        pushTxFrame(frame);
         updateIrq();
         io.emit('tx', frame);
         io.mark();
@@ -176,20 +189,19 @@ export const nrf24l01 = {
       });
     }
     function readRegister(addr) {
-      if (addresses.has(addr)) return addresses.get(addr)[offset];
+      if (addr === 0x0a) return addr0[offset];
+      if (addr === 0x0b) return addr1[offset];
+      if (addr === TX_ADDR) return txAddr[offset];
       if (offset > 0) return undefined;
-      switch (addr) {
-        case STATUS: return status();
-        case FIFO_STATUS: return fifoStatus();
-        case RPD: return Number(rpd);
-        default: return reg[addr];
-      }
+      if (addr === STATUS) return status();
+      if (addr === FIFO_STATUS) return fifoStatus();
+      if (addr === RPD) return rpd ? 1 : 0;
+      return reg[addr];
     }
     function writeRegister(addr, value) {
-      if (addresses.has(addr)) {
-        if (offset < 5) addresses.get(addr)[offset] = value;
-        return;
-      }
+      if (addr === 0x0a) { if (offset < 5) addr0[offset] = value; return; }
+      if (addr === 0x0b) { if (offset < 5) addr1[offset] = value; return; }
+      if (addr === TX_ADDR) { if (offset < 5) txAddr[offset] = value; return; }
       if (offset > 0) return;
       if (addr === STATUS) flags &= ~(value & IRQ_FLAGS);
       else if (masks[addr]) reg[addr] = value & masks[addr];
@@ -232,11 +244,12 @@ export const nrf24l01 = {
       select(on) {
         if (!on) {
           if (readFrame) rx.shift();
-          if ((writesPayload(cmd) || writesAck(cmd)) && tx.length < 3 && data.length) {
-            if (writesAck(cmd)) tx.push({ bytes: data, pipe: cmd & 7 });
+          if ((writesPayload(cmd) || writesAck(cmd)) && tx.length < 3 && payloadLen > 0) {
+            const bytes = payloadScratch.slice(0, payloadLen);
+            if (writesAck(cmd)) tx.push({ bytes, pipe: cmd & 7 });
             else {
               reuse = false;
-              tx.push({ bytes: data, noAck: cmd === W_TX_PAYLOAD_NOACK });
+              tx.push({ bytes, noAck: cmd === W_TX_PAYLOAD_NOACK });
               startTx();
             }
           }
@@ -244,7 +257,7 @@ export const nrf24l01 = {
         cmd = null;
         readFrame = undefined;
         offset = 0;
-        data = [];
+        payloadLen = 0;
         if (!on) io.mark();
       },
       byte(value, mode) {
@@ -255,7 +268,7 @@ export const nrf24l01 = {
           else cmd = command(value);
         } else {
           if (cmd >= 0x20 && cmd < 0x40) writeRegister(cmd & 31, value);
-          else if ((writesPayload(cmd) || writesAck(cmd)) && offset < 32) data.push(value);
+          else if ((writesPayload(cmd) || writesAck(cmd)) && offset < 32) payloadScratch[payloadLen++] = value;
           else if (cmd === ACTIVATE && offset === 0 && value !== 0x73) unmodeled++;
           offset++;
         }
@@ -283,7 +296,7 @@ export const nrf24l01 = {
           ack, rpd, powered: Boolean(reg[CONFIG] & 2), primRx: Boolean(reg[CONFIG] & 1), ce: ceHigh(),
           channel: reg[RF_CH], config: reg[CONFIG], status: status(), fifoStatus: fifoStatus(), irqLow: irqLow(),
           txQueue: tx.length, rxQueue: rx.length, txCount, txFailed, rxCount,
-          lastTxHex: txFrames.at(-1)?.payload ?? '', lastRxHex, txFrames: txFrames.slice(), unmodeled,
+          lastTxHex: txFrameLen > 0 ? txFrameRing[(txFrameHead + txFrameLen - 1) % TX_FRAMES_CAP].payload : '', lastRxHex, txFrames: readTxFrames(), unmodeled,
         };
       },
     };

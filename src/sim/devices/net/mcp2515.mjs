@@ -69,35 +69,47 @@ const IPT_TQ = 2;
 /* 表 7-1 优先级：ICOD 码 → CANINTF 位 */
 const ICOD = [[1, F.ERR], [2, F.WAK], [3, F.TX0], [4, F.TX1], [5, F.TX2], [6, F.RX0], [7, F.RX1]];
 
-/* 表 11-1 的阴影寄存器：可以 BIT MODIFY */
-const BIT_MODIFIABLE = new Set([REG.BFPCTRL, REG.TXRTSCTRL, REG.CANCTRL, REG.CNF3, REG.CNF2, REG.CNF1, REG.CANINTE, REG.CANINTF, REG.EFLG, ...REG.TXB, ...REG.RXB]);
+/* 表 11-1 静态地址属性位图（零 Set/findIndex 热路径查找） */
+const FLAG_CONFIG_ONLY = 1;
+const FLAG_FILTER_MASK = 2;
+const FLAG_BIT_MOD = 4;
+const ADDR_FLAGS = new Uint8Array(128);
+for (const a of [REG.BFPCTRL, REG.TXRTSCTRL, REG.CANCTRL, REG.CNF3, REG.CNF2, REG.CNF1, REG.CANINTE, REG.CANINTF, REG.EFLG, ...REG.TXB, ...REG.RXB]) {
+  ADDR_FLAGS[a] |= FLAG_BIT_MOD;
+}
 
 /* 各地址可写位（寄存器图的 R/W 位）；CANSTAT/CANCTRL 在 xEh/xFh 别名，单独处理 */
 const WRITABLE = new Uint8Array(128);
-const CONFIG_ONLY = new Set([REG.CNF1, REG.CNF2, REG.CNF3, REG.TXRTSCTRL]);
-const FILTER_MASK_ADDR = new Set();
+const TX_BUF_DATA = new Int8Array(128).fill(-1);
+for (const a of [REG.CNF1, REG.CNF2, REG.CNF3, REG.TXRTSCTRL]) ADDR_FLAGS[a] |= FLAG_CONFIG_ONLY;
 for (const base of REG.RXF) {
   WRITABLE.set([0xff, 0xeb, 0xff, 0xff], base);
-  for (let i = 0; i < 4; i++) { CONFIG_ONLY.add(base + i); FILTER_MASK_ADDR.add(base + i); }
+  for (let i = 0; i < 4; i++) ADDR_FLAGS[base + i] |= FLAG_CONFIG_ONLY | FLAG_FILTER_MASK;
 }
 for (const base of REG.RXM) {
   WRITABLE.set([0xff, 0xe3, 0xff, 0xff], base);
-  for (let i = 0; i < 4; i++) { CONFIG_ONLY.add(base + i); FILTER_MASK_ADDR.add(base + i); }
+  for (let i = 0; i < 4; i++) ADDR_FLAGS[base + i] |= FLAG_CONFIG_ONLY | FLAG_FILTER_MASK;
 }
 WRITABLE[REG.BFPCTRL] = 0x3f; WRITABLE[REG.TXRTSCTRL] = 0x07;
 WRITABLE[REG.CNF3] = 0xc7; WRITABLE[REG.CNF2] = 0xff; WRITABLE[REG.CNF1] = 0xff;
 WRITABLE[REG.CANINTE] = 0xff; WRITABLE[REG.CANINTF] = 0xff; WRITABLE[REG.EFLG] = 0xc0;
-for (const base of REG.TXB) {
+for (let n = 0; n < REG.TXB.length; n++) {
+  const base = REG.TXB[n];
   WRITABLE[base] = TXREQ | 0x03;
   WRITABLE.set([0xff, 0xeb, 0xff, 0xff, 0x4f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], base + 1);
+  for (let i = 1; i <= 13; i++) TX_BUF_DATA[base + i] = n;
 }
 WRITABLE[REG.RXB[0]] = 0x64; WRITABLE[REG.RXB[1]] = 0x60;
 
 /* 复位值为 x 的寄存器：滤波器、发送缓冲与接收缓冲的 ID/DLC/数据 */
-const UNKNOWN_AT_RESET = [
-  ...REG.RXF.flatMap((b) => [b, b + 1, b + 2, b + 3]),
-  ...[...REG.TXB, ...REG.RXB].flatMap((b) => Array.from({ length: 13 }, (_, i) => b + 1 + i)),
-];
+const UNKNOWN_RESET_MASK = new Uint8Array(128);
+let UNKNOWN_RESET_COUNT = 0;
+for (const b of REG.RXF) {
+  for (let i = 0; i < 4; i++) { UNKNOWN_RESET_MASK[b + i] = 1; UNKNOWN_RESET_COUNT++; }
+}
+for (const b of [...REG.TXB, ...REG.RXB]) {
+  for (let i = 1; i <= 13; i++) { UNKNOWN_RESET_MASK[b + i] = 1; UNKNOWN_RESET_COUNT++; }
+}
 
 /* ---------------- CAN 2.0B 帧位串（Bosch CAN Specification 2.0 Part B） ---------------- */
 const CAN_RAW = new Uint8Array(128);
@@ -115,8 +127,7 @@ function crc15(bits, len) {
   return crc;
 }
 
-/** 帧 {id, ext, rtr, dlc, data} → {bits: SOF 到 EOF 的总位数（含填充位）, arbitration: 仲裁比较用的未填充位（SOF 之后、到 IDE/RTR）, stuffBits}。 */
-export function canFrameBits(frame) {
+function encodeFrameBits(frame, needArb) {
   const raw = CAN_RAW;
   let pos = 0;
   raw[pos++] = 0;
@@ -129,9 +140,12 @@ export function canFrameBits(frame) {
     pos = writeBits(raw, pos, frame.id, 11);
     raw[pos++] = frame.rtr ? 1 : 0; raw[pos++] = 0; raw[pos++] = 0;
   }
-  const arbLen = frame.ext ? 32 : 13;
-  const arbitration = new Array(arbLen);
-  for (let i = 0; i < arbLen; i++) arbitration[i] = raw[i + 1];
+  let arbitration = null;
+  if (needArb) {
+    const arbLen = frame.ext ? 32 : 13;
+    arbitration = new Array(arbLen);
+    for (let i = 0; i < arbLen; i++) arbitration[i] = raw[i + 1];
+  }
   pos = writeBits(raw, pos, frame.dlc, 4);
   if (!frame.rtr) {
     const data = frame.data;
@@ -146,6 +160,28 @@ export function canFrameBits(frame) {
   }
   /* + CRC 界定符 1、ACK 槽 1、ACK 界定符 1、EOF 7 */
   return { bits: pos + stuffBits + 10, arbitration, stuffBits };
+}
+
+/** 帧 {id, ext, rtr, dlc, data} → {bits: SOF 到 EOF 的总位数（含填充位）, arbitration: 仲裁比较用的未填充位（SOF 之后、到 IDE/RTR）, stuffBits}。 */
+export function canFrameBits(frame) {
+  return encodeFrameBits(frame, true);
+}
+
+function makeRing(cap) {
+  const buf = new Array(cap);
+  let head = 0; let len = 0;
+  return {
+    push(item) {
+      if (len < cap) buf[(head + len++) % cap] = item;
+      else { buf[head] = item; head = (head + 1) % cap; }
+    },
+    last() { return len > 0 ? buf[(head + len - 1) % cap] : null; },
+    slice() {
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) out[i] = buf[(head + i) % cap];
+      return out;
+    },
+  };
 }
 
 /* 仲裁：逐位比较，先出现显性（0）的一方胜；返回 <0 a 胜，>0 b 胜，0 仲裁场完全相同 */
@@ -217,21 +253,30 @@ export const mcp2515 = {
     const { oscillatorHz, keep } = io.params;
     const tosc = 1e6 / oscillatorHz;
     const image = new Uint8Array(128);
-    const unknown = new Set();
+    const unknownMask = new Uint8Array(128);
+    let unknownCount = 0;
+    const clearUnknown = (a) => { if (unknownMask[a]) { unknownMask[a] = 0; unknownCount--; } };
+    const hasInt = io.has('int');
+    const hasRx0bf = io.has('rx0bf');
+    const hasRx1bf = io.has('rx1bf');
+    const hasTxRts = [io.has('tx0rts'), io.has('tx1rts'), io.has('tx2rts')];
+    const hasReset = io.has('reset');
     let canctrl = 0x87; let opmod = MODE.config;
     let readyAt = 0; let inReset = false; let badTiming = false; let waking = null; let deferred = false;
     let current = null; let busFreeAt = 0; let busWait = null;
     let injected = []; let injectedHead = 0;
-    const sent = []; const received = []; let sentCount = 0; let receivedCount = 0; let dropped = 0; let overflows = 0; let ignored = 0; let unmodeled = 0;
+    const sent = makeRing(keep); const received = makeRing(keep); let sentCount = 0; let receivedCount = 0; let dropped = 0; let overflows = 0; let ignored = 0; let unmodeled = 0;
     const rxInfo = [null, null];
-    /* 每个 SPI 事务的状态 */
-    let txn = null;
+    /* 每个 SPI 事务的状态（标量存储，避免每次 CS 翻转分配对象） */
+    let txnActive = false; let txnPhase = 'cmd'; let txnChecked = false;
+    let txnPointer = 0; let txnNext = 'done'; let txnMask = 0xff; let txnRxBuffer = -1;
+    let cachedTiming = null;
 
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
-    const remember = (list, item) => { list.push(item); if (list.length > keep) list.shift(); };
 
     /* ---- 位时序（第 5 节） ---- */
     function bitTiming() {
+      if (cachedTiming) return cachedTiming;
       const cnf1 = image[REG.CNF1]; const cnf2 = image[REG.CNF2]; const cnf3 = image[REG.CNF3];
       const brp = cnf1 & 0x3f; const sjw = (cnf1 >> 6) + 1;
       const prop = (cnf2 & 7) + 1; const ps1 = ((cnf2 >> 3) & 7) + 1;
@@ -243,23 +288,29 @@ export const mcp2515 = {
       if (prop + ps1 < ps2) problems.push('PropSeg + PS1 < PS2');
       if (ps2 <= sjw) problems.push('PS2 <= SJW');
       if (ps2 < IPT_TQ) problems.push('PS2 < 2 TQ');
-      return {
+      cachedTiming = {
         brp, tqNs: tqUs * 1000, sjw, propSeg: prop, ps1, ps2, btlmode, sam: (cnf2 & 0x40) !== 0, tqPerBit: tq,
         bitUs: tq * tqUs, bitrate: 1e6 / (tq * tqUs), samplePointPct: ((1 + prop + ps1) / tq) * 100, valid: problems.length === 0, problems,
       };
+      return cachedTiming;
     }
 
     /* ---- 引脚 ---- */
     const pending = () => image[REG.CANINTF] & image[REG.CANINTE];
     function updatePins() {
-      if (io.has('int')) io.drive('int', pending() ? 0 : 1);
-      const bf = image[REG.BFPCTRL];
-      [['rx0bf', 0], ['rx1bf', 1]].forEach(([pin, n]) => {
-        if (!io.has(pin)) return;
-        if (!(bf & (0x04 << n))) io.drive(pin, null);
-        else if (bf & (0x01 << n)) io.drive(pin, image[REG.CANINTF] & RXIF[n] ? 0 : 1);
-        else io.drive(pin, bf & (0x10 << n) ? 1 : 0);
-      });
+      if (hasInt) io.drive('int', pending() ? 0 : 1);
+      if (hasRx0bf) {
+        const bf = image[REG.BFPCTRL];
+        if (!(bf & 0x04)) io.drive('rx0bf', null);
+        else if (bf & 0x01) io.drive('rx0bf', image[REG.CANINTF] & F.RX0 ? 0 : 1);
+        else io.drive('rx0bf', bf & 0x10 ? 1 : 0);
+      }
+      if (hasRx1bf) {
+        const bf = image[REG.BFPCTRL];
+        if (!(bf & 0x08)) io.drive('rx1bf', null);
+        else if (bf & 0x02) io.drive('rx1bf', image[REG.CANINTF] & F.RX1 ? 0 : 1);
+        else io.drive('rx1bf', bf & 0x20 ? 1 : 0);
+      }
     }
     const setFlags = (bits) => { image[REG.CANINTF] |= bits; updatePins(); };
 
@@ -267,7 +318,9 @@ export const mcp2515 = {
     function reset() {
       busWait?.(); busWait = null; current?.cancel(); current = null; waking?.cancel(); waking = null;
       image.fill(0);
-      unknown.clear(); for (const a of UNKNOWN_AT_RESET) unknown.add(a);
+      cachedTiming = null;
+      unknownMask.set(UNKNOWN_RESET_MASK);
+      unknownCount = UNKNOWN_RESET_COUNT;
       canctrl = 0x87; opmod = MODE.config; deferred = false;
       injected.length = 0; injectedHead = 0; rxInfo[0] = null; rxInfo[1] = null;
       busFreeAt = io.nowUs();
@@ -276,7 +329,7 @@ export const mcp2515 = {
     }
 
     /* ---- 模式（第 10 节） ---- */
-    const busy = () => (current?.kind === 'tx') || REG.TXB.some((b) => image[b] & TXREQ);
+    const busy = () => (current?.kind === 'tx') || Boolean((image[0x30] | image[0x40] | image[0x50]) & TXREQ);
     const transmitting = () => opmod === MODE.normal || opmod === MODE.loopback;
     function applyMode() {
       const req = canctrl >> 5;
@@ -303,12 +356,12 @@ export const mcp2515 = {
       const sidl = image[b + 2]; const ext = (sidl & 0x08) !== 0;
       const dlcReg = image[b + 5]; const rtr = (dlcReg & 0x40) !== 0; const dlc = dlcReg & 0x0f;
       const count = rtr ? 0 : dlc < 8 ? dlc : 8;
-      if (unknown.size > 0) {
-        let missing = unknown.has(b + 1) || unknown.has(b + 2) || unknown.has(b + 5)
-          || (ext && (unknown.has(b + 3) || unknown.has(b + 4)));
+      if (unknownCount > 0) {
+        let missing = unknownMask[b + 1] || unknownMask[b + 2] || unknownMask[b + 5]
+          || (ext && (unknownMask[b + 3] || unknownMask[b + 4]));
         if (!missing) {
           for (let i = 0; i < count; i++) {
-            if (unknown.has(b + 6 + i)) { missing = true; break; }
+            if (unknownMask[b + 6 + i]) { missing = true; break; }
           }
         }
         if (missing) report('transmit buffer holds registers never written since reset (x values)', { buffer: n });
@@ -378,7 +431,7 @@ export const mcp2515 = {
         kind = 'rx';
       }
       const bitUs = kind === 'rx' && frame.bitrate ? 1e6 / frame.bitrate : timing.bitUs;
-      const { bits } = canFrameBits(frame);
+      const { bits } = encodeFrameBits(frame, false);
       const endUs = now + bits * bitUs;
       const sleeping = opmod === MODE.sleep;
       if (kind === 'rx' && sleeping) requestWake(true);
@@ -393,7 +446,7 @@ export const mcp2515 = {
         image[b] &= ~TXREQ;
         sentCount++;
         const view = { ...frameView(done.frame), buffer: done.buffer, at: done.endUs / 1000 };
-        remember(sent, view);
+        sent.push(view);
         io.emit('can', { direction: 'tx', ...view, loopback: opmod === MODE.loopback });
         setFlags(TXIF[done.buffer]);
         if (opmod === MODE.loopback) receive(done.frame);
@@ -441,8 +494,11 @@ export const mcp2515 = {
     /* 缓冲 n 的判定：命中的滤波器号；滤波器关闭（RXM = 11 或只听模式）时总接收，没有命中记 0（文件头的取舍）；不接收为 null */
     function accepts(f, n, listenOnly) {
       const mask = word(REG.RXM[n]);
-      const found = FILTERS[n].find((k) => matches(f, word(REG.RXF[k]), mask));
-      if (found !== undefined) return found;
+      const list = FILTERS[n];
+      for (let i = 0; i < list.length; i++) {
+        const k = list[i];
+        if (matches(f, word(REG.RXF[k]), mask)) return k;
+      }
       return listenOnly || ((image[REG.RXB[n]] >> 5) & 3) === 3 ? 0 : null;
     }
     function receive(f) {
@@ -475,7 +531,7 @@ export const mcp2515 = {
       image[b + 3] = (eid >> 8) & 0xff; image[b + 4] = eid & 0xff;
       image[b + 5] = ((f.ext && f.rtr) ? 0x40 : 0) | (f.dlc & 0x0f);
       for (let i = 0; i < 8; i++) image[b + 6 + i] = f.rtr ? 0 : (f.data[i] ?? 0);
-      for (let i = 1; i <= 13; i++) unknown.delete(b + i);
+      if (unknownCount > 0) for (let i = 1; i <= 13; i++) clearUnknown(b + i);
       if (n === 0) image[b] = (image[b] & 0x64) | (f.rtr ? 0x08 : 0) | (filter & 1);
       else {
         image[b] = (image[b] & 0x60) | (f.rtr ? 0x08 : 0) | (filter & 7);
@@ -484,26 +540,28 @@ export const mcp2515 = {
       rxInfo[n] = { filter, rolled };
       receivedCount++;
       const view = { ...frameView(f), buffer: n, filter, rolledOver: rolled, at: io.nowUs() / 1000 };
-      remember(received, view);
+      received.push(view);
       io.emit('can', { direction: 'rx', ...view, accepted: true });
       setFlags(RXIF[n]);
     }
 
     /* ---- 寄存器读写 ---- */
+    const RTS_PINS = ['tx0rts', 'tx1rts', 'tx2rts'];
     function rtsLevel(n) {
-      const pin = `tx${n}rts`;
-      if (!io.has(pin)) return 1;
-      return io.level(pin) === 0 ? 0 : 1;
+      if (!hasTxRts[n]) return 1;
+      return io.level(RTS_PINS[n]) === 0 ? 0 : 1;
     }
     function read(addr) {
       if (addr >= 0x80) { report('read outside the Table 11-1 register map', { register: addr }); return undefined; }
-      if ((addr & 0x0f) === 0x0e) {
-        const code = ICOD.find(([, bit]) => pending() & bit)?.[0] ?? 0;
+      const lo = addr & 0x0f;
+      if (lo === 0x0e) {
+        const p = pending();
+        const code = (p & F.ERR) ? 1 : (p & F.WAK) ? 2 : (p & F.TX0) ? 3 : (p & F.TX1) ? 4 : (p & F.TX2) ? 5 : (p & F.RX0) ? 6 : (p & F.RX1) ? 7 : 0;
         return (opmod << 5) | (code << 1);
       }
-      if ((addr & 0x0f) === 0x0f) return canctrl;
-      if (FILTER_MASK_ADDR.has(addr) && opmod !== MODE.config) return 0;
-      if (unknown.has(addr)) report('read of a register whose reset value is unknown (x) and that was not written since', { register: addr });
+      if (lo === 0x0f) return canctrl;
+      if ((ADDR_FLAGS[addr] & FLAG_FILTER_MASK) && opmod !== MODE.config) return 0;
+      if (unknownMask[addr]) report('read of a register whose reset value is unknown (x) and that was not written since', { register: addr });
       if (addr === REG.TXRTSCTRL) {
         const m = image[addr] & 7;
         let v = m;
@@ -515,13 +573,14 @@ export const mcp2515 = {
         for (let n = 0; n < 2; n++) if ((v & (0x04 << n)) && (v & (0x01 << n))) v &= ~(0x10 << n);
         return v;
       }
-      if (addr === REG.RXB[0]) return (image[addr] & ~0x02) | (image[addr] & 0x04 ? 0x02 : 0);
+      if (addr === 0x60) return (image[0x60] & ~0x02) | (image[0x60] & 0x04 ? 0x02 : 0);
       return image[addr];
     }
     function write(addr, value, bitMask = 0xff) {
       if (addr >= 0x80) { report('write outside the Table 11-1 register map', { register: addr }); return; }
-      if ((addr & 0x0f) === 0x0e) return;
-      if ((addr & 0x0f) === 0x0f) {
+      const lo = addr & 0x0f;
+      if (lo === 0x0e) return;
+      if (lo === 0x0f) {
         const before = canctrl;
         canctrl = (canctrl & ~bitMask) | (value & bitMask);
         const req = canctrl >> 5;
@@ -532,14 +591,14 @@ export const mcp2515 = {
         io.mark?.();
         return;
       }
-      if (CONFIG_ONLY.has(addr) && opmod !== MODE.config) { ignored++; return; }
-      const txBuffer = REG.TXB.findIndex((b) => addr > b && addr <= b + 13);
-      if (txBuffer >= 0 && image[REG.TXB[txBuffer]] & TXREQ) report('transmit buffer written while TXREQ = 1 (section 3.1 note)', { register: addr, buffer: txBuffer });
+      if ((ADDR_FLAGS[addr] & FLAG_CONFIG_ONLY) && opmod !== MODE.config) { ignored++; return; }
+      const txBuffer = TX_BUF_DATA[addr];
+      if (txBuffer >= 0 && (image[REG.TXB[txBuffer]] & TXREQ)) report('transmit buffer written while TXREQ = 1 (section 3.1 note)', { register: addr, buffer: txBuffer });
       const m = WRITABLE[addr] & bitMask;
       const old = image[addr];
       const next = (old & ~m) | (value & m);
-      unknown.delete(addr);
-      const tx = REG.TXB.indexOf(addr);
+      clearUnknown(addr);
+      const tx = addr === 0x30 ? 0 : addr === 0x40 ? 1 : addr === 0x50 ? 2 : -1;
       if (tx >= 0) {
         image[addr] = next & ~TXREQ | (old & TXREQ);
         if ((next & TXREQ) && !(old & TXREQ)) requestTx(tx);
@@ -547,8 +606,8 @@ export const mcp2515 = {
         return;
       }
       image[addr] = next;
-      if (addr === REG.CNF1 || addr === REG.CNF2 || addr === REG.CNF3) badTiming = false;
-      if (REG.RXB.includes(addr) && (m & 0x60)) {
+      if (addr === REG.CNF1 || addr === REG.CNF2 || addr === REG.CNF3) { badTiming = false; cachedTiming = null; }
+      if ((addr === 0x60 || addr === 0x70) && (m & 0x60)) {
         const rxm = (next >> 5) & 3;
         if (rxm === 1 || rxm === 2) report('RXM = 01/10 is reserved in this datasheet revision (Registers 4-1, 4-2); the filters are applied as for 00', { register: addr, rxm });
       }
@@ -556,8 +615,11 @@ export const mcp2515 = {
       if (addr === REG.CANINTF || addr === REG.CANINTE || addr === REG.BFPCTRL) updatePins();
     }
     const readStatus = () => {
-      const f = image[REG.CANINTF]; const t = REG.TXB.map((b) => (image[b] & TXREQ ? 1 : 0));
-      return (f & 3) | (t[0] << 2) | (f & F.TX0 ? 0x08 : 0) | (t[1] << 4) | (f & F.TX1 ? 0x20 : 0) | (t[2] << 6) | (f & F.TX2 ? 0x80 : 0);
+      const f = image[REG.CANINTF];
+      return (f & 3)
+        | ((image[0x30] & TXREQ) ? 0x04 : 0) | ((f & F.TX0) ? 0x08 : 0)
+        | ((image[0x40] & TXREQ) ? 0x10 : 0) | ((f & F.TX1) ? 0x20 : 0)
+        | ((image[0x50] & TXREQ) ? 0x40 : 0) | ((f & F.TX2) ? 0x80 : 0);
     };
     const rxStatus = () => {
       const f = image[REG.CANINTF];
@@ -574,65 +636,64 @@ export const mcp2515 = {
     /* ---- SPI（第 12 节） ---- */
     io.spi({
       select(on) {
-        if (on) { txn = { phase: 'cmd', checked: false }; return; }
-        if (txn?.rxBuffer !== undefined) { image[REG.CANINTF] &= ~RXIF[txn.rxBuffer]; updatePins(); }
-        txn = null;
+        if (on) { txnActive = true; txnPhase = 'cmd'; txnChecked = false; txnRxBuffer = -1; return; }
+        if (txnActive && txnRxBuffer >= 0) { image[REG.CANINTF] &= ~RXIF[txnRxBuffer]; updatePins(); }
+        txnActive = false; txnRxBuffer = -1;
         io.mark?.();
       },
       byte(b, mode) {
-        if (!txn) txn = { phase: 'cmd', checked: false };
-        if (!txn.checked) {
-          txn.checked = true;
+        if (!txnActive) { txnActive = true; txnPhase = 'cmd'; txnChecked = false; txnRxBuffer = -1; }
+        if (!txnChecked) {
+          txnChecked = true;
           if (mode !== null && mode !== undefined && mode !== 0 && mode !== 3) report('SPI mode is not 0,0 or 1,1 (section 12.1)', { mode });
           if (inReset) report('SPI while the RESET pin is low');
           else if (io.nowUs() < readyAt) report('SPI during the oscillator start-up timer (128 TOSC after reset, section 8.1)');
         }
         if (b === null) return undefined;
-        switch (txn.phase) {
+        switch (txnPhase) {
           case 'cmd': return command(b);
-          case 'addr': txn.pointer = b; txn.phase = txn.next; return undefined;
-          case 'read': { const v = read(txn.pointer); txn.pointer = (txn.pointer + 1) & 0xff; return v; }
-          case 'write': write(txn.pointer, b); txn.pointer = (txn.pointer + 1) & 0xff; return undefined;
+          case 'addr': txnPointer = b; txnPhase = txnNext; return undefined;
+          case 'read': { const v = read(txnPointer); txnPointer = (txnPointer + 1) & 0xff; return v; }
+          case 'write': write(txnPointer, b); txnPointer = (txnPointer + 1) & 0xff; return undefined;
           case 'status': return readStatus();
           case 'rxstatus': return rxStatus();
-          case 'bmAddr': txn.pointer = b; txn.phase = 'bmMask'; return undefined;
-          case 'bmMask': txn.mask = BIT_MODIFIABLE.has(txn.pointer) ? b : 0xff; txn.phase = 'bmData'; return undefined;
-          case 'bmData': write(txn.pointer, b, txn.mask); txn.phase = 'done'; return undefined;
+          case 'bmAddr': txnPointer = b; txnPhase = 'bmMask'; return undefined;
+          case 'bmMask': txnMask = (txnPointer < 128 && (ADDR_FLAGS[txnPointer] & FLAG_BIT_MOD)) ? b : 0xff; txnPhase = 'bmData'; return undefined;
+          case 'bmData': write(txnPointer, b, txnMask); txnPhase = 'done'; return undefined;
           default: return undefined;
         }
       },
     });
     function command(b) {
-      txn.phase = 'done';
+      txnPhase = 'done';
       if (b === INSTR.RESET) reset();
-      else if (b === INSTR.READ) { txn.phase = 'addr'; txn.next = 'read'; }
-      else if (b === INSTR.WRITE) { txn.phase = 'addr'; txn.next = 'write'; }
+      else if (b === INSTR.READ) { txnPhase = 'addr'; txnNext = 'read'; }
+      else if (b === INSTR.WRITE) { txnPhase = 'addr'; txnNext = 'write'; }
       else if ((b & 0xf9) === 0x90) {
         const n = (b >> 2) & 1; const m = (b >> 1) & 1;
-        txn.pointer = REG.RXB[n] + (m ? 6 : 1); txn.phase = 'read'; txn.rxBuffer = n;
+        txnPointer = REG.RXB[n] + (m ? 6 : 1); txnPhase = 'read'; txnRxBuffer = n;
       } else if ((b & 0xf8) === 0x40 && (b & 7) <= 5) {
-        txn.pointer = REG.TXB[(b >> 1) & 3] + (b & 1 ? 6 : 1); txn.phase = 'write';
+        txnPointer = REG.TXB[(b >> 1) & 3] + (b & 1 ? 6 : 1); txnPhase = 'write';
       } else if ((b & 0xf8) === 0x80) {
         for (let n = 0; n < 3; n++) if (b & (1 << n)) requestTx(n);
-      } else if (b === INSTR.READ_STATUS) txn.phase = 'status';
-      else if (b === INSTR.RX_STATUS) txn.phase = 'rxstatus';
-      else if (b === INSTR.BIT_MODIFY) txn.phase = 'bmAddr';
+      } else if (b === INSTR.READ_STATUS) txnPhase = 'status';
+      else if (b === INSTR.RX_STATUS) txnPhase = 'rxstatus';
+      else if (b === INSTR.BIT_MODIFY) txnPhase = 'bmAddr';
       else report('instruction not in Table 12-1', { command: b });
       return undefined;
     }
 
     for (let n = 0; n < 3; n++) {
-      const pin = `tx${n}rts`;
-      if (io.has(pin)) io.onPin(pin, (level) => { if (level === 0 && (image[REG.TXRTSCTRL] & (1 << n))) requestTx(n); });
+      if (hasTxRts[n]) io.onPin(RTS_PINS[n], (level) => { if (level === 0 && (image[REG.TXRTSCTRL] & (1 << n))) requestTx(n); });
     }
-    if (io.has('reset')) {
+    if (hasReset) {
       io.onPin('reset', (level) => {
         if (level === 0) { inReset = true; reset(); } else if (inReset) { inReset = false; reset(); }
       });
     }
 
     reset();
-    if (io.has('reset') && io.level('reset') === 0) inReset = true;
+    if (hasReset && io.level('reset') === 0) inReset = true;
 
     const filterView = (k) => { const w = word(REG.RXF[k]); return { filter: k, buffer: k < 2 ? 0 : 1, exide: w.exide, sid: w.sid, eid: w.eid }; };
     return {
@@ -649,8 +710,8 @@ export const mcp2515 = {
           rxBuffers: REG.RXB.map((b, n) => ({ buffer: n, full: (image[REG.CANINTF] & RXIF[n]) !== 0, rxm: (image[b] >> 5) & 3, rollover: n === 0 ? (image[b] & 0x04) !== 0 : null, filter: rxInfo[n]?.filter ?? null })),
           filters: [0, 1, 2, 3, 4, 5].map(filterView),
           masks: [0, 1].map((n) => { const w = word(REG.RXM[n]); return { mask: n, sid: w.sid, eid: w.eid }; }),
-          sent: sent.slice(), sentCount, lastSent: sent.at(-1) ?? null,
-          received: received.slice(), receivedCount, lastReceived: received.at(-1) ?? null,
+          sent: sent.slice(), sentCount, lastSent: sent.last(),
+          received: received.slice(), receivedCount, lastReceived: received.last(),
           dropped, overflows, queued: injected.length - injectedHead,
           canintf: image[REG.CANINTF], caninte: image[REG.CANINTE], intAsserted: pending() !== 0,
           eflg: image[REG.EFLG], tec: image[REG.TEC], rec: image[REG.REC],
@@ -658,8 +719,8 @@ export const mcp2515 = {
         };
       },
       power(on) {
-        if (on) { inReset = false; reset(); if (io.has('reset') && io.level('reset') === 0) inReset = true; return; }
-        busWait?.(); busWait = null; current?.cancel(); current = null; waking?.cancel(); waking = null; injected.length = 0; injectedHead = 0; txn = null;
+        if (on) { inReset = false; reset(); if (hasReset && io.level('reset') === 0) inReset = true; return; }
+        busWait?.(); busWait = null; current?.cancel(); current = null; waking?.cancel(); waking = null; injected.length = 0; injectedHead = 0; txnActive = false; txnRxBuffer = -1;
       },
       actions: {
         frame(args) {
