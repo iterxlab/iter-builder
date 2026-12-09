@@ -43,19 +43,23 @@ export class PwmTrains {
 export function bytesToSymbols(bit0, bit1, msbFirst, bytes) {
   const len = bytes.length;
   const out = Buffer.allocUnsafe(len * 8 * RMT_SYMBOL_BYTES);
+  const b00 = bit0 & 0xff; const b01 = (bit0 >>> 8) & 0xff; const b02 = (bit0 >>> 16) & 0xff; const b03 = (bit0 >>> 24) & 0xff;
+  const b10 = bit1 & 0xff; const b11 = (bit1 >>> 8) & 0xff; const b12 = (bit1 >>> 16) & 0xff; const b13 = (bit1 >>> 24) & 0xff;
   let at = 0;
   if (msbFirst) {
     for (let j = 0; j < len; j++) {
       const byte = bytes[j];
       for (let shift = 7; shift >= 0; shift--, at += RMT_SYMBOL_BYTES) {
-        out.writeUInt32LE(((byte >> shift) & 1) ? bit1 : bit0, at);
+        if ((byte >> shift) & 1) { out[at] = b10; out[at + 1] = b11; out[at + 2] = b12; out[at + 3] = b13; }
+        else { out[at] = b00; out[at + 1] = b01; out[at + 2] = b02; out[at + 3] = b03; }
       }
     }
   } else {
     for (let j = 0; j < len; j++) {
       const byte = bytes[j];
       for (let shift = 0; shift < 8; shift++, at += RMT_SYMBOL_BYTES) {
-        out.writeUInt32LE(((byte >> shift) & 1) ? bit1 : bit0, at);
+        if ((byte >> shift) & 1) { out[at] = b10; out[at + 1] = b11; out[at + 2] = b12; out[at + 3] = b13; }
+        else { out[at] = b00; out[at + 1] = b01; out[at + 2] = b02; out[at + 3] = b03; }
       }
     }
   }
@@ -67,7 +71,7 @@ function sumRmtTicks(symbols) {
   let ticks = 0;
   const limit = symbols.length - (symbols.length & 3);
   for (let i = 0; i < limit; i += RMT_SYMBOL_BYTES) {
-    const v = symbols.readUInt32LE(i);
+    const v = (symbols[i] | (symbols[i + 1] << 8) | (symbols[i + 2] << 16) | (symbols[i + 3] << 24)) >>> 0;
     ticks += (v & 0x7fff) + ((v >>> 16) & 0x7fff);
   }
   return ticks;
@@ -118,9 +122,11 @@ export class RmtTrains {
           train.cancel = this.port.at(frame.endUs, train.onEnd);
           return;
         }
-        const v = frame.symbols.readUInt32LE(frame.offset);
+        const syms = frame.symbols;
+        const off = frame.offset;
+        const v = (syms[off] | (syms[off + 1] << 8) | (syms[off + 2] << 16) | (syms[off + 3] << 24)) >>> 0;
         frame.word = v;
-        frame.offset += RMT_SYMBOL_BYTES;
+        frame.offset = off + RMT_SYMBOL_BYTES;
         frame.half = 1;
         duration = v & 0x7fff;
         if (duration) level = (v >>> 15) & 1;

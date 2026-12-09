@@ -123,7 +123,7 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
     has: (key) => pins[key] !== undefined,
     preciseEdges: port.has('edges'),
     answer: (kind, key, fn) => port.answerRead(kind, pins[key], gate(fn)),
-    drive: (key, level, us) => { owned.add(pins[key]); port.drive(pins[key], live.powered ? level : null, us, spec.id); },
+    drive: (key, level, us) => { const pin = pins[key]; owned.add(pin); port.drive(pin, live.powered ? level : null, us, spec.id); },
     /* 机械触点（按键、键位开关、编码器的滑动触点）：level 是触点闭合时接到的电平，null = 断开。触点状态是手的事实，不随供电变化：
      * 没电时照样记下（引脚上不作用），设备再有电的那一刻世界层按记下的状态重新接上——设备不必在 power(true) 里自己重驱 */
     contact: (key, level, us) => {
@@ -148,7 +148,7 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
       return bus.attach(address, endpoint);
     },
     i2cBus: () => i2cFor(port, pins.sda, pins.scl),
-    spi: (peer) => attachSpi(port, pins, { ...peer, byte: (b, mode) => { port.touch(spec.id); return peer.byte(b, mode); } }, gate0, gate2, gate3, (level) => io.drive('miso', level), busGates, linked, transportPower),
+    spi: (peer) => attachSpi(port, pins, peer, live, spec.id, gate0, gate2, gate3, (level) => io.drive('miso', level), busGates, linked, transportPower),
     uart: (baud, onByte) => attachUart(port, pins, baud, gate1(onByte)),
     /* Wi-Fi 空口（./wifi-air）：wifi-ap 是热点，站点是固件自己（端口的 wifiLink）或电路里的 Wi-Fi 模组（wifiStation） */
     wifi: (config, onFrame) => wifiAir(port).ap(config, gate1(onFrame)),
@@ -201,7 +201,7 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
  *   MISO 只在接了时驱动：没接 miso 的器件照样收到字节（写入、内部状态照常），但交回的字节不上总线，MCU 读到的是空闲电平；
  *   位翻转 SPI 下，声明了时钟相位与 next() 的器件在自己的 miso 脚上逐位驱动（wires.mjs）。 */
 const lineByte = (level) => (level === 1 ? 0xff : level === 0 ? 0x00 : null);
-function attachSpi(port, pins, peer, gate0, gate2, gate3, driveMiso, busGates, linked, transportPower) {
+function attachSpi(port, pins, peer, live, specId, gate0, gate2, gate3, driveMiso, busGates, linked, transportPower) {
   const bus = spiFor(port, pins.sck, pins.mosi);
   const csPin = pins.cs;
   const csRec = csPin !== undefined ? port.record(csPin) : null;
@@ -209,15 +209,20 @@ function attachSpi(port, pins, peer, gate0, gate2, gate3, driveMiso, busGates, l
     ? () => linked() && (csRec === null || csRec.level === 0)
     : (csRec === null ? () => true : () => csRec.level === 0);
   const wiredMiso = pins.miso !== undefined;
-  const byte = wiredMiso ? peer.byte : (b, mode) => { peer.byte(b, mode); return undefined; };
+  const rawByte = peer.byte;
+  const spiByte = wiredMiso
+    ? (b, mode) => { if (!live.powered) return undefined; port.touch(specId); return rawByte(b, mode); }
+    : (b, mode) => { if (!live.powered) return undefined; port.touch(specId); rawByte(b, mode); return undefined; };
   const mosiPin = pins.mosi;
-  const heard = (value, line) => (mosiPin === undefined ? null : line === undefined || line === mosiPin ? value : lineByte(port.level(mosiPin)));
+  const mosiRec = mosiPin !== undefined ? port.record(mosiPin) : null;
+  const misoRec = wiredMiso ? port.record(pins.miso) : null;
+  const heard = (value, line) => (mosiPin === undefined ? null : line === undefined || line === mosiPin ? value : lineByte(mosiRec.level));
   const entry = {
-    selected, heard, byte: gate2(byte), ...(peer.seen ? { seen: gate3(peer.seen) } : {}),
+    selected, heard, byte: spiByte, ...(peer.seen ? { seen: gate3(peer.seen) } : {}),
     bits: {
       clock: peer.clock ?? null,
-      mosi: () => (mosiPin === undefined ? undefined : port.level(mosiPin)),
-      miso: () => (wiredMiso ? port.level(pins.miso) : undefined),
+      mosi: () => (mosiRec === null ? undefined : mosiRec.level),
+      miso: () => (misoRec === null ? undefined : misoRec.level),
       next: wiredMiso && peer.next ? gate0(peer.next) : null,
       drive: (level) => driveMiso(level),
     },
@@ -341,11 +346,32 @@ function scheduleChecks(expects, targetOf, port, stopOnFailure, onStop) {
     windows.push(w);
   }
   /* changes 窗要的是每次变化的时刻：设备标记变化时立即补采（其余窗口仍按事件补采，判定不变） */
-  const tracing = windows.filter((w) => w.slot.e.mode === 'changes');
+  const windowsByUnit = new Map();
+  const tracingByUnit = new Map();
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
+    const u = w.slot.unit;
+    let list = windowsByUnit.get(u);
+    if (!list) { list = []; windowsByUnit.set(u, list); }
+    list.push(w);
+    if (w.slot.e.mode === 'changes') {
+      let tlist = tracingByUnit.get(u);
+      if (!tlist) { tlist = []; tracingByUnit.set(u, tlist); }
+      tlist.push(w);
+    }
+  }
   return {
+    hasWindows: windowsByUnit.size > 0,
+    hasTracing: tracingByUnit.size > 0,
     /* 目标变化：落在窗口内就额外采一次，随事件发生的变化（按键、读取、事务、引脚边沿）不会漏在两次定时采样之间；合并发布的设备事件（33 ms）抓不住比 every 更短的电平脉冲 */
-    event(unit) { for (const w of windows) if (w.slot.unit === unit) w.onEvent(); },
-    marked(unit) { for (const w of tracing) if (w.slot.unit === unit) w.onEvent(); },
+    event(unit) {
+      const list = windowsByUnit.get(unit);
+      if (list) for (let i = 0; i < list.length; i++) list[i].onEvent();
+    },
+    marked(unit) {
+      const list = tracingByUnit.get(unit);
+      if (list) for (let i = 0; i < list.length; i++) list[i].onEvent();
+    },
     results(goneCode) {
       for (const w of windows) w.slot.result = w.acc.result(w.reached);
       return slots.map(({ e, unit, result }) => {
@@ -410,7 +436,7 @@ export function createWorld({ circuit, port, timing = 'controlled', onEvent, onS
   const sink = (device, kind, data) => {
     counts.set(device, (counts.get(device) ?? 0) + 1);
     onEvent?.({ us: Math.round(port.nowUs()), device, kind, data });
-    checks?.event(units.get(device));
+    if (checks?.hasWindows) checks.event(units.get(device));
   };
   /* I2C 地址冲突（同一地址头有多于一个器件应答，./bus 的 I2cBus）：每个（地址, 应答者）组合第一次出现时发 device: null 的 i2c-address-collision 事件
    * （固件轮询冲突地址时每次地址头都冲突，逐次发会淹没事件流），次数与首次时刻汇总进 warnings（driver 'i2c-collision'）。登记同址器件本身不是错误：XSHUT 逐颗改址之前它们就是同址的 */
@@ -433,7 +459,7 @@ export function createWorld({ circuit, port, timing = 'controlled', onEvent, onS
   const ordered = [...hosted.filter((spec) => spec.type === 'bus-gate'), ...hosted.filter((spec) => spec.type !== 'bus-gate')];
   for (const spec of ordered) {
     const links = (spec.gatedBy ?? []).map((id) => units.get(id).inst);
-    const unit = deviceIo(spec, port, timing, sink, (device) => checks?.marked(units.get(device)), i2cWatch, links, air);
+    const unit = deviceIo(spec, port, timing, sink, (device) => { if (checks?.hasTracing) checks.marked(units.get(device)); }, i2cWatch, links, air);
     unit.spec = spec;
     unit.reach = reachOf(spec, port, reach);
     /* 状态路径读取：观测声明的 absent（按键取值的表里缺的键）在点值、时间窗与探针里同一口径 */

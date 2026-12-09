@@ -158,7 +158,10 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
   const sessions = new Map();
   /* 结果里的客户端：每个出现过的标识一条，会话被清掉后仍保留它的最后状态 */
   const clients = new Map();
-  const retained = new Map(Object.entries(config.retained).map(([topic, v]) => [topic, { payload: payloadOf(v), qos: typeof v === 'string' ? 0 : v.qos ?? 0, at: 0, clientId: null }]));
+  const retained = new Map(Object.entries(config.retained).map(([topic, v]) => {
+    const payload = payloadOf(v);
+    return [topic, { payload, view: payloadView(payload, limit), qos: typeof v === 'string' ? 0 : v.qos ?? 0, at: 0, clientId: null }];
+  }));
   const published = history(config.history); const delivered = history(config.history); const connects = history(config.history); const violations = history(config.history);
   const topics = new Map();
   let queueDropped = 0; let assigned = 0;
@@ -202,14 +205,18 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
   /* §3.3.5：消息交给每个有匹配订阅的会话一次，QoS 取所有匹配订阅授予 QoS 的最大值与消息 QoS 的较小者；转发给已有订阅时 RETAIN 置 0（MQTT-3.3.1-9） */
   const route = (msg, view) => {
     let qos0Bytes = null;
+    const topic = msg.topic;
     for (const s of sessions.values()) {
-      let granted = -1;
-      for (const [filter, qos] of s.subscriptions) if (qos > granted && topicMatches(filter, msg.topic)) granted = qos;
+      let granted = s.subscriptions.get(topic);
+      if (granted === undefined) granted = -1;
+      if (s.wildSubs > 0 && granted < 2) {
+        for (const [filter, qos] of s.subscriptions) if (qos > granted && topicMatches(filter, topic)) granted = qos;
+      }
       if (granted < 0) continue;
       const qos = Math.min(granted, msg.qos);
       if (s.conn) {
         if (qos === 0) {
-          qos0Bytes ??= publishPacket({ topic: msg.topic, payload: msg.payload, qos: 0, retain: false, packetId: null });
+          qos0Bytes ??= publishPacket({ topic, payload: msg.payload, qos: 0, retain: false, packetId: null });
           transmit(s, msg, 0, false, view, qos0Bytes);
         } else {
           transmit(s, msg, qos, false, view);
@@ -228,7 +235,7 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
     if (msg.retain) {
       /* 零长度负载：删除这个主题的保留消息，且不作为保留消息存下（MQTT-3.3.1-10、-11） */
       if (msg.payload.length === 0) retained.delete(msg.topic);
-      else retained.set(msg.topic, { payload: msg.payload, qos: msg.qos, at: entry.at, clientId });
+      else retained.set(msg.topic, { payload: msg.payload, view, qos: msg.qos, at: entry.at, clientId });
     }
     /* 事件在主题表与保留表更新之后发：世界在事件时刻补采时间窗，读到的必须是这条消息已经生效的状态（否则 ever 的 firstAt 晚一个采样格） */
     changed('mqtt-publish', { ...entry });
@@ -311,12 +318,13 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
     let s = sessions.get(clientId);
     const sessionPresent = !p.cleanSession && Boolean(s);
     if (p.cleanSession || !s) {
-      s = { clientId, cleanSession: p.cleanSession, subscriptions: new Map(), inflight: new Map(), awaitingRel: new Set(), queue: [], nextPid: 0, conn: null };
+      s = { clientId, cleanSession: p.cleanSession, subscriptions: new Map(), wildSubs: 0, inflight: new Map(), awaitingRel: new Set(), queue: [], nextPid: 0, conn: null, client: null };
       sessions.set(clientId, s);
     }
     s.cleanSession = p.cleanSession; s.conn = conn;
     conn.session = s; conn.will = p.will; conn.keepAlive = p.keepAlive; conn.connected = true;
     const c = clientRecord(clientId);
+    s.client = c;
     Object.assign(c, { connected: true, user: p.username, protocol: p.protocol, cleanSession: p.cleanSession, keepAlive: p.keepAlive, will: p.will ? { topic: p.will.topic, qos: p.will.qos, retain: p.will.retain } : null, disconnect: null });
     c.connects++;
     /* MQTT 3.1 的 CONNACK 首字节保留为 0（没有 Session Present） */
@@ -359,7 +367,9 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
         codes.push(SUBACK_FAILURE); granted.push({ filter, requested: qos, qos: null }); continue;
       }
       /* 同一过滤器的订阅被替换（MQTT-3.8.4-3）；这里支持全部三个 QoS，授予值就是请求值 */
+      const existed = s.subscriptions.has(filter);
       s.subscriptions.set(filter, qos);
+      if (!existed && (filter.includes('+') || filter.includes('#'))) s.wildSubs++;
       codes.push(qos); granted.push({ filter, requested: qos, qos });
     }
     conn.link.write(suback(p.packetId, codes));
@@ -367,13 +377,15 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
     /* §3.3.1.3：新订阅匹配的保留消息以 RETAIN 1 发出，QoS 取两者较小（MQTT-3.3.1-6、-8） */
     for (const { filter, qos } of granted) {
       if (qos === null) continue;
-      for (const [topic, r] of retained) if (topicMatches(filter, topic)) transmit(s, { topic, payload: r.payload, qos: r.qos }, Math.min(qos, r.qos), true);
+      for (const [topic, r] of retained) if (topicMatches(filter, topic)) transmit(s, { topic, payload: r.payload, qos: r.qos }, Math.min(qos, r.qos), true, r.view);
     }
   };
 
   const onUnsubscribe = (conn, p) => {
     const s = conn.session;
-    for (const filter of p.filters) s.subscriptions.delete(filter);
+    for (const filter of p.filters) {
+      if (s.subscriptions.delete(filter) && (filter.includes('+') || filter.includes('#'))) s.wildSubs--;
+    }
     /* 没有匹配的订阅也照样回 UNSUBACK（MQTT-3.10.4-5） */
     conn.link.write(unsuback(p.packetId));
     changed('mqtt-unsubscribe', { clientId: s.clientId, filters: p.filters });
@@ -393,7 +405,7 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
     [PACKET.PUBCOMP]: (conn, p) => { const f = conn.session.inflight.get(p.packetId); if (f?.qos === 2 && f.stage === 'pubrel') acked(conn.session, p.packetId, f); },
     [PACKET.SUBSCRIBE]: onSubscribe,
     [PACKET.UNSUBSCRIBE]: onUnsubscribe,
-    [PACKET.PINGREQ]: (conn) => { clientRecord(conn.session.clientId).pings++; conn.link.write(pingresp()); },
+    [PACKET.PINGREQ]: (conn) => { conn.session.client.pings++; conn.link.write(pingresp()); },
     [PACKET.DISCONNECT]: (conn) => close(conn, 'client', { graceful: true }),
   };
 
@@ -472,13 +484,26 @@ export function createBroker({ config, nowUs, after, emit, mark }) {
       dropConnections([...sessions.values()].filter((s) => s.conn).map((s) => s.conn), reason);
     },
 
-    state: () => ({
-      clients: [...clients.values()].map((c) => ({ ...c })),
-      subscriptions: [...sessions.values()].flatMap((s) => [...s.subscriptions].map(([filter, qos]) => ({ clientId: s.clientId, filter, qos }))),
-      published: published.items, delivered: delivered.items, connects: connects.items, violations: violations.items,
-      topics: Object.fromEntries([...topics].map(([topic, t]) => [topic, { count: t.count, last: t.last }])),
-      retained: Object.fromEntries([...retained].map(([topic, r]) => [topic, { ...payloadView(r.payload, limit), qos: r.qos, at: r.at, clientId: r.clientId }])),
-      dropped: { published: published.dropped, delivered: delivered.dropped, connects: connects.dropped, violations: violations.dropped, queued: queueDropped },
-    }),
+    state() {
+      const clientList = [];
+      for (const c of clients.values()) clientList.push({ ...c });
+      const subList = [];
+      for (const s of sessions.values()) {
+        const cid = s.clientId;
+        for (const [filter, qos] of s.subscriptions) subList.push({ clientId: cid, filter, qos });
+      }
+      const topicObj = {};
+      for (const [topic, t] of topics) topicObj[topic] = { count: t.count, last: t.last };
+      const retainedObj = {};
+      for (const [topic, r] of retained) retainedObj[topic] = { ...r.view, qos: r.qos, at: r.at, clientId: r.clientId };
+      return {
+        clients: clientList,
+        subscriptions: subList,
+        published: published.items, delivered: delivered.items, connects: connects.items, violations: violations.items,
+        topics: topicObj,
+        retained: retainedObj,
+        dropped: { published: published.dropped, delivered: delivered.dropped, connects: connects.dropped, violations: violations.dropped, queued: queueDropped },
+      };
+    },
   };
 }
