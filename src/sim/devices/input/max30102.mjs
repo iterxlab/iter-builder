@@ -53,6 +53,7 @@ const CHIPS = {
   },
 };
 const PROX_INT_EN = 0x10;
+const EMPTY_SAMPLE = [];
 const colorOf = (slot) => slot.replace('-pilot', '');
 const FULL_SCALE = (1 << 18) - 1;
 /* 写入可变位（未定义位读回 0） */
@@ -82,6 +83,13 @@ const pushedSample = (colors) => ({
 const optical = (type) => {
   const chip = CHIPS[type];
   const writeMask = { ...WRITE_MASK, [REG.EN1]: chip.en1, ...chip.extraMask };
+  const slotInfo = {};
+  for (const s of chip.slots) {
+    if (s && s !== 'none') {
+      const color = colorOf(s);
+      slotInfo[s] = { color, paReg: s.endsWith('-pilot') ? chip.pa.pilot : chip.pa[s] };
+    }
+  }
   return {
   type, ...(chip.chips ? { chips: chip.chips } : {}), needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['int'], actions: ['set', 'push'],
   validate: { push: actionArgs({ samples: listOf(pushedSample(chip.colors)) }, { describe: true }) },
@@ -103,6 +111,7 @@ const optical = (type) => {
     const SLOTS_SPO2 = ['red', 'ir'];
     const SLOTS_EMPTY = [];
     const gains = { red: p.redGain, ir: p.irGain, green: p.greenGain };
+    const pulseBuf = new Float64Array(32);
     const hasInt = io.has('int');
     let injected = []; let injectedHead = 0;
     let count = 0; let sampleIndex = 0; let current = null; let byteIndex = 0;
@@ -148,7 +157,7 @@ const optical = (type) => {
         for (let i = 0; i < chLen; i++) {
           const led = channels[i];
           if (led === 'none') { out[i] = 0; continue; }
-          const v = Math.round(queued[colorOf(led)] ?? 0);
+          const v = Math.round(queued[slotInfo[led].color] ?? 0);
           out[i] = v < 0 ? 0 : v > FULL_SCALE ? FULL_SCALE : v;
         }
         return out;
@@ -162,16 +171,25 @@ const optical = (type) => {
       const piIr = signal.perfusion / 100;
       const ratio = (110 - signal.spo2) / 25;
       const bpmFactor = signal.bpm > 0 ? signal.bpm / (MINUTE_MS * 1000) : 0;
+      if (bpmFactor > 0) {
+        for (let k = n - 1; k >= 0; k--) pulseBuf[k] = ppgPulse((tUs - k * stepUs) * bpmFactor);
+      }
       for (let i = 0; i < chLen; i++) {
         const led = channels[i];
         if (led === 'none') { out[i] = 0; continue; }
-        const color = colorOf(led);
-        const baseNa = gains[color] * ledMa(led);
-        const depth = color === 'red' ? piIr * ratio : piIr;
+        const info = slotInfo[led];
+        const baseNa = gains[info.color] * regs[info.paReg] * 0.2;
+        if (bpmFactor === 0) {
+          const raw = Math.floor(baseNa * invLsb);
+          const clamped = raw < 0 ? 0 : raw > FULL_SCALE ? FULL_SCALE : raw;
+          out[i] = clamped & mask;
+          continue;
+        }
+        const depth = info.color === 'red' ? piIr * ratio : piIr;
+        const scale = baseNa * invLsb;
         let sum = 0;
         for (let k = n - 1; k >= 0; k--) {
-          const pulse = bpmFactor > 0 ? ppgPulse((tUs - k * stepUs) * bpmFactor) : 0;
-          const raw = Math.floor(baseNa * (1 - depth * pulse) * invLsb);
+          const raw = Math.floor(scale * (1 - depth * pulseBuf[k]));
           const clamped = raw < 0 ? 0 : raw > FULL_SCALE ? FULL_SCALE : raw;
           sum += clamped & mask;
         }
@@ -241,11 +259,13 @@ const optical = (type) => {
         } else current = fifo[regs[REG.RD]];
         regs[REG.INT1] &= ~INT.PPG_RDY; updateInt();
       }
-      const sample = current ?? [];
-      const width = Math.max(1, sample.length) * 3;
-      const value = sample[Math.floor(byteIndex / 3)] ?? 0;
-      const byte = [(value >> 16) & 0x03, (value >> 8) & 0xff, value & 0xff][byteIndex % 3];
-      byteIndex = (byteIndex + 1) % width;
+      const sample = current ?? EMPTY_SAMPLE;
+      const width = (sample.length > 0 ? sample.length : 1) * 3;
+      const value = sample[(byteIndex / 3) | 0] ?? 0;
+      const mod = byteIndex % 3;
+      const byte = mod === 0 ? (value >> 16) & 0x03 : mod === 1 ? (value >> 8) & 0xff : value & 0xff;
+      byteIndex = byteIndex + 1;
+      if (byteIndex >= width) byteIndex = 0;
       return byte;
     };
 

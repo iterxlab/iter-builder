@@ -59,9 +59,11 @@ const quantize = (t) => ({
 /* 附录 9.2 / 9.3：温度 °C、气压 Pa */
 export function bmp388Compensate(c, ut, up) {
   const d1 = ut - c.t1; const tLin = d1 * c.t2 + d1 * d1 * c.t3;
-  const out1 = c.p5 + c.p6 * tLin + c.p7 * tLin ** 2 + c.p8 * tLin ** 3;
-  const out2 = up * (c.p1 + c.p2 * tLin + c.p3 * tLin ** 2 + c.p4 * tLin ** 3);
-  const d4 = up * up * (c.p9 + c.p10 * tLin) + up ** 3 * c.p11;
+  const t2 = tLin * tLin; const t3 = t2 * tLin;
+  const out1 = c.p5 + c.p6 * tLin + c.p7 * t2 + c.p8 * t3;
+  const out2 = up * (c.p1 + c.p2 * tLin + c.p3 * t2 + c.p4 * t3);
+  const u2 = up * up;
+  const d4 = u2 * (c.p9 + c.p10 * tLin) + u2 * up * c.p11;
   return { temperature: tLin, tLin, pressure: out1 + out2 + d4 };
 }
 const MAX_CODE = 0xffffff;
@@ -70,21 +72,30 @@ const clampCode = (u) => Math.min(MAX_CODE, Math.max(0, u));
 function nearest(f, target, guess, step) {
   const base = clampCode(Math.round(guess / step) * step);
   let best = base; let err = Math.abs(f(base) - target);
-  for (const k of [-2, -1, 1, 2]) {
+  for (let k = -2; k <= 2; k++) {
+    if (k === 0) continue;
     const u = clampCode(base + k * step); const e = Math.abs(f(u) - target);
     if (e < err) { best = u; err = e; }
   }
   return best;
 }
 function inverse(c, temperature, pa, steps) {
-  const tempOf = (u) => bmp388Compensate(c, u, 0).temperature;
+  const tempOf = (u) => { const d1 = u - c.t1; return d1 * c.t2 + d1 * d1 * c.t3; };
   const x = c.t3 === 0 ? temperature / c.t2 : (-c.t2 + Math.sqrt(c.t2 * c.t2 + 4 * c.t3 * temperature)) / (2 * c.t3);
   const ut = nearest(tempOf, temperature, x + c.t1, steps.t);
-  const pressOf = (u) => bmp388Compensate(c, ut, u).pressure;
-  let u = (pa - pressOf(0)) / (pressOf(1e6) - pressOf(0)) * 1e6;
+  const d1 = ut - c.t1;
+  const tLin = d1 * c.t2 + d1 * d1 * c.t3;
+  const t2 = tLin * tLin; const t3 = t2 * tLin;
+  const out1 = c.p5 + c.p6 * tLin + c.p7 * t2 + c.p8 * t3;
+  const pCoeff = c.p1 + c.p2 * tLin + c.p3 * t2 + c.p4 * t3;
+  const p9_10 = c.p9 + c.p10 * tLin;
+  const p11 = c.p11;
+  const pressOf = (u) => out1 + u * (pCoeff + u * (p9_10 + u * p11));
+  let u = (pa - out1) / (pressOf(1e6) - out1) * 1e6;
   for (let i = 0; i < 30; i++) {
-    const h = 1; const slope = (pressOf(u + h) - pressOf(u - h)) / (2 * h);
-    const next = u - (pressOf(u) - pa) / slope;
+    const f = out1 + u * (pCoeff + u * (p9_10 + u * p11)) - pa;
+    const df = pCoeff + u * (2 * p9_10 + 3 * p11 * u);
+    const next = u - f / df;
     if (Math.abs(next - u) < 1e-6) { u = next; break; }
     u = next;
   }

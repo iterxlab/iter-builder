@@ -39,16 +39,25 @@ function tFineOf(c, x) {
   return ((Math.imul((x >> 3) - (c.dig_T1 << 1), c.dig_T2) >> 11) + (Math.imul(Math.imul(d, d) >> 12, c.dig_T3) >> 14)) | 0;
 }
 
-/* 返回 Pa 的 Q24.8 */
-function pressureQ8(c, x, tFine) {
+/* 返回 Pa 的 Q24.8；先按 tFine 预算出 BigInt 中间量，二分反解时复用，避免每次迭代重复 20 次 BigInt 运算 */
+function pressureEvaluator(c, tFine) {
   const B = BigInt;
   let v1 = B(tFine) - 128000n;
   const v2 = v1 * v1 * B(c.dig_P6) + ((v1 * B(c.dig_P5)) << 17n) + (B(c.dig_P4) << 35n);
   v1 = ((v1 * v1 * B(c.dig_P3)) >> 8n) + ((v1 * B(c.dig_P2)) << 12n);
   v1 = (((1n << 47n) + v1) * B(c.dig_P1)) >> 33n;
-  if (v1 === 0n) return 0;
-  const p = (((B(1048576 - x) << 31n) - v2) * 3125n) / v1;
-  return Number(((p + ((B(c.dig_P9) * (p >> 13n) * (p >> 13n)) >> 25n) + ((B(c.dig_P8) * p) >> 19n)) >> 8n) + (B(c.dig_P7) << 4n));
+  if (v1 === 0n) return () => 0;
+  const p7Shift = B(c.dig_P7) << 4n;
+  const p8 = B(c.dig_P8);
+  const p9 = B(c.dig_P9);
+  return (x) => {
+    const p = (((B(1048576 - x) << 31n) - v2) * 3125n) / v1;
+    const ps = p >> 13n;
+    return Number(((p + ((p9 * ps * ps) >> 25n) + ((p8 * p) >> 19n)) >> 8n) + p7Shift) / 25600;
+  };
+}
+function pressureQ8(c, x, tFine) {
+  return pressureEvaluator(c, tFine)(x) * 25600;
 }
 
 /* 返回 %RH 的 Q22.10；主机最后钳到 0..100，钳位前单调，反解用钳位前的值 */
@@ -128,8 +137,9 @@ function createBmx(io, chip) {
   const writable = new Map([[REG.CTRL_MEAS, 0xff], [REG.CONFIG, 0xfd], ...chip.channels.flatMap((n) => CHANNELS[n].control ?? [])]);
   const env = Object.fromEntries(chip.channels.map((n) => [n, io.params[n]]));
   const image = new Uint8Array(256);
+  const shadowBuf = new Uint8Array(256);
   const memo = {};
-  let words = {}; let filtered = {}; let humLatched = 0; let measuring = false; let conversions = 0; let timer = null; let shadow = null;
+  let words = {}; let filtered = {}; let humLatched = 0; let measuring = false; let conversions = 0; let timer = null; let locked = false;
   let active = 0; let pending = false; let dirty = true;
 
   const putWord = (reg, width, v) => {
@@ -156,7 +166,7 @@ function createBmx(io, chip) {
     stop();
     image.fill(0); image[REG.ID] = chip.id;
     for (const [name, reg, kind] of trimFields(chip)) KINDS[kind].bytes(cal[name]).forEach((b, i) => { image[reg + i] |= b; });
-    words = {}; filtered = {}; humLatched = 0; shadow = null; active = 0; pending = false; dirty = true;
+    words = {}; filtered = {}; humLatched = 0; locked = false; active = 0; pending = false; dirty = true;
     for (const n of chip.channels) setWord(n, 2 ** (CHANNELS[n].width - 1));
   };
 
@@ -166,7 +176,8 @@ function createBmx(io, chip) {
     const cached = memo[n];
     if (cached && cached.val === val && cached.step === step && cached.tFine === tFine) return cached.code;
     const ch = CHANNELS[n];
-    const f = (x) => ch.value(cal, x, tFine); const skip = 2 ** (ch.width - 1);
+    const f = n === 'pressure' ? pressureEvaluator(cal, tFine) : (x) => ch.value(cal, x, tFine);
+    const skip = 2 ** (ch.width - 1);
     let code = nearestCode(f, val, 2 * skip, step);
     if (code === skip) code = Math.abs(f(skip - step) - val) <= Math.abs(f(skip + step) - val) ? skip - step : skip + step;
     memo[n] = { val, step, tFine, code };
@@ -230,10 +241,10 @@ function createBmx(io, chip) {
 
   por();
   return {
-    read: (reg) => (shadow ?? image)[reg & 0xff],
+    read: (reg) => (locked ? shadowBuf : image)[reg & 0xff],
     write,
-    lock: () => { shadow ??= image.slice(); },
-    release: () => { shadow = null; },
+    lock: () => { if (!locked) { shadowBuf.set(image); locked = true; } },
+    release: () => { locked = false; },
     device: {
       state: () => ({
         mode: MODES[image[REG.CTRL_MEAS] & 3], measuring, pending, conversions, ...env, raw: { ...words },
