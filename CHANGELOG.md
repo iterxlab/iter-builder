@@ -1,8 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-10)
+
+Major peripheral catalog expansion, end-to-end build/store/simulation performance optimizations, and reliability fixes since `0.2.5`.
 
 - **Feature: `gc({scope: 'build'})` / `iterb gc --build` clears only the build cache.** Hosts asked for a "clear the build cache" action that cannot break an install running at the same time. `gc({all: true})` also deletes `downloads/` (an install mid-download loses its `.part` under its own `<file>.lock`), and the default `gc` also removes tool versions no installed platform depends on (a platform being installed has not registered its tools yet). Scope `build` removes every unused build directory under `cache/builds` and every key under `cache/objects` and `cache/discovery`, with no cap and no recency check, through the existing safeguards: a build directory whose `<key>.lock` a build holds or that a simulation is reading is skipped without waiting, and a key used between the scan and its rename is restored. It never touches `downloads/`, `packages/`, `libraries/` or superseded tools. `cache/core` is left alone on purpose: a build restoring a core entry copies its files one by one without touching the entry first, so an entry renamed mid-copy would fail that build instead of falling back to a compile. `scope` with `all`, or an unknown scope, is `USAGE`. HOST_CONTRACT §2, §10.
+- **Feature: expanded simulation peripheral catalog & Renode platform profiles (260+ device types).** Added Wave 1/2, Phase 2/3, and Phase 5 CP3 peripheral models and descriptors (including SPI NOR Flash W25Qxx, SD/TF FAT16/32, nRF24L01+, W5500/ENC28J60 Ethernet, CAN 2.0B bus & transceivers, SX127x LoRa, opto-coupler/analog-conditioner/RF air, 12+ display & touch controllers, declarative UART-described engine with RS-485 auto-direction, MS5803/W25Q80/amp models), plus generalized Renode profiles for nRF52840, STM32, and RA4M1 (UNO R4 Minima / Nano R4 / XIAO RA4M1).
+- **Perf: build pipeline, cache/I/O, store, CLI startup, and simulation hot-path optimizations.** Lazy-loaded API/device/engine modules and added a zero-import `--version` fast path; persisted immutable search index; parallelized library/platform/dependency/objcache/GC I/O with bounded concurrency; switched to one-shot SHA-256, single-pass objcache/walkDirBoth/SIMD scans, and warm-build I/O optimizations; optimized esp-emu/RP2040/AVR/Renode loops, hostlink LUTs, compiled world checks, SPI/UART/CAN/BLE/Wi-Fi/MQTT codecs, and per-device simulation hot paths.
+- **Fix: resilient library index download, retry primitives, and direct archive fast-path.** Added retry handling for transient HTTP 429/408 and timeout errors, single-pass streaming SHA-256 verification on full downloads, and direct archive fast-path in `src/store/`.
+- **Fix: `worldBinder` and runtime stability guards.** Avoided shadowing `createRequire`'s `req` in `worldBinder` (`src/sim/world/port.mjs`); guarded `esp-emu` wrapper arity, GC settle window, and build artifact budget (`src/sim/engines/espemu.mjs`, `src/store/gc.mjs`).
+- **Maintenance:** pruned redundant agent prose and added agent/device registry invariant tests (`test/agent-invariants.test.mjs`).
 
 ## 0.2.5 (2026-11-30)
 
