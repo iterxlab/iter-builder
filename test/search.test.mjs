@@ -278,9 +278,17 @@ test('persistent search-index caches immutable builtin/listings/names across pro
   assert.equal(builtinFiles.length, 1, 'builtin cache persisted');
   assert.equal(rootFiles.length, 1, 'immutable root index persisted');
 
-  /* 铁门禁：磁盘索引严禁包含任何可变目录/文件 */
+  /* 铁门禁：磁盘索引严禁包含任何可变目录/文件（按路径段边界匹配，避免父路径如 JrencProject 误杀） */
   const rootText = await fs.readFile(path.join(cacheDir, 'roots', rootFiles[0]), 'utf8');
-  assert.ok(!rootText.includes('local.h') && !rootText.includes('main.cpp') && !rootText.includes('proj'), 'mutable paths are never persisted');
+  const projDir = f.dir('proj');
+  assert.ok(
+    !rootText.includes('local.h') &&
+    !rootText.includes('main.cpp') &&
+    !rootText.includes(projDir) &&
+    !rootText.includes(JSON.stringify(projDir).slice(1, -1)) &&
+    !(/[\\/"']proj[\\/"']/i.test(rootText)),
+    'mutable paths are never persisted',
+  );
 
   /* 进程 2：跨进程命中 builtin / fixedListings / fixedNames */
   const r2 = await runPlanChild(cmd, cacheDir, { sysDir, counterFile: counter, spy: true });

@@ -267,7 +267,7 @@ export const ili9486 = {
       }
       return { ...cachedFrame };
     }
-    const frames = framePublisher(buildFrame, () => ({ on: r.on && !r.sleep, sleep: r.sleep, inverted: r.inverted }));
+    const frames = framePublisher(buildFrame, () => ({ on: r.on && !r.sleep, sleep: r.sleep, inverted: r.inverted, bgr: Boolean(r.madctl & 8) }));
     return {
       state: () => ({
         on: r.on, sleep: r.sleep, inverted: r.inverted, bgr: Boolean(r.madctl & 8),

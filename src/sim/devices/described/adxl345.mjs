@@ -12,8 +12,9 @@
  *        FIFO_CTL samples = 0 时 Watermark 立即置位（Samples Bits 节），复位值 0x02 即此。
  *        物理量是三轴加速度 x、y、z（g）；超出编码范围按补码满量程钳位（手册写“除 ±16 g 外的数据须钳位”，±16 g 是否回绕没有说明，这里同样钳位）。
  *        数据手册没写的按最少假设：码值 = round(加速度 × LSB/g)，取每个采样周期结束时的输入；改 Rate 从下一个采样起生效；Measure 置 0 立即停止采样，数据寄存器保持。
+ *        INT1/INT2（可选引脚 int / int2）：按 INT_ENABLE、INT_MAP（0 → INT1，1 → INT2）、INT_SOURCE 与 DATA_FORMAT.INT_INVERT（D5=0 高有效、D5=1 低有效）驱动。
  *        不建模：FIFO / Stream / Trigger 模式（FIFO_CTL 照存，FIFO_STATUS 读 0）、单击/双击/活动/静止/自由落体检测（阈值寄存器照存，ACT_TAP_STATUS 读 0）、
- *        自测、睡眠与 AUTO_SLEEP、LOW_POWER 的噪声差异、INT1/INT2 引脚；保留地址 0x01..0x1C（手册“勿访问”）读 FFh。
+ *        自测、睡眠与 AUTO_SLEEP、LOW_POWER 的噪声差异；保留地址 0x01..0x1C（手册“勿访问”）读 FFh。
  *        SPI（Serial Communications: SPI 节与图 37–39）：CPOL = 1、CPHA = 1（模式 3）；首字节 bit7 = R/W（1 读）、bit6 = MB（多字节）、bit5..0 = 地址；
  *        MB = 1 时每 8 个时钟指向下一个寄存器，直到 CS 释放；图中头字节期间与写数据期间 SDO 为 X，这里不驱动；
  *        DATA_FORMAT 的 SPI 位（D6）= 1 选 3 线模式，芯片改从 SDIO 输出、SDO 不再驱动，四线接法下 MCU 的 MISO 读到总线空闲电平。
@@ -65,6 +66,13 @@ const registers = {
 const MEASURE = ['r.powerCtl', ['and', 0x08], ['bool']];
 /* INT_SOURCE：DATA_READY(bit7) | Watermark(bit1，samples = 0 时置位) | Overrun(bit0) */
 const INT_SOURCE = ['r.ready', ['shl', 7], ['or', ['r.fifoCtl', ['and', 0x1f], ['eq', 0], ['if', 2, 0]]], ['or', 'r.overrun']];
+/* INT1/INT2 输出：INT_ENABLE 选通后按 INT_MAP 分流（0 → int / INT1，1 → int2 / INT2），DATA_FORMAT D5（INT_INVERT）控制高/低有效 */
+const INT_ACTIVE = [INT_SOURCE, ['and', 'r.intEnable']];
+const INT1_ASSERTED = [INT_ACTIVE, ['and', ['r.intMap', ['xor', 0xff]]], ['ne', 0]];
+const INT2_ASSERTED = [INT_ACTIVE, ['and', 'r.intMap'], ['ne', 0]];
+const INT_INVERT = ['r.format', ['and', 0x20], ['ne', 0]];
+const INT1_DRIVE = [INT1_ASSERTED, ['if', [INT_INVERT, ['if', 0, 1]], [INT_INVERT, ['if', 1, 0]]]];
+const INT2_DRIVE = [INT2_ASSERTED, ['if', [INT_INVERT, ['if', 0, 1]], [INT_INVERT, ['if', 1, 0]]]];
 
 export default {
   type: 'adxl345',
@@ -84,6 +92,10 @@ export default {
     z: { min: -100, max: 100, default: 1, unit: 'g', description: 'Acceleration along Z.' },
   },
   registers,
+  pins: {
+    int: { kind: 'digital', drive: INT1_DRIVE },
+    int2: { kind: 'digital', drive: INT2_DRIVE },
+  },
   measurements: {
     /* 开启测量后的第一个采样：τ + 1.1 ms */
     first: { timeUs: [PERIOD, ['add', 1100]], sample: 'end', fields: FIELDS },

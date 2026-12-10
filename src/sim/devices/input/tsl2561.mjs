@@ -13,7 +13,8 @@
  *        INTEG 00/01/10 = 13.7/101/402 ms，计数按 11/322、81/322、1 的比例缩放，满量程 5047/37177/65535；低增益是高增益的 1/16。
  *        输入 ch0 / ch1 是“402 ms、低增益（1×）下的计数”（光谱响应与照度换算不建模，固件按手册第 22 页公式自己算 lux）；计数 = floor(输入 × 增益 × 比例)，钳在满量程。
  *        TIMING 在下一次积分开始时生效（手册未写，最少假设）。
- *        不建模（计 unmodeled 并发事件）：INTEG = 11 的手动积分、INTR ≠ 00 的中断输出与 SMBAlert、保留地址（7h、9h、Bh）与测试寄存器 8h 的读写、
+ *        Level 中断（INTR = 01，可选引脚 int）：每次转换结束按 DATA0 与 THRESHLOW(2h–3h)/THRESHHIGH(4h–5h) 及 PERSIST(6h[3:0]) 判定，置位时开漏拉低 int，写带 CLEAR(bit6) 的 COMMAND 字节清除并释放；
+ *        不建模（计 unmodeled 并发事件）：INTEG = 11 的手动积分、SMBAlert 中断（INTR = 10/11）、保留地址（7h、9h、Bh）与测试寄存器 8h 的读写、
  *        不带 WORD/BLOCK 的同一事务里第二个数据字节（手册只定义了 Send/Write/Read Byte 各一个数据字节）。
  *        写只读寄存器（ID、DATA）计 ignored。REVNO 是参数（默认 0，手册只说“修订号”）；PARTNO 由 part 参数决定。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -21,7 +22,7 @@
 import { address, chipsByParam, int, num, oneOf, inputs, observe } from '../define.mjs';
 
 const PARTS = { TSL2561: { chips: ['TSL2561', 'TSL2561T', 'TSL2561FN', 'TSL2561CL'], partNo: 1 }, TSL2560: { chips: ['TSL2560', 'TSL2560T', 'TSL2560FN', 'TSL2560CL', 'TSL2560CS'], partNo: 0 } };
-const CMD = 0x80; const WORD = 0x20; const BLOCK = 0x10;
+const CMD = 0x80; const CLEAR = 0x40; const WORD = 0x20; const BLOCK = 0x10;
 /* 表 6 与注 5/6：积分时长、相对 402 ms 的比例、满量程 */
 const INTEG = [{ us: 13_700, scale: 11 / 322, full: 5047 }, { us: 101_000, scale: 81 / 322, full: 37177 }, { us: 402_000, scale: 1, full: 65535 }];
 const RESERVED_MASK = (1 << 0x7) | (1 << 0x8) | (1 << 0x9) | (1 << 0xb);
@@ -30,8 +31,8 @@ const SCENE = { ch0: num(0, 65535, 800), ch1: num(0, 65535, 200) };
 const ADDRESSES = [0x29, 0x39, 0x49];
 
 export const tsl2561 = {
-  type: 'tsl2561', ...chipsByParam('part', PARTS), needs: ['i2c'], pins: ['sda', 'scl'], actions: ['set'],
-  observations: observe({ number: 'ch0 ch1 data0 data1 control timing integrationMs gain conversions ignored unmodeled', boolean: 'powered', string: 'part' }, { ch0: 'counts', ch1: 'counts', integrationMs: 'ms' }),
+  type: 'tsl2561', ...chipsByParam('part', PARTS), needs: ['i2c'], pins: ['sda', 'scl'], optionalPins: ['int'], actions: ['set'],
+  observations: observe({ number: 'ch0 ch1 data0 data1 control timing integrationMs gain conversions ignored unmodeled', boolean: 'powered interrupt', string: 'part' }, { ch0: 'counts', ch1: 'counts', integrationMs: 'ms' }),
   setParams: inputs(SCENE, {
     ch0: ['counts', 'Channel 0 (visible + IR) ADC counts at 402 ms integration and low gain (1x); the chip scales by integration time and gain.'],
     ch1: ['counts', 'Channel 1 (IR) ADC counts at 402 ms integration and low gain (1x).'],
@@ -44,9 +45,16 @@ export const tsl2561 = {
     const regs = new Uint8Array(16);
     let command = 0; let index = 0; let shadow0 = 0; let shadow1 = 0;
     let pending = null; let activeInteg = INTEG[0]; let conversions = 0; let ignored = 0; let unmodeled = 0;
+    let interrupt = false; let outOfRange = 0; let driven;
+    const hasInt = io.has('int');
     const report = (reason, detail = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...detail }); };
     const cancel = () => { if (pending) { pending(); pending = null; } };
     const powered = () => (regs[0x0] & 0x03) === 0x03;
+    const updateInt = () => {
+      if (!hasInt) return;
+      const level = interrupt && (regs[0x6] & 0x30) === 0x10 ? 0 : null;
+      if (level !== driven) { driven = level; io.drive('int', level); }
+    };
     const onConverted = () => {
       pending = null;
       const gain = (regs[0x1] & 0x10) ? 16 : 1;
@@ -55,6 +63,15 @@ export const tsl2561 = {
       const d0 = Math.min(full, Math.floor(ch0 * gain * scale + 1e-9));
       const d1 = Math.min(full, Math.floor(ch1 * gain * scale + 1e-9));
       regs[0xc] = d0 & 0xff; regs[0xd] = d0 >> 8; regs[0xe] = d1 & 0xff; regs[0xf] = d1 >> 8;
+      if ((regs[0x6] & 0x30) === 0x10) {
+        const low = regs[0x2] | (regs[0x3] << 8);
+        const high = regs[0x4] | (regs[0x5] << 8);
+        const persist = regs[0x6] & 0x0f;
+        const outside = d0 < low || d0 > high;
+        outOfRange = outside ? outOfRange + 1 : 0;
+        if (persist === 0 || outOfRange >= persist) interrupt = true;
+        updateInt();
+      }
       conversions++; io.mark();
       start();
     };
@@ -66,7 +83,7 @@ export const tsl2561 = {
       activeInteg = INTEG[field];
       pending = io.after(activeInteg.us, onConverted);
     };
-    const reset = () => { cancel(); regs.fill(0); regs[0x1] = 0x02; command = 0; shadow0 = 0; shadow1 = 0; };
+    const reset = () => { cancel(); regs.fill(0); regs[0x1] = 0x02; command = 0; shadow0 = 0; shadow1 = 0; interrupt = false; outOfRange = 0; updateInt(); };
 
     const writeData = (reg, value) => {
       if ((RESERVED_MASK >> reg) & 1) { report('reserved or factory-test register', { register: reg }); return; }
@@ -74,7 +91,12 @@ export const tsl2561 = {
       const was = powered();
       regs[reg] = value;
       if (reg === 0x0 && powered() !== was) start();
-      if (reg === 0x6 && (value & 0x30)) report('interrupt output (INTR != 00) is not modeled', { value });
+      if (reg === 0x6) {
+        const intr = value & 0x30;
+        if (intr === 0x20 || intr === 0x30) report('SMBAlert interrupt (INTR = 10/11) is not modeled', { value });
+        if (intr === 0x00) outOfRange = 0;
+        updateInt();
+      }
     };
     const readData = (reg) => {
       if (reg === 0xc) { shadow0 = regs[0xd]; return regs[0xc]; }
@@ -89,7 +111,11 @@ export const tsl2561 = {
     io.i2c(io.params.address, {
       begin: () => { index = 0; },
       write(byte) {
-        if (byte & CMD) { command = byte; index = 0; return true; }
+        if (byte & CMD) {
+          command = byte; index = 0;
+          if (byte & CLEAR) { interrupt = false; outOfRange = 0; updateInt(); }
+          return true;
+        }
         if (index > 0 && !(command & (WORD | BLOCK))) { report('second data byte without WORD/BLOCK', { register: command & 0x0f }); return true; }
         writeData(((command & 0x0f) + index) & 0x0f, byte);
         index++;
@@ -107,7 +133,7 @@ export const tsl2561 = {
     return {
       state: () => ({
         part: io.params.part, ch0, ch1, data0: regs[0xc] | (regs[0xd] << 8), data1: regs[0xe] | (regs[0xf] << 8), control: regs[0x0], timing: regs[0x1],
-        integrationMs: (regs[0x1] & 3) === 3 ? null : INTEG[regs[0x1] & 3].us / 1000, gain: (regs[0x1] & 0x10) ? 16 : 1, powered: powered(), conversions, ignored, unmodeled,
+        integrationMs: (regs[0x1] & 3) === 3 ? null : INTEG[regs[0x1] & 3].us / 1000, gain: (regs[0x1] & 0x10) ? 16 : 1, powered: powered(), interrupt, conversions, ignored, unmodeled,
       }),
       power: (on) => { reset(); if (!on) cancel(); },
       actions: { set: (a) => { if (a.ch0 !== undefined) ch0 = Number(a.ch0); if (a.ch1 !== undefined) ch1 = Number(a.ch1); } },

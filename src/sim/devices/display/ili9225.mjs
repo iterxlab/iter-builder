@@ -199,7 +199,7 @@ export const ili9225 = {
     };
 
     const isOn = () => (r.displayControl & 0x03) === 0x03;
-    const frames = framePublisher(buildFrame, () => ({ on: isOn() && !r.sleep, sleep: r.sleep }));
+    const frames = framePublisher(buildFrame, () => ({ on: isOn() && !r.sleep, sleep: r.sleep, bgr: Boolean(r.entryMode & 0x1000) }));
 
     return {
       state: () => ({

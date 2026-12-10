@@ -143,14 +143,14 @@ test('spiSensor is exported from engine, described/index and phase2-spi-companio
   /* 纯 I2C 描述符传给全局目录扫描时，spiSensor 不抛异常而是返回空动态元数据 */
   assert.deepEqual(spiSensor.setParams({ descriptor: DESCRIPTORS.bh1750 }), {});
   assert.deepEqual(spiSensor.observations({ descriptor: DESCRIPTORS.bh1750 }), []);
-  /* 带 spi 的描述符可正确导出动态 setParams 与 observations */
-  const adxlJson = JSON.parse(JSON.stringify(DESCRIPTORS.adxl345));
+  /* 带 spi（且不含 pins 驱动）的描述符可正确导出动态 setParams 与 observations */
+  const { pins: _adxlPins, ...adxlJson } = JSON.parse(JSON.stringify(DESCRIPTORS.adxl345));
   assert.ok('x' in spiSensor.setParams({ descriptor: adxlJson }));
   assert.ok(spiSensor.observations({ descriptor: adxlJson }).some((o) => o.path === 'x'));
 });
 
 test('spi-sensor runs an inline JSON descriptor identically to the built-in -spi device', async () => {
-  const descriptor = JSON.parse(JSON.stringify(DESCRIPTORS.adxl345));
+  const { pins: _adxlPins, ...descriptor } = JSON.parse(JSON.stringify(DESCRIPTORS.adxl345));
   const s = await bench([
     { id: 'builtin', type: 'adxl345-spi', pins: { ...SPI_PINS, cs: 'C1' }, x: 1.5, y: -2.25, z: 0.75 },
     { id: 'inline', type: 'spi-sensor', pins: { ...SPI_PINS, cs: 'C2' }, descriptor, values: { x: 1.5, y: -2.25, z: 0.75 } },
@@ -174,11 +174,13 @@ test('spi-sensor runs an inline JSON descriptor identically to the built-in -spi
 });
 
 test('spi-sensor rejects descriptors without spi, bad expressions, bad pins or out-of-range values', async () => {
+  const { pins: _adxlPins, ...adxlInline } = JSON.parse(JSON.stringify(DESCRIPTORS.adxl345));
   const bad = (descriptor, extra = {}) => loadCircuit({ devices: [{ id: 'd', type: 'spi-sensor', pins: SPI_PINS, descriptor, ...extra }] });
   await assert.rejects(bad(DESCRIPTORS.bh1750), (e) => e.code === 'SIM_CIRCUIT_INVALID' && /must declare an spi section/.test(e.message));
-  await assert.rejects(bad(DESCRIPTORS.adxl345, { values: { x: 999 } }), /values\.x = 999 is outside/);
-  await assert.rejects(bad({ ...DESCRIPTORS.adxl345, resetPin: { pin: 'nreset', active: 0 } }), /names its reset pin "rst"/);
-  await assert.rejects(bad({ ...DESCRIPTORS.adxl345, gatePin: { pin: 'en', activeLevel: 1 } }), /names its gate pin "gate"/);
+  await assert.rejects(bad(DESCRIPTORS.adxl345), /pin-driving descriptors must be registered as a built-in device/);
+  await assert.rejects(bad(adxlInline, { values: { x: 999 } }), /values\.x = 999 is outside/);
+  await assert.rejects(bad({ ...adxlInline, resetPin: { pin: 'nreset', active: 0 } }), /names its reset pin "rst"/);
+  await assert.rejects(bad({ ...adxlInline, gatePin: { pin: 'en', activeLevel: 1 } }), /names its gate pin "gate"/);
 });
 
 /* ========================================================================== *

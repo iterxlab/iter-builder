@@ -51,9 +51,10 @@ test('adxl345-spi is in the catalog with SPI pins, no address and the same input
   const all = describeDevices();
   const i2c = all.find((d) => d.type === 'adxl345'); const spi = all.find((d) => d.type === 'adxl345-spi');
   assert.ok(spi, 'adxl345-spi is registered');
-  assert.deepEqual(spi.needs, ['spi']);
+  assert.deepEqual(spi.needs, ['spi', 'gpio-in', 'gpio-out']);
   assert.deepEqual(spi.pins, ['mosi', 'sck', 'cs']);
-  assert.deepEqual(spi.optionalPins, ['miso']);
+  assert.deepEqual(spi.optionalPins, ['miso', 'int', 'int2']);
+  assert.deepEqual(i2c.optionalPins, ['int', 'int2']);
   assert.equal(Object.hasOwn(spi.params ?? {}, 'address'), false);
   assert.deepEqual(spi.setParams, i2c.setParams);
   assert.deepEqual(spi.observations, i2c.observations);

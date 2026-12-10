@@ -189,8 +189,8 @@ function dcsDevice(type, chip) {
         }
         return { ...cachedFrame };
       };
-      /* 面板开关随帧发布：on = 显示开（DISPON）且不在休眠（SLPOUT 之后），sleep / inverted 与 state 同源 */
-      const frames = framePublisher(buildFrame, () => ({ on: r.on && !r.sleep, sleep: r.sleep, inverted: r.inverted }));
+      /* 面板开关随帧发布：on = 显示开（DISPON）且不在休眠（SLPOUT 之后），sleep / inverted / bgr 与 state 同源 */
+      const frames = framePublisher(buildFrame, () => ({ on: r.on && !r.sleep, sleep: r.sleep, inverted: r.inverted, bgr: Boolean(r.madctl & 8) }));
       return {
         state: () => ({ on: r.on, sleep: r.sleep, inverted: r.inverted, bgr: Boolean(r.madctl & 8), madctl: r.madctl, colmod: r.colmod, pixelBytes: bytesIn, frames: frames.count(), frame: frames.current() }),
         publish: frames.publish,

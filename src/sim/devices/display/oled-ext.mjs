@@ -445,7 +445,7 @@ export const ssd1331 = {
       return { ...cachedFrame };
     };
 
-    const frames = framePublisher(buildFrame, () => ({ on: r.on && !r.allOff, inverted: r.inverted, allOn: r.allOn }));
+    const frames = framePublisher(buildFrame, () => ({ on: r.on && !r.allOff, inverted: r.inverted, allOn: r.allOn, bgr: Boolean(r.remap & 0x04) }));
     return {
       state: () => ({
         on: r.on, inverted: r.inverted, allOn: r.allOn, bgr: Boolean(r.remap & 0x04),

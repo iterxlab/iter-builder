@@ -49,7 +49,7 @@ for (let b = 0; b < 4; b++) {
 }
 export default {
   type: 'pca9685', title: 'NXP PCA9685 16-channel PWM controller',
-  chips: ['PCA9685', 'PCA9685PW', 'PCA9685BS'],
+  chips: ['PCA9685', 'PCA9685A', 'PCA9685PW', 'PCA9685BS'],
   datasheet: [{ name: 'NXP PCA9685', version: 'Rev.4, 16 April 2015', sections: ['7.3.1 MODE1', '7.3.2 MODE2', '7.3.3 LED output and PWM control', '7.3.4 ALL_LED registers', '7.3.5 PRE_SCALE', '7.4 OE', 'Table 1 (ordering information: PCA9685PW TSSOP28, PCA9685BS HVQFN28)'] }],
   address: { default: 0x40, allowed: Array.from({ length: 56 }, (_, i) => 0x40 + i) },
   registers, pins, protocol: 'register', pointer: { bytes: 1, incrementWhen: ['r.mode1', ['and', 0x20], ['bool']] }, map,
