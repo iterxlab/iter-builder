@@ -22,7 +22,7 @@
  *           任何一项不同就照常构建，产物如实记 deviceBuild {adopted: false, differs}。
  *           simulationBuildPlan(ctx, {fqbn, wired, platformVersion?}) → {fqbn（仿真 FQBN）, wired, sameAsDevice}：不构建；sameAsDevice = 仿真构建请求与同参数的设备构建请求相同
  *           （FQBN 不变且没有替身源文件/属性：AVR、RP2040 不接电路、其余架构不接电路且 FQBN 不变），宿主据此决定先等设备构建再采用。
- *           另导出纯数据与纯函数供离线回归：CLOCKS、firmwareOf、overlayFlash、planCircuit、circuitResult、bootResult（AVR 另带 boot.startup：熔丝换算的上电复位时间与 bootloader 未执行的事实）、avrBootloaderFact、sleepResult、randomResult、seedOf、radioResult、verdict、liveControl、acceptEarlyStimuli、mergeProperties、simMenuChoices、idfBootHz、reuseArtifact（不进包入口 index.mjs）。
+ *           另导出纯数据与纯函数供离线回归：CLOCKS、firmwareOf、overlayFlash、planCircuit、worldBinder、circuitResult、bootResult（AVR 另带 boot.startup：熔丝换算的上电复位时间与 bootloader 未执行的事实）、avrBootloaderFact、sleepResult、randomResult、seedOf、radioResult、verdict、liveControl、acceptEarlyStimuli、mergeProperties、simMenuChoices、idfBootHz、reuseArtifact（不进包入口 index.mjs）。
  * [POS]: sim 的入口；先构建（ESP32 自动切仿真变体：DIO Flash、P4 v3 芯片版本、Serial 走 UART、QEMU 上 CPU 频率取 IDF 启动频率以免运行中换频丢节拍），再按 build.mcu / build.chip / 板卡档案选引擎：
  *        AVR → avr8js，ESP32-C3/C5/C6/H2/P4/S3 → Espressif esp-emu（WASM），经典 ESP32 → Espressif QEMU，
  *        RP2040 → rp2040js + 官方 bootrom，
@@ -65,7 +65,7 @@ import { unprobed, unverifiable } from './world/checks.mjs';
 import { mediaRootsOf } from './world/media.mjs';
 import { serialTimeline } from './world/serial-timeline.mjs';
 
-const req = createRequire(import.meta.url);
+const localRequire = createRequire(import.meta.url);
 const lazyMod = (spec) => { let p; return () => (p ??= import(spec)); };
 const loadDevicesMod = lazyMod('./devices/index.mjs');
 const loadCircuitMod = lazyMod('./world/circuit.mjs');
@@ -385,13 +385,13 @@ export function liveControl(control, circuit) {
   const early = control.early?.splice(0) ?? [];
   if (early.length && closed) throw fail('SIM_INPUT_UNSUPPORTED', `live stimulus rejected: ${closed}`, { exit: EXIT.USAGE, fix: 'pass a circuit; live stimuli act on its devices' });
   if (early.length) {
-    const { normalizeStimulus } = req('./world/circuit.mjs');
+    const { normalizeStimulus } = localRequire('./world/circuit.mjs');
     for (const raw of early) { normalizeStimulus(raw, circuit.devices, circuit.media); pending.push(raw); }
   }
   control.send = (raw) => {
     if (closed) throw fail('SIM_INPUT_UNSUPPORTED', `live stimulus rejected: ${closed}`, { exit: EXIT.USAGE, fix: 'pass a circuit; live stimuli act on its devices' });
     if (world) return world.send(raw);
-    req('./world/circuit.mjs').normalizeStimulus(raw, circuit.devices, circuit.media);
+    localRequire('./world/circuit.mjs').normalizeStimulus(raw, circuit.devices, circuit.media);
     pending.push(raw);
   };
   return {
@@ -401,12 +401,12 @@ export function liveControl(control, circuit) {
 }
 
 /* 世界在引擎建好 McuPort 时才能创建：能力缺口先报，再执行链接审计的阻断，都发生在固件上电之前；同时把运行中注入接到 control */
-function worldBinder(ctx, circuit, req, audit, policy, live, onStop) {
+export function worldBinder(ctx, circuit, req, audit, policy, live, onStop) {
   const holder = { world: null };
   if (!circuit) live.close('no device of this circuit can run on this engine');
   holder.attach = !circuit ? undefined : (port) => {
     const timing = CLOCKS[port.engine].controlled ? 'controlled' : 'wall';
-    const { createWorld } = req('./world/world.mjs');
+    const { createWorld } = localRequire('./world/world.mjs');
     holder.world = createWorld({ circuit, port, timing, onEvent: req.onDeviceEvent, onStop, unsupported: policy, dropped: audit.unsupported, reach: audit.reach, text: audit.text });
     audit.enforce(policy);
     noteUnsupported(ctx, holder.world.unsupported());
