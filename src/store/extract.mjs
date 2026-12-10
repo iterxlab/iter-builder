@@ -229,6 +229,16 @@ async function zipEntries(fh, fileSize) {
   return entries;
 }
 
+async function writeEntry(reader, full, size, mode) {
+  const perm = mode & 0o111 ? 0o755 : 0o644;
+  const fh = await fs.open(full, 'w', perm);
+  try {
+    await reader.drain(size, (c) => fh.write(c));
+  } finally {
+    await fh.close();
+  }
+}
+
 async function unzipEntry(archive, fh, entry, full, links) {
   const lh = await readAt(fh, entry.local, 30);
   const start = entry.local + 30 + lh.readUInt16LE(26) + lh.readUInt16LE(28);
@@ -245,6 +255,7 @@ async function unzipEntry(archive, fh, entry, full, links) {
   }
   const raw = createReadStream(archive, { start, end: start + entry.csize - 1 });
   const body = entry.method === 8 ? raw.pipe(zlib.createInflateRaw()) : raw;
+  if (entry.method === 8) raw.on('error', (err) => body.destroy(err));
   if (isSymlink) {
     const chunks = []; for await (const c of body) chunks.push(c);
     links.push({ kind: 'sym', full, target: Buffer.concat(chunks).toString('utf8') });

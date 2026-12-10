@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -43,11 +43,15 @@ const tarball = (entries) => zlib.gzipSync(Buffer.concat([...entries, Buffer.all
 
 function zipball(files) {
   const locals = []; const central = []; let offset = 0;
-  for (const [name, text] of files) {
-    const data = Buffer.from(text); const comp = zlib.deflateRawSync(data); const n = Buffer.from(name);
-    const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(8, 8);
+  for (const item of files) {
+    const [name, text, opts = {}] = item;
+    const method = opts.method ?? 8;
+    const data = Buffer.isBuffer(text) ? text : Buffer.from(text);
+    const comp = method === 8 ? zlib.deflateRawSync(data) : data;
+    const n = Buffer.from(name);
+    const lh = Buffer.alloc(30); lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(method, 8);
     lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(data.length, 22); lh.writeUInt16LE(n.length, 26);
-    const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(8, 10);
+    const ch = Buffer.alloc(46); ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(method, 10);
     ch.writeUInt32LE(comp.length, 20); ch.writeUInt32LE(data.length, 24); ch.writeUInt16LE(n.length, 28); ch.writeUInt32LE(offset, 42);
     locals.push(lh, n, comp); central.push(ch, n); offset += 30 + n.length + comp.length;
   }
@@ -111,6 +115,25 @@ test('zip: deflate entries extract with the root stripped', async () => {
   const dest = path.join(dir, 'out');
   await extractArchive(archive, dest);
   assert.equal(await fs.readFile(path.join(dest, 'x/y.txt'), 'utf8'), 'zip-ok');
+});
+
+test('zip: streaming extraction handles large (>1 MiB compressed) deflate and stored entries without losing bytes', async () => {
+  const dir = await tmp();
+  const archive = path.join(dir, 'large.zip');
+  // Incompressible >1 MiB payloads force unzipEntry() down the streaming writeEntry path (csize > SMALL_ZIP_BYTES)
+  const deflatePayload = randomBytes(1200 * 1024);
+  const storedPayload = randomBytes(1100 * 1024);
+  await fs.writeFile(archive, zipball([
+    ['root/bin/large-deflate.bin', deflatePayload, { method: 8 }],
+    ['root/bin/large-stored.bin', storedPayload, { method: 0 }],
+    ['root/small.txt', 'ok'],
+  ]));
+  const dest = path.join(dir, 'out');
+  await extractArchive(archive, dest);
+  const sha = (buf) => createHash('sha256').update(buf).digest('hex');
+  assert.equal(sha(await fs.readFile(path.join(dest, 'bin/large-deflate.bin'))), sha(deflatePayload));
+  assert.equal(sha(await fs.readFile(path.join(dest, 'bin/large-stored.bin'))), sha(storedPayload));
+  assert.equal(await fs.readFile(path.join(dest, 'small.txt'), 'utf8'), 'ok');
 });
 
 test('library version constraints: >= < ^ ~ and combinations', () => {
