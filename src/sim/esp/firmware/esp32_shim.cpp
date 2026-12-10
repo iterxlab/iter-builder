@@ -18,7 +18,7 @@
  *        由 FIFO 满中断（阈值 1）在回复到达时唤醒，模拟器把等待快进过去；Xtensa、多核芯片装了 UART0 驱动、在中断里、关着中断或调度器启动前原地查（理由见 readRxByte 上方）。一次往返只占到主机的下一个网格点；
  *        主机分段的长回复（QEMU：输入在 FIFO 满时会丢字节）段尾有暂停符 '+'，读到就回一个 + 帧，主机再写下一段；
  *        I2C 事务按 Wire 设的总线时钟占用线上时长（SCL 周期数 / 频率），读写状态与读回数据仍来自主机；占线期间能让出 CPU 就睡（一次性 esp_timer 唤醒，到点前醒来再原地等到点），不能让出时全程原地等。
- *        SPI：事务内连续相同的字合并成一个 F 帧（宽度 + 次数 + 字），其他协议操作、事务边界与读时间/延时调用前先冲出，线序不变；S 帧带引脚与 SPI 模式（spiStartBus/spiSetDataMode/spiTransaction 给出，变化才报）。
+ *        SPI：事务内连续相同的字合并成一个 F 帧（宽度 + 次数 + 字），其他协议操作、事务边界与读时间/延时调用前先冲出，线序不变；S 帧带引脚与 SPI 模式（spiAttachSCK/MISO/MOSI、spiSetDataMode、多硬件 SPI 总线切换时上报，同总线同模式不重复报）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 #include <Arduino.h>
@@ -1786,19 +1786,29 @@ esp_err_t __wrap_i2cWriteReadNonStop(uint8_t num, uint16_t addr, const uint8_t *
 /* ---------------- SPI 主机：总线对象只是占位，只写流式上报，读写同步等主机 ---------------- */
 struct SpiState { int8_t mosi; int8_t miso; int8_t sck; bool lsb; uint8_t mode; };
 static SpiState spiState[4];
+static SpiState *spiActive = nullptr;
 static SpiState *spiOf(void *spi) { return static_cast<SpiState *>(spi); }
-/* 引脚与 SPI 模式（SPI_MODE0..3）整组上报；模式只在变化时报，逐事务的 beginTransaction 不多发帧 */
-static void reportSpiPins(SpiState *s) { Frame('S').u8(s->mosi).u8(s->miso).u8(s->sck).u8(s->mode); }
+/* 引脚与 SPI 模式（SPI_MODE0..3）整组上报；切到另一条 SPI 总线或模式变化时立即上报，单总线逐事务 beginTransaction 不多发帧 */
+static void reportSpiPins(SpiState *s) {
+  ProtocolGuard guard;
+  Frame('S').u8(s->mosi).u8(s->miso).u8(s->sck).u8(s->mode);
+  spiActive = s;
+}
+static void ensureSpiActive(SpiState *s) {
+  if (spiActive != s) reportSpiPins(s);
+}
 static void setSpiMode(SpiState *s, uint8_t mode) {
   mode &= 3;
-  if (s->mode == mode) { return; }
+  if (s->mode == mode && spiActive == s) { return; }
   s->mode = mode;
   reportSpiPins(s);
 }
 static uint8_t reverse8(uint8_t b) { b = (b >> 4) | (b << 4); b = ((b & 0xcc) >> 2) | ((b & 0x33) << 2); return ((b & 0xaa) >> 1) | ((b & 0x55) << 1); }
 
 static void spiSend(void *spi, const uint8_t *data, size_t n) {
-  bool lsb = spiOf(spi)->lsb;
+  SpiState *s = spiOf(spi);
+  ensureSpiActive(s);
+  bool lsb = s->lsb;
   if (n && n <= sizeof(spiBatchWord)) {
     ProtocolGuard guard;
     if (spiBatchBus == spi) {
@@ -1819,9 +1829,11 @@ static void spiSend(void *spi, const uint8_t *data, size_t n) {
 }
 
 static void spiExchange(void *spi, const uint8_t *in, uint8_t *out, size_t n) {
+  SpiState *s = spiOf(spi);
+  ensureSpiActive(s);
   // No MISO is attached: writes still reach devices, reads have the same floating 0xff result.
   // Do not round-trip through the UART/RTOS for every write-only pixel.
-  if (spiOf(spi)->miso < 0) {
+  if (s->miso < 0) {
     if (in) spiSend(spi, in, n);
     else {
       uint8_t ones[CHUNK_BYTES]; memset(ones, 0xff, sizeof(ones));
@@ -1862,6 +1874,7 @@ static void spiPut(void *spi, uint32_t value, size_t width) {
 
 void *__wrap_spiStartBus(uint8_t num, uint32_t, uint8_t mode, uint8_t order) {
   SpiState *s = &spiState[num & 3];
+  if (spiActive == s) spiActive = nullptr;
   s->mosi = s->miso = s->sck = -1; s->lsb = order == 0; s->mode = mode & 3;
   return s;
 }
@@ -1882,7 +1895,7 @@ uint32_t __wrap_spiGetClockDiv(void *) { return 0; }
 void __wrap_spiSetDataMode(void *spi, uint8_t mode) { setSpiMode(spiOf(spi), mode); }
 void __wrap_spiSetBitOrder(void *spi, uint8_t order) { spiOf(spi)->lsb = order == 0; }
 void __wrap_spiTransaction(void *spi, uint32_t, uint8_t mode, uint8_t order) { ProtocolGuard guard; flushSpiWrites(); setSpiMode(spiOf(spi), mode); spiOf(spi)->lsb = order == 0; spiBatchBus = spi; }
-void __wrap_spiSimpleTransaction(void *spi) { ProtocolGuard guard; flushSpiWrites(); spiBatchBus = spi; }
+void __wrap_spiSimpleTransaction(void *spi) { ProtocolGuard guard; flushSpiWrites(); ensureSpiActive(spiOf(spi)); spiBatchBus = spi; }
 void __wrap_spiEndTransaction(void *spi) { ProtocolGuard guard; flushSpiWrites(); if (spiBatchBus == spi) spiBatchBus = nullptr; }
 void __wrap_spiWriteByte(void *spi, uint8_t v) { spiPut(spi, v, 1); }
 void __wrap_spiWriteByteNL(void *spi, uint8_t v) { spiPut(spi, v, 1); }

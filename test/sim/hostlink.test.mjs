@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 src/sim/esp 的端口工厂与行协议、pulses，src/sim/world 的电路合同与世界；手动时钟，不需要固件与工具链。
- * [OUTPUT]: 替身逻辑层接管的离线回归：I2C 写事务的数据字节 NACK（中止、回 [2, n]）、重复 PWM 写入保持波形相位、IDF RMT 字节编码帧、同引脚帧排队、RMT 结束帧的确认位（QEMU：放完才回复，复位作废）、pulseIn 与 DHT 的逻辑读取、第二路串口的收发与节拍、UART0 引脚拒绝、关电清空、SPI 重复帧（F）与逐字写等价及畸形帧失败、每次引擎冷启动的 runtime-started 事件、启动事实（Z 帧 = 进了 setup()，没有它运行结束时警告 driver 'boot'）、随机数种子（r 帧：本次启动的 64 位种子小端回复，按运行种子与启动序号派生，对照 SplitMix64 公开参考输出）；第二路串口两个方向都按波特率：固件写出的字节逐个在停止位结束时到达设备，设备的回复同样在停止位结束时进固件缓冲、空闲线不提前补到过去，关电切断线上的字节；
+ * [OUTPUT]: 替身逻辑层接管的离线回归：I2C 写事务的数据字节 NACK（中止、回 [2, n]）、重复 PWM 写入保持波形相位、IDF RMT 字节编码帧、同引脚帧排队、RMT 结束帧的确认位（QEMU：放完才回复，复位作废）、pulseIn 与 DHT 的逻辑读取、第二路串口的收发与节拍、UART0 引脚拒绝、关电清空、SPI 重复帧（F）与逐字写等价及畸形帧失败、多硬件 SPI 总线经 S 帧切换路由、每次引擎冷启动的 runtime-started 事件、启动事实（Z 帧 = 进了 setup()，没有它运行结束时警告 driver 'boot'）、随机数种子（r 帧：本次启动的 64 位种子小端回复，按运行种子与启动序号派生，对照 SplitMix64 公开参考输出）；第二路串口两个方向都按波特率：固件写出的字节逐个在停止位结束时到达设备，设备的回复同样在停止位结束时进固件缓冲、空闲线不提前补到过去，关电切断线上的字节；
  *           屏上文字帧（[ ] C Y E K X）：实心矩形按覆盖面积使文字失效；GFX 逐字拼段、换行与自动换行、覆盖重画、缓冲面刷新、括号归属、U8g2 参考点与字号、TFT_eSPI 字形与颜色、text 断言目标与不可观测、链接审计的可观测判定；RP2040 的 BKPT 通道（r0/r1 指向固件内存里的同一套帧）与 RP2040 家族的审计（不接管 TFT_eSPI）。
  * [POS]: test/sim 的行协议语义，npm test 必跑；真实固件走这些操作码的证据在 boards.test.mjs。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -757,4 +757,43 @@ test('i2c: a NACKed data byte aborts the write and replies [2, n] (n bytes on th
   assert.deepEqual(events.filter((ev) => ev.kind === 'rejected').map((ev) => ev.data), [{ command: '0x21b1', reason: 'busy' }]);
   e.send('w', i2cWrite(0x63, [0x00]));
   assert.deepEqual([...e.reply()], [1], 'nobody at 0x63');
+});
+
+test('spi: switching between two independent hardware SPI buses via S frames routes writes and duplex reads to the selected SCK bus', async () => {
+  const e = espBench();
+  const w = createWorld({
+    port: e.port,
+    circuit: await loadCircuit({
+      devices: [
+        { id: 'disp', type: 'max7219', pins: { sck: 'GPIO16', mosi: 'GPIO17', cs: 'GPIO18' }, count: 1 },
+        { id: 'sd', type: 'sd-card', pins: { sck: 'GPIO12', mosi: 'GPIO11', miso: 'GPIO13', cs: 'GPIO10' }, format: 'fat32' },
+      ],
+    }),
+  });
+  const setCs = (pin, level) => {
+    e.send('P', [pin, 2]);
+    e.send('L', [pin, level]);
+  };
+  // Select bus 1 (GPIO16 SCK -> max7219): exit shutdown, scanLimit=7, digit0=0x5A
+  setCs(18, 1); setCs(10, 1);
+  e.send('S', [17, 255, 16, 0]);
+  for (const pair of [[0x0c, 0x01], [0x0b, 0x07], [0x01, 0x5a]]) {
+    setCs(18, 0);
+    e.send('s', pair);
+    setCs(18, 1);
+  }
+  // Switch to bus 2 (GPIO12 SCK -> sd-card): send CMD0 and read R1 = 0x01
+  e.send('S', [11, 13, 12, 0]);
+  setCs(10, 0);
+  e.send('s', [0x40, 0x00, 0x00, 0x00, 0x00, 0x95]);
+  e.send('t', [0xff]);
+  assert.deepEqual([...e.reply()], [0x01]);
+  setCs(10, 1);
+  // Switch back to bus 1 (GPIO16 SCK -> max7219) with identical SPI_MODE0: write digit1=0xA5
+  e.send('S', [17, 255, 16, 0]);
+  setCs(18, 0);
+  e.send('s', [0x02, 0xa5]);
+  setCs(18, 1);
+  assert.equal(w.report().sd.state.lastCmd, 0);
+  assert.deepEqual(w.report().disp.state.modules[0].segments.slice(0, 2), [0x5a, 0xa5]);
 });

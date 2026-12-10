@@ -284,7 +284,7 @@ export const sdCard = {
           initialized = true;
           sdhc = Boolean(arg & 0x40000000) && isSdhc;
           queue(R1_0);
-        } else if (cmd === 23) queue(R1_0);
+        } else if (cmd === 23 || cmd === 42) queue([r1]);
         else illegal();
         return;
       }
@@ -293,7 +293,7 @@ export const sdCard = {
         case 8: queue([1, 0, 0, (arg >>> 8) & 15, arg & 255]); break;
         case 55: appCmd = true; queue([r1]); break;
         case 58: queue([r1, (initialized ? 0x80 : 0) | (sdhc ? 0x40 : 0), 0xff, 0x80, 0]); break;
-        case 59: checkCrc = Boolean(arg & 1); queue([0]); break;
+        case 59: checkCrc = Boolean(arg & 1); queue([r1]); break;
         case 12: readLba = null; queue([0xff, 0]); break;
         case 13: queue([0, 0]); break;
         case 16: queue([arg === SECTOR ? 0 : 0x40]); break;

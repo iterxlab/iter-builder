@@ -141,6 +141,8 @@ test('initialization, OCR, APP_CMD scope, illegal commands and incomplete CS fra
   assert.deepEqual(command(c, 13, 0, 2), [0, 0]);
   assert.deepEqual(command(c, 55), [0]);
   assert.deepEqual(command(c, 23, 10), [0]);
+  assert.deepEqual(command(c, 55), [0]);
+  assert.deepEqual(command(c, 42, 0), [0]);
   for (const cmd of [23, 41, 63]) assert.deepEqual(command(c, cmd), [4]);
   assert.deepEqual(command(c, 55), [0]);
   assert.deepEqual(command(c, 13), [4], 'unknown ACMD13 cannot execute CMD13');
@@ -151,6 +153,35 @@ test('initialization, OCR, APP_CMD scope, illegal commands and incomplete CS fra
   assert.deepEqual(command(c, 17, 0), [1]);
   assert.deepEqual(command(c, 1), [0]);
   assert.deepEqual(command(c, 58, 0, 5), [0, 0x80, 0xff, 0x80, 0]);
+});
+
+test('ESP32 sd_diskio SPI init: CMD59 returns R1 idle=1 before init and ACMD42 clears card-detect pullup', async () => {
+  const c = await card({ format: 'fat32', files: { 'TRACKS.CSV': '04A1B2C3,01,MILES BLUE,24,110,235\n' } });
+  // Step 1-2: GO_IDLE_STATE enters idle state (R1 = 0x01)
+  assert.deepEqual(command(c, 0), [1]);
+  // Step 3: Arduino-ESP32 sd_diskio sends CMD59(1) while still in idle state; SD Spec §7.3.1.3 requires R1 = 0x01
+  assert.deepEqual(command(c, 59, 1), [1]);
+  // Step 4: SEND_IF_COND + READ_OCR + ACMD41(HCS) + READ_OCR with CRC7 enabled
+  assert.deepEqual(command(c, 8, 0x1aa, 5), [1, 0, 0, 1, 0xaa]);
+  assert.deepEqual(command(c, 58, 0, 5), [1, 0, 0xff, 0x80, 0]);
+  assert.deepEqual(command(c, 55), [1]);
+  c.select(false); c.select(true);
+  assert.deepEqual(command(c, 41, 0x40000000), [0]);
+  assert.deepEqual(command(c, 58, 0, 5), [0, 0xc0, 0xff, 0x80, 0]);
+  // Step 5: Arduino-ESP32 sd_diskio sends ACMD42(0) (SET_CLR_CARD_DETECT) and expects R1 = 0x00
+  assert.deepEqual(command(c, 55), [0]);
+  c.select(false); c.select(true);
+  assert.deepEqual(command(c, 42, 0), [0]);
+  // Once initialized, CMD59 returns R1 = 0x00
+  assert.deepEqual(command(c, 59, 1), [0]);
+  // Step 7: SEND_CSD + MBR read succeed with zero unmodeled commands
+  assert.deepEqual(command(c, 9), [0]);
+  packet(c, 16);
+  const mbr = sector(c, 0);
+  assert.equal(mbr.readUInt16LE(510), 0xaa55);
+  assert.equal(c.state().initialized, true);
+  assert.equal(c.state().sdhc, true);
+  assert.equal(c.state().unmodeled, 0);
 });
 
 test('CSD capacity, CID identity, register CRC7 and data CRC16', async () => {
