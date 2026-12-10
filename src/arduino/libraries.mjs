@@ -2,7 +2,7 @@
  * [INPUT]: 依赖 node:fs、core/fsx 的 walkFiles、./properties 的 parseProperties。
  * [OUTPUT]: 对外提供 scanLibraries(roots)、createResolver(libs, arch)、librarySources(lib)、libraryIncludeCandidates(lib)（导入时可能加进 include 集的目录超集）、libraryRoots(board, extra)。
  *           库根可以是要扫描的目录（每个子目录一个库），也可以是给定的库目录清单 {entries: [{dir, folder}]}（版本化库存储解析出的确切版本目录）。
- * [POS]: arduino 的库模型层；1.5（src/ 递归）与旧式（根目录 + utility/）两种布局、架构兼容、
+ * [POS]: arduino 的库模型层；1.5（src/ 递归）与旧式 1.0（根目录 + utility/ 单层非递归，遵守 Arduino 库规范不进入 utility/<backend>/ 非 Arduino 子目录）两种布局、架构兼容、
  *        头文件 → 库的优先级裁决（名称吻合 > 架构专属 > 位置优先级），被 build/discover 消费。
  *        库的 dirName 是它的库目录名（平铺布局 = 所在目录名；版本化存储 = 名称目录名，不是版本号），用于名称吻合与构建目录里的 libraries/<dirName>。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -144,7 +144,7 @@ export function createResolver(libs, arch) {
   };
 }
 
-/** 库的编译单元与 include 目录。 */
+/** 库的编译单元与 include 目录。旧式 1.0 布局（无 src/）按 Arduino 库规范仅扫描根目录与 utility/ 直接子文件，不递归 utility/* 子目录。 */
 export async function librarySources(lib) {
   if (lib.recursive) {
     const cached = flatSourcesMap.get(lib);
@@ -152,12 +152,12 @@ export async function librarySources(lib) {
   }
   const [rootFiles, utilFiles] = await Promise.all([
     walkFiles(lib.dir, { recursive: false }),
-    walkFiles(path.join(lib.dir, 'utility')),
+    walkFiles(path.join(lib.dir, 'utility'), { recursive: false }),
   ]);
   const root = rootFiles.filter((f) => SRC.test(f));
   const util = utilFiles.filter((f) => SRC.test(f));
   const includes = [lib.dir];
-  if (util.length) includes.push(path.join(lib.dir, 'utility'));
+  if (utilFiles.some((f) => SRC.test(f) || HDR.test(f))) includes.push(path.join(lib.dir, 'utility'));
   return { sources: [...root, ...util], includes };
 }
 

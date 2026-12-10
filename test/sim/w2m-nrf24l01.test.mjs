@@ -8,8 +8,6 @@
 import assert from 'node:assert/strict';
 import test, { after, before } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import path from 'node:path';
-import { dirs } from '../../src/core/config.mjs';
 import { createContext, simulate } from '../../src/index.mjs';
 import { DEVICE_TYPES } from '../../src/sim/devices/index.mjs';
 import radio, { nrf24l01 } from '../../src/sim/devices/net/nrf24l01.mjs';
@@ -99,13 +97,11 @@ test('device catalog, world state types and strict stimulus schema', async () =>
 
 test('UNO RF24@1.6.2 sends PING, reads PONG on IRQ and reports MAX_RT', { skip: process.env.ITERB_E2E !== '1' }, async () => {
   const ctx = await createContext({ quiet: true });
-  const rf24Dir = path.join(dirs(ctx.env).libraries, 'RF24', '1.6.2');
   const control = {}, events = [];
   let output = '', step = 0;
   const r = await simulate(ctx, {
     sketch: fileURLToPath(new URL('./sketches/w2m_nrf24l01/', import.meta.url)),
     fqbn: 'arduino:avr:uno', platformVersion: '1.8.8', lockedLibraries: ['RF24@1.6.2'],
-    properties: [`compiler.cpp.extra_flags="-I${rf24Dir}" -DW2M_RF24_UNO_BUILD`],
     duration: '1s', until: 'W2M done', circuit: { devices: [device] }, control,
     onDeviceEvent: (e) => events.push(e),
     onSerial(chunk) {

@@ -5,11 +5,6 @@
  * [PROTOCOL]: Nordic Semiconductor nRF24L01+ Product Specification v1.0, §§7–9.
  */
 #include <RF24.h>
-#ifdef W2M_RF24_UNO_BUILD
-// The simulator's legacy library scanner also descends into non-Arduino backends.
-// Compile the pinned release's Arduino translation unit directly for this build.
-#include <RF24.cpp>
-#endif
 
 RF24 radio(7, 10);
 volatile uint8_t irqFalls = 0;

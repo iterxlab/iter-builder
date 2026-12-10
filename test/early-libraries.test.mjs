@@ -7,7 +7,8 @@
  *           采纳的证明不成立（之后导入的库目录里有与打开过的文件同名的头文件）时库阶段用最终 include 集重编；
  *           编译报的不是缺失头文件（语法错误）时发现照常预处理、库阶段以同样的错误失败；
  *           发现阶段逐文件的 discovery 事件：冷构建全部 probed、compiled = 库源文件数，换构建目录的热构建全部 cached、compiled = 0，最终计数 done = total；
- *           samePreprocessing：GCC 派生的预处理命令对 .cpp 成立，对 .c（发现一律 -x c++）、渲染依赖 build.library_discovery_phase 时不成立。
+ *           samePreprocessing：GCC 派生的预处理命令对 .cpp 成立，对 .c（发现一律 -x c++）、渲染依赖 build.library_discovery_phase 时不成立；
+ *           旧式 1.0 库（无 src/）按 Arduino 规范仅编译根目录与 utility/ 直接子文件，不递归 utility/* 非 Arduino 后端子目录（如 RF24/utility/MRAA）。
  * [POS]: test 的构建流水线测试；对应 ESP32 冷构建里 39 个库源文件先预处理一遍、再编译一遍的双倍头文件查找。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -22,6 +23,7 @@ import { inflightProbes, preprocCommand } from '../src/build/discover.mjs';
 import { unitCommand } from '../src/build/compile.mjs';
 import { DEP_SETTLE_MS, inflightUnits } from '../src/build/objcache.mjs';
 import { PropertyMap } from '../src/arduino/properties.mjs';
+import { librarySources, scanLibraries } from '../src/arduino/libraries.mjs';
 import { FQBN, fakeContext } from './fake-platform.mjs';
 
 /* sketch → LA（sketch 链）；LA/B.cpp → LB（库源文件发现才导入）。files 覆盖默认的库文件 */
@@ -174,4 +176,51 @@ test('samePreprocessing: a GCC-derived discovery command matches the C++ compile
   const p2 = preprocCommand(phased, '/l/L/a.cpp', ['/l/L']);
   const c2 = unitCommand(phased, { source: '/l/L/a.cpp', object: '/b/x.o', includes: ['/l/L'] });
   assert.equal(samePreprocessing(c2, p2, '/l/L/a.cpp'), false);
+});
+
+test('legacy library (no src/) compiles root and direct utility/ files only, ignoring nested utility/* subdirectories (e.g. RF24/utility/MRAA)', async (t) => {
+  const w = await world({
+    'LA/library.properties': 'name=LA\nversion=1.6.2\narchitectures=*\n',
+    'LA/utility/direct_helper.h': '#pragma once\n',
+    'LA/utility/direct_helper.cpp': '#include "direct_helper.h"\nint helper_val = 1;\n',
+    'LA/utility/MRAA/spi.cpp': '#include <mraa.h>\nvoid f() { /* ITERB_BROKEN */ }\n',
+    'LA/utility/SPIDEV/spi.cpp': '#include <linux/spi/spidev.h>\nvoid g() { /* ITERB_BROKEN */ }\n',
+    'LB/library.properties': 'name=LB\nversion=1.0.0\narchitectures=*\n',
+    'LB/src/LB.h': '#pragma once\n',
+    'LB/src/nested/deep.cpp': '#include "LB.h"\nint deep_lb = 2;\n',
+    'LB/LB.h': null,
+    'LB/LB.cpp': null,
+  });
+  t.after(w.cleanup);
+
+  const libs = await scanLibraries([{ dir: path.join(w.root, 'app', 'libraries'), priority: 300, location: 'user' }]);
+  const la = libs.find((l) => l.name === 'LA');
+  const lb = libs.find((l) => l.name === 'LB');
+  assert.equal(la.recursive, false, 'LA has no src/ so it uses legacy 1.0 layout');
+  assert.equal(lb.recursive, true, 'LB has src/ + library.properties so it uses 1.5 recursive layout');
+
+  const laSrc = await librarySources(la);
+  assert.deepEqual(
+    laSrc.sources.map((f) => path.relative(la.dir, f).replace(/\\/g, '/')).sort(),
+    ['A.cpp', 'B.cpp', 'utility/direct_helper.cpp'],
+    'nested utility/MRAA and utility/SPIDEV sources must not be collected',
+  );
+  assert.deepEqual(
+    laSrc.includes.map((d) => path.relative(la.dir, d).replace(/\\/g, '/')),
+    ['', 'utility'],
+  );
+
+  const lbSrc = await librarySources(lb);
+  assert.deepEqual(
+    lbSrc.sources.map((f) => path.relative(lb.dir, f).replace(/\\/g, '/')),
+    ['src/nested/deep.cpp'],
+    '1.5 src/ libraries remain recursive',
+  );
+
+  const r = await w.run('legacy-utility-nonrecursive');
+  const seen = await w.seen();
+  assert.equal(count(seen, 'compile direct_helper.cpp'), 1);
+  assert.equal(count(seen, 'compile deep.cpp'), 1);
+  assert.equal(count(seen, 'compile spi.cpp'), 0, 'nested non-Arduino utility/*/spi.cpp must never be compiled');
+  assert.deepEqual(r.libraries.map((l) => l.name), ['LA', 'LB']);
 });
