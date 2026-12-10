@@ -74,11 +74,13 @@ for (const k of Object.values(CONTROLLERS)) {
 const EMPTY_ARGS = [];
 const MODE = { HORIZONTAL: 0, VERTICAL: 1, PAGE: 2 };
 
-/* 复位值按手册命令表：列窗口到显存最后一列（SSD13xx RESET = 127d）、页窗口 0..7（RESET = 7d），与面板尺寸无关 */
-function freshRegisters(ramWidth) {
+/* 复位值按手册命令表：列窗口到显存最后一列（SSD13xx RESET = 127d）、页窗口 0..7（RESET = 7d）；
+   muxRatio 默认按面板物理高度（128×64 为 63 = 3Fh，128×32 为 31 = 1Fh）；comPins 默认按面板玻璃接线（height > 32 为 Alternative 12h，否则 Sequential 02h） */
+function freshRegisters(ramWidth, height) {
   return {
     col: 0, page: 0, colStart: 0, colEnd: ramWidth - 1, pageStart: 0, pageEnd: 7, mode: MODE.PAGE,
-    contrast: 0x7f, on: false, inverted: false, allOn: false, remap: false, comFlip: false, startLine: 0, offset: 0, scrolling: false,
+    contrast: 0x7f, on: false, inverted: false, allOn: false, remap: false, comFlip: false,
+    startLine: 0, offset: 0, scrolling: false, muxRatio: height - 1, comPins: height > 32 ? 0x12 : 0x02,
   };
 }
 
@@ -103,10 +105,12 @@ const COMMANDS = [
   [0xa0, 0xa1, (r, c) => { r.remap = Boolean(c & 1); }],
   [0xa4, 0xa5, (r, c) => { r.allOn = Boolean(c & 1); }],
   [0xa6, 0xa7, (r, c) => { r.inverted = Boolean(c & 1); }],
+  [0xa8, 0xa8, (r, c, [v]) => { const m = v & 0x3f; if (m >= 15) r.muxRatio = m; }],
   [0xae, 0xaf, (r, c) => { r.on = Boolean(c & 1); }],
   [0xb0, 0xb7, (r, c) => { r.page = c & 7; }],
   [0xc0, 0xcf, (r, c) => { r.comFlip = Boolean(c & 8); }],
   [0xd3, 0xd3, (r, c, [v]) => { r.offset = v & 0x3f; }],
+  [0xda, 0xda, (r, c, [v]) => { r.comPins = (v & 0x30) | 0x02; }],
 ];
 
 const CMD_TABLE = new Array(256).fill(null);
@@ -133,10 +137,10 @@ function createOled(io, kind) {
   const frameOut = new Uint8Array(Math.ceil(width / 8) * height);
   const argCountLut = k.argCountLut;
   const validLut = k.validLut;
-  let r = freshRegisters(ramWidth); let pendingOp = -1; let pendingNeed = 0; const args = [];
+  let r = freshRegisters(ramWidth, height); let pendingOp = -1; let pendingNeed = 0; const args = [];
   let cachedFrame = null; let unmodeled = 0; let locked = false;
   const report = (detail) => { unmodeled++; io.emit('unmodeled', detail); };
-  const mapping = () => r.startLine | (r.offset << 6) | (Number(r.remap) << 12) | (Number(r.comFlip) << 13);
+  const mapping = () => r.startLine | (r.offset << 6) | (Number(r.remap) << 12) | (Number(r.comFlip) << 13) | (r.muxRatio << 14) | ((r.comPins & 0x30) << 16);
   const run = (op, a) => {
     /* SSD1309 FDh：A[2] = 1 锁住 MCU 接口，锁住时只有 FDh 本身被受理 */
     if (op === k.lock) { locked = Boolean(a[0] & 4); return; }
@@ -175,10 +179,10 @@ function createOled(io, kind) {
   };
   /* 面板开关随帧发布：AE/AF 显示开关、A6/A7 反色、A4/A5 全亮；与 state 同源 */
   const frames = framePublisher(buildFrame, () => ({ on: r.on, inverted: r.inverted, allOn: r.allOn }));
-  const reset = () => { ram.fill(0); r = freshRegisters(ramWidth); pendingOp = -1; pendingNeed = 0; args.length = 0; locked = false; cachedFrame = null; };
+  const reset = () => { ram.fill(0); r = freshRegisters(ramWidth, height); pendingOp = -1; pendingNeed = 0; args.length = 0; locked = false; cachedFrame = null; };
   const device = {
     state: () => ({
-      on: r.on, inverted: r.inverted, allOn: r.allOn, contrast: r.contrast, scrolling: r.scrolling,
+      on: r.on, inverted: r.inverted, allOn: r.allOn, contrast: r.contrast, muxRatio: r.muxRatio, comPins: r.comPins, scrolling: r.scrolling,
       ...(k.table ? { unmodeled } : {}), ...(k.lock ? { locked } : {}), frames: frames.count(), frame: frames.current(),
     }),
     publish: frames.publish,
@@ -187,7 +191,9 @@ function createOled(io, kind) {
   return { device, command, data, reset, status: () => (r.on ? 0 : 0x40) };
 }
 
-/* 面板映射：常见模组 A1/C8 时 RAM 原样对应画面；A0/C0 分别左右、上下镜像；COM 看到的 RAM 行 = 面板行 + 起始行 + 偏移。
+/* 面板映射：常见模组 A1/C8 时 RAM 原样对应画面；A0/C0 分别左右、上下镜像；COM 看到的 RAM 行 = COM 索引 + 起始行 + 偏移。
+   0xA8 (muxRatio) 决定有效扫描行数（activeLines = muxRatio + 1），超出该扫描范围的 COM 行为暗；
+   0xDA (comPins: bit4 Alternative/Sequential, bit5 L/R remap) 按物理玻璃 COM 布线映射面板行到控制器 COM，配错时真实呈现隔行/压缩/上下错位。
    列：A1 时 RAM 列 = xOffset + x（列 127 接 SEG0），A0 时 RAM 列 = SEG 号 = ramWidth - 1 - xOffset - x，面板接在同一组 SEG 上 */
 function panelBits(ram, ramWidth, r, xOffset, width, height, out) {
   const stride = Math.ceil(width / 8);
@@ -197,12 +203,36 @@ function panelBits(ram, ramWidth, r, xOffset, width, height, out) {
   const comFlip = r.comFlip;
   const startOffset = r.startLine + r.offset;
   const revBase = ramWidth - 1 - xOffset;
+  const activeLines = r.muxRatio + 1;
+  const panelAlt = height > 32;
+  const comAlt = Boolean(r.comPins & 0x10);
+  const comLr = Boolean(r.comPins & 0x20);
+  const half = height >> 1;
   for (let y = 0; y < height; y++) {
-    const row = comFlip ? y : height - 1 - y;
-    const line = (row + startOffset) & 63;
+    const panelRow = comFlip ? y : height - 1 - y;
+    let com;
+    if (comAlt === panelAlt) {
+      com = panelRow;
+      if (comLr) {
+        com = panelAlt ? (com ^ 1) : ((com + half) % height);
+      }
+    } else if (panelAlt) {
+      /* 128×64 Alternative 玻璃误配为 Sequential (0xDA 0x02)：偶数行接前半 COM，奇数行接后半 COM */
+      const baseCom = (panelRow & 1) ? (half + (panelRow >> 1)) : (panelRow >> 1);
+      com = comLr ? (baseCom < half ? baseCom + half : baseCom - half) : baseCom;
+    } else {
+      /* 128×32 Sequential 玻璃误配为 Alternative (0xDA 0x12)：前半区接偶数 COM，后半区接奇数 COM */
+      const baseCom = panelRow < half ? (panelRow << 1) : (((panelRow - half) << 1) + 1);
+      com = comLr ? (baseCom ^ 1) : baseCom;
+    }
+    let o = y * stride;
+    if (com >= activeLines) {
+      out.fill(0, o, o + stride);
+      continue;
+    }
+    const line = (com + startOffset) & 63;
     const ramRow = (line >> 3) * ramWidth;
     const bitMask = 1 << (line & 7);
-    let o = y * stride;
     if (remap) {
       let col = ramRow + xOffset;
       for (let bx = 0; bx < full; bx++) {
@@ -254,7 +284,7 @@ const checkPanel = (k) => ({ width, xOffset }) => (width + xOffset > k.ramWidth
   ? `panel width ${width} at column offset ${xOffset} does not fit the ${k.ramWidth}-column display RAM (needs width + xOffset <= ${k.ramWidth})` : null);
 const oledObservations = (k) => observe({
   boolean: `on inverted allOn scrolling${k.lock ? ' locked' : ''}`,
-  number: `contrast frames frame.width frame.height${k.table ? ' unmodeled' : ''}`, object: 'frame', string: 'frame.format frame.sha256 frame.data',
+  number: `contrast muxRatio comPins frames frame.width frame.height${k.table ? ' unmodeled' : ''}`, object: 'frame', string: 'frame.format frame.sha256 frame.data',
 });
 
 /* I2C 接线：控制字节 Co=0 时后面全是同一种字节，Co=1 时只管下一个字节 */

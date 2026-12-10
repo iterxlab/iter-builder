@@ -114,10 +114,11 @@ function clockedAdc(io, { next, wakeKeeps }, { sps, convert, onRead }) {
 }
 
 const MASS = num(-1e6, 1e6, 0);
-const HX710_INPUTS = { mv: num(-1000, 1000, 0), aux: int(MIN_CODE, MAX_CODE, 0) };
+const HX710_INPUTS = { mv: num(-1000, 1000, 0), kPa: num(-1000, 1000, 0), aux: int(MIN_CODE, MAX_CODE, 0) };
+const HX710_CHIPS = { hx710a: ['HX710A'], hx710b: ['HX710B'] };
 
 export const hx711 = {
-  type: 'hx711', needs: ['gpio-out', 'gpio-in'], pins: ['dout', 'sck'], actions: ['set'],
+  type: 'hx711', chips: ['HX711'], needs: ['gpio-out', 'gpio-in'], pins: ['dout', 'sck'], actions: ['set'],
   observations: observe({number: 'grams raw reads gain', boolean: 'poweredDown', string: 'channel'}, {grams: 'g'}),
   setParams: inputs({ grams: MASS }, { grams: ['g', 'Applied load mass.'] }),
   params: {
@@ -140,26 +141,41 @@ export const hx711 = {
   },
 };
 
-/* HX710A/B：mv 是 V(inp)−V(inn)，aux 是第 26 个脉冲那一路（A 温度、B DVDD−AVDD）的原始码；压力到 mV 的换算属于桥式传感器 */
+/* HX710A/B：mv 是 V(inp)−V(inn)，也支持物理气压 kPa（按桥式传感器灵敏度 mvPerKpa 换算，常见 0–40 kPa 模块 5 V 激励典型 0.5 mV/kPa）；aux 是第 26 个脉冲那一路（A 温度、B DVDD−AVDD）的原始码 */
 const hx710 = (type) => ({
-  type, needs: ['gpio-out', 'gpio-in'], pins: ['dout', 'sck'], actions: ['set'],
-  observations: observe({number: 'mv aux raw reads sps', boolean: 'poweredDown', string: 'channel'}, {mv: 'mV', aux: 'counts', sps: 'samples/s'}),
-  params: { ...HX710_INPUTS, vref: num(1.8, 5.5, 5), offset: int(MIN_CODE, MAX_CODE, 0) },
+  type, chips: HX710_CHIPS[type], needs: ['gpio-out', 'gpio-in'], pins: ['dout', 'sck'], actions: ['set'],
+  observations: observe({number: 'mv kPa aux raw reads sps', boolean: 'poweredDown', string: 'channel'}, {mv: 'mV', kPa: 'kPa', aux: 'counts', sps: 'samples/s'}),
+  params: { ...HX710_INPUTS, vref: num(1.8, 5.5, 5), mvPerKpa: num(0, 100, 0.5), offset: int(MIN_CODE, MAX_CODE, 0) },
   setParams: inputs(HX710_INPUTS, {
     mv: ['mV', 'Differential voltage V(IN+) minus V(IN−).'],
+    kPa: ['kPa', 'Gauge pressure applied to the bridge sensor (converted via mvPerKpa).'],
     aux: ['counts', 'Auxiliary conversion code (temperature on HX710A, DVDD minus AVDD on HX710B).'],
   }),
   create(io) {
-    const { vref, offset } = io.params;
-    let { mv, aux } = io.params;
+    const { vref, mvPerKpa, offset } = io.params;
+    let { mv, kPa, aux } = io.params;
+    if (mv === 0 && kPa !== 0) mv = kPa * mvPerKpa;
+    else if (kPa === 0 && mv !== 0 && mvPerKpa > 0) kPa = mv / mvPerKpa;
     const adc = clockedAdc(io, CHIPS[type], {
       convert: (input) => (input.channel === 'diff' ? offset + (mv / 1000 / vref) * input.gain * (1 << BITS) : aux),
-      onRead: (raw, from, reads) => io.emit('read', { mv, raw, channel: from.channel, sps: from.sps, reads }),
+      onRead: (raw, from, reads) => io.emit('read', { mv, kPa, raw, channel: from.channel, sps: from.sps, reads }),
     });
     return {
-      state: () => { const { raw, reads, input, poweredDown } = adc.status(); return { mv, aux, raw, reads, channel: input.channel, sps: input.sps, poweredDown }; },
+      state: () => { const { raw, reads, input, poweredDown } = adc.status(); return { mv, kPa, aux, raw, reads, channel: input.channel, sps: input.sps, poweredDown }; },
       power: adc.power,
-      actions: { set: (a) => { if (a.mv !== undefined) mv = Number(a.mv); if (a.aux !== undefined) aux = Number(a.aux); } },
+      actions: {
+        set: (a) => {
+          if (a.mv !== undefined) {
+            mv = Number(a.mv);
+            if (a.kPa === undefined) kPa = mvPerKpa > 0 ? mv / mvPerKpa : 0;
+          }
+          if (a.kPa !== undefined) {
+            kPa = Number(a.kPa);
+            if (a.mv === undefined) mv = kPa * mvPerKpa;
+          }
+          if (a.aux !== undefined) aux = Number(a.aux);
+        },
+      },
     };
   },
 });
