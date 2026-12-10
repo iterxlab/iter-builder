@@ -1,12 +1,12 @@
 /**
  * [INPUT]: 依赖 ../define 的 address、int、dcSpi，../../world/frame 的 encodeFrame/framePublisher；命令集依据公开数据手册：
- *          Solomon SSD1306（Rev 1.1, Apr 2008，§9/§10 命令表）、SSD1315（Rev 1.1, Apr 2017，Appendix IV 命令表）、SSD1309（Rev 1.1, Jul 2011，§9 命令表），Sino Wealth SH1106。
- * [OUTPUT]: 对外提供 ssd1306、ssd1306Spi、ssd1315、ssd1315Spi、ssd1309、ssd1309Spi、sh1106、sh1106Spi 设备定义（chips = 逐条对照过命令表的芯片型号）。
+ *          Solomon SSD1306（Rev 1.1, Apr 2008，§9/§10 命令表）、SSD1312（Rev 1.1，128×64 命令表）、SSD1315（Rev 1.1, Apr 2017，Appendix IV 命令表）、SSD1309（Rev 1.1, Jul 2011，§9 命令表），Sino Wealth SH1106。
+ * [OUTPUT]: 对外提供 ssd1306、ssd1306Spi、ssd1312、ssd1312Spi、ssd1315、ssd1315Spi、ssd1309、ssd1309Spi、sh1106、sh1106Spi 设备定义（chips = 逐条对照过命令表的芯片型号）。
  * [POS]: sim/devices/display 的单色 OLED；控制器差异是数据（参数表、显存宽、默认列偏移、寻址模式、列到头是否回绕、列地址位宽、命令表），I2C 与 SPI 只是同一模型的两种接线。
  *        帧是显存内容；显示开关 / 反色 / 全亮是面板状态，随帧事件一起发布（frame.data.on / inverted / allOn），不改写像素。
- *        面板是显存里的一个窗口：SSD13xx 显存固定 128 列（三份手册 GDDRAM 128 x 64 位），SH1106 132 列；xOffset 是 A1 时面板最左列对应的 RAM 列（模组接线，0.42" 72x40 = 28、0.49" 64x32 = 32）。
+ *        面板是显存里的一个窗口：SSD13xx 显存固定 128 列（四份手册 GDDRAM 128 x 64 位），SH1106 132 列；xOffset 是 A1 时面板最左列对应的 RAM 列（模组接线，0.42" 72x40 = 28、0.49" 64x32 = 32）。
  *        SSD13xx 的命令表完整列出：表外操作码（手册“Patterns other than those given in the Command Table are prohibited”）与有显示效果但不渲染的命令
- *        （连续滚动 2Fh、SSD1315 的淡出/闪烁 23h、放大 D6h、内容滚动 2Ch/2Dh）计 unmodeled 并发事件；SH1106 的命令表没有逐条列出，不做这项判定。
+ *        （连续滚动 2Fh、SSD1312/SSD1315 的淡出/闪烁 23h、放大 D6h、内容滚动 2Ch/2Dh 及 SSD1312 的 SEG-Page 扩展寻址 20h 09h）计 unmodeled 并发事件；SH1106 的命令表没有逐条列出，不做这项判定。
  *        SSD1309 没有电荷泵命令 8Dh（外接 VCC），收到时计 unmodeled，后一字节按命令解码；FDh 命令锁按手册挡住除 FDh 以外的命令与显存写。
  *        像素与编码只在显存或面板映射变化后重建；每次读取返回独立帧对象，调用者修改不污染缓存。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -24,6 +24,8 @@ const SSD1306_TABLE = {
 };
 const { 0x18: _a, 0x19: _b, 0x1a: _c, 0x1b: _d, 0x1c: _e, 0x1d: _f, 0x1e: _g, 0x1f: _h, ...SSD1315_BASE } = SSD1306_TABLE; // SSD1315 只列 10h~17h
 const SSD1315_TABLE = { ...SSD1315_BASE, 0x23: 1, 0x29: 7, 0x2a: 7, 0x2c: 6, 0x2d: 6, 0xad: 1, 0xd6: 1 };
+/* SSD1312：保留 00h~1Fh 列地址、标准 Page/Horizontal/Vertical 寻址及 IREF(ADh)/淡出(23h)/放大(D6h)/内容滚动(2Ch/2Dh) 命令表 */
+const SSD1312_TABLE = { ...SSD1306_TABLE, 0x23: 1, 0x2c: 6, 0x2d: 6, 0xad: 1, 0xd6: 1 };
 const { 0x8d: _noPump, ...SSD1309_BASE } = SSD1306_TABLE;
 const SSD1309_TABLE = { ...SSD1309_BASE, 0x26: 7, 0x27: 7, 0x29: 7, 0x2a: 7, 0x2c: 7, 0x2d: 7, 0xdc: 1, 0xfd: 1 };
 const argCounts = (table) => Object.fromEntries(Object.entries(table).filter(([, n]) => n > 0));
@@ -37,6 +39,10 @@ const SSD1315_EFFECTS = {
   0x2c: () => 'content scroll (2Ch) is not rendered; RAM is not shifted',
   0x2d: () => 'content scroll (2Dh) is not rendered; RAM is not shifted',
 };
+const SSD1312_EFFECTS = {
+  ...SSD1315_EFFECTS,
+  0x20: ([m]) => (m === 0 || m === 1 || m === 2 ? null : `extended memory addressing mode 0x${m.toString(16).padStart(2, '0')} (20h) is not modeled`),
+};
 const SSD1309_EFFECTS = {
   ...SCROLL,
   0x2c: () => 'content scroll (2Ch) is not rendered; RAM is not shifted',
@@ -45,6 +51,7 @@ const SSD1309_EFFECTS = {
 
 const CONTROLLERS = {
   ssd1306: { chips: ['SSD1306'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, argCount: argCounts(SSD1306_TABLE), table: SSD1306_TABLE, effects: SCROLL },
+  ssd1312: { chips: ['SSD1312'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, strictModes: true, colMask: 0x7f, argCount: argCounts(SSD1312_TABLE), table: SSD1312_TABLE, effects: SSD1312_EFFECTS },
   ssd1315: { chips: ['SSD1315'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, argCount: argCounts(SSD1315_TABLE), table: SSD1315_TABLE, effects: SSD1315_EFFECTS },
   ssd1309: { chips: ['SSD1309'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0xff, argCount: argCounts(SSD1309_TABLE), table: SSD1309_TABLE, effects: SSD1309_EFFECTS, lock: 0xfd },
   sh1106: {
@@ -79,7 +86,14 @@ function freshRegisters(ramWidth) {
 const COMMANDS = [
   [0x00, 0x0f, (r, c) => { r.col = (r.col & 0xf0) | (c & 0x0f); }],
   [0x10, 0x1f, (r, c) => { r.col = (r.col & 0x0f) | ((c & 0x0f) << 4); }],
-  [0x20, 0x20, (r, c, [m], k) => { if (k.modes) r.mode = m & 3; }],
+  [0x20, 0x20, (r, c, [m], k) => {
+    if (!k.modes) return;
+    if (k.strictModes) {
+      if (m === MODE.HORIZONTAL || m === MODE.VERTICAL || m === MODE.PAGE) r.mode = m;
+    } else {
+      r.mode = m & 3;
+    }
+  }],
   [0x21, 0x21, (r, c, [a, b], k) => { r.colStart = a & k.colMask; r.colEnd = b & k.colMask; r.col = r.colStart; }],
   [0x22, 0x22, (r, c, [a, b]) => { r.pageStart = a & 7; r.pageEnd = b & 7; r.page = r.pageStart; }],
   [0x2e, 0x2e, (r) => { r.scrolling = false; }],
@@ -287,6 +301,8 @@ function oledSpi(type, kind) {
 export const ssd1306 = oledI2c('ssd1306', 'ssd1306');
 export const sh1106 = oledI2c('sh1106', 'sh1106');
 export const ssd1306Spi = oledSpi('ssd1306-spi', 'ssd1306');
+export const ssd1312 = oledI2c('ssd1312', 'ssd1312');
+export const ssd1312Spi = oledSpi('ssd1312-spi', 'ssd1312');
 export const ssd1315 = oledI2c('ssd1315', 'ssd1315');
 export const ssd1315Spi = oledSpi('ssd1315-spi', 'ssd1315');
 export const ssd1309 = oledI2c('ssd1309', 'ssd1309');
