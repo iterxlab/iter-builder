@@ -1,8 +1,9 @@
 /**
  * [INPUT]: 依赖 src/sim/devices/index.mjs、src/sim/world/{circuit,port,world}.mjs；不需要工具链与网络。
- * [OUTPUT]: SSD1312（I2C `ssd1312` 与 SPI `ssd1312-spi`）完整离线回归：目录契约、U8g2 真实初始化序列（0 unmodeled）、
- *           Page/Horizontal/Vertical 三种寻址模式精确像素、显示开关/反相/全亮帧事件与去重、A0/A1 与 C0/C8 镜像、
- *           Start Line/Offset 滚动、窗口裁剪越界拒绝、I2C 0x3D 备用地址、SPI 硬复位与掉电清 RAM、以及未建模命令诚实上报。
+ * [OUTPUT]: SSD1312（I2C `ssd1312` 与 SPI `ssd1312-spi`）完整离线回归：目录契约、U8g2 真实初始化序列（0xA1+0xC0 正立、0 unmodeled）、
+ *           与 SSD1306/SSD1315/SSD1309/SH1106 COM 极性对照验证、Page/Horizontal/Vertical 三种寻址模式精确像素、
+ *           显示开关/反相/全亮帧事件与去重、A0/A1 与 C0/C8 镜像、Start Line/Offset 滚动、窗口裁剪越界拒绝、
+ *           I2C 0x3D 备用地址、SPI 硬复位与掉电清 RAM、以及未建模命令诚实上报。
  * [POS]: test/ 下的 SSD1312 单色 OLED 回归套件。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -107,7 +108,7 @@ test('ssd1312 I2C: U8g2 init sequence (0x3C) has 0 unmodeled, Page/Horizontal/Ve
       0xad, 0x40, // Internal IREF
       0x20, 0x02, // Page Addressing Mode
       0xa1,       // Segment remap (col 0 -> left)
-      0xc8,       // COM scan remapped (row 0 -> top)
+      0xc0,       // COM scan normal (SSD1312 upright per U8g2 u8x8_d_ssd1312_128x64_noname_init_seq)
       0xda, 0x12, // COM pins config
       0x81, 0xcf, // Contrast
       0xd9, 0xf1, // Pre-charge
@@ -173,8 +174,8 @@ test('ssd1312: display on/off, invert, allOn flags trigger deduped frames; A0/A1
   const s = await bench({ type: 'ssd1312', pins: { sda: 'SDA', scl: 'SCL' }, address: 0x3d });
   // Wrong address 0x3c NACKs when configured for 0x3d
   assert.equal(s.i2cCmd(0x3c, 0xaf), false);
-  assert.equal(s.i2cCmd(0x3d, 0xa1, 0xc8, 0xaf, 0xb0, 0x00, 0x10), true);
-  s.i2cData(0x3d, 0x01); // pixel (0,0) under A1 + C8
+  assert.equal(s.i2cCmd(0x3d, 0xa1, 0xc0, 0xaf, 0xb0, 0x00, 0x10), true);
+  s.i2cData(0x3d, 0x01); // pixel (0,0) under SSD1312 upright A1 + C0
   const base = s.publishFrames();
   assert.equal(base.length, 1);
   assert.equal(monoPixelAt(base[0].data, 0, 0), 1);
@@ -198,16 +199,55 @@ test('ssd1312: display on/off, invert, allOn flags trigger deduped frames; A0/A1
   assert.equal(frames.length, 4);
   assert.equal(frames.at(-1).data.on, false);
 
-  // Restore A4/A6/AF, then test horizontal mirror (0xA0) and vertical mirror (0xC0)
+  // Restore A4/A6/AF, then test horizontal mirror (0xA0) and vertical mirror (0xC8 = SSD1312 flip1)
   s.i2cCmd(0x3d, 0xa4, 0xa6, 0xaf, 0xa0);
   const hFlip = s.publishFrames().at(-1).data;
   assert.equal(monoPixelAt(hFlip, 0, 0), 0);
   assert.equal(monoPixelAt(hFlip, 127, 0), 1, '0xA0 horizontally mirrors col 0 to x=127');
 
-  s.i2cCmd(0x3d, 0xc0);
+  s.i2cCmd(0x3d, 0xc8);
   const hvFlip = s.publishFrames().at(-1).data;
   assert.equal(monoPixelAt(hvFlip, 127, 0), 0);
-  assert.equal(monoPixelAt(hvFlip, 127, 63), 1, '0xA0 + 0xC0 mirrors (0,0) to (127,63)');
+  assert.equal(monoPixelAt(hvFlip, 127, 63), 1, 'SSD1312 flip1 (0xA0 + 0xC8) mirrors (0,0) to (127,63)');
+});
+
+test('ssd1312 vs ssd1306/ssd1315/ssd1309/sh1106: COM polarity matches real U8g2 init sequences without regressing siblings', async () => {
+  // Asymmetric top-left marker (row 0, col 1) + second-row pixel (row 1, col 2) distinguishes upright vs vertically flipped
+  const drawMarker = (s, initCmds) => {
+    assert.equal(s.i2cCmd(0x3c, ...initCmds, 0x20, 0x02, 0xb0, 0x01, 0x10, 0xaf), true);
+    s.i2cData(0x3c, 0x01, 0x02); // (x=1, y_ram=0) and (x=2, y_ram=1)
+    return s.publishFrames().at(-1).data;
+  };
+
+  // SSD1312 real U8g2 u8x8_d_ssd1312_128x64_noname_init_seq uses 0xA1 + 0xC0 for upright flip0
+  const s1312 = await bench({ type: 'ssd1312', pins: { sda: 'SDA', scl: 'SCL' } });
+  const f1312Upright = drawMarker(s1312, [0xae, 0xd5, 0x80, 0xa8, 0x3f, 0xd3, 0x00, 0x40, 0x8d, 0x14, 0xa1, 0xc0, 0xda, 0x12]);
+  assert.equal(monoPixelAt(f1312Upright, 1, 0), 1, 'ssd1312 A1+C0 places RAM row 0 at top y=0');
+  assert.equal(monoPixelAt(f1312Upright, 2, 1), 1, 'ssd1312 A1+C0 places RAM row 1 at y=1');
+  assert.equal(monoPixelAt(f1312Upright, 1, 63), 0, 'ssd1312 A1+C0 must not invert to bottom y=63');
+
+  // Sending 0xC8 on SSD1312 flips vertically (U8g2 flip1 COM direction)
+  s1312.i2cCmd(0x3c, 0xc8);
+  const f1312Flipped = s1312.publishFrames().at(-1).data;
+  assert.equal(monoPixelAt(f1312Flipped, 1, 63), 1, 'ssd1312 A1+C8 vertically flips RAM row 0 to y=63');
+  assert.equal(monoPixelAt(f1312Flipped, 2, 62), 1, 'ssd1312 A1+C8 vertically flips RAM row 1 to y=62');
+  assert.equal(monoPixelAt(f1312Flipped, 1, 0), 0);
+
+  // Siblings (ssd1306, ssd1315, ssd1309, sh1106) preserve 0xA1 + 0xC8 upright and 0xC0 vertically flipped
+  for (const type of ['ssd1306', 'ssd1315', 'ssd1309', 'sh1106']) {
+    const s = await bench({ type, pins: { sda: 'SDA', scl: 'SCL' } });
+    const colStart = type === 'sh1106' ? 3 : 1; // sh1106 default xOffset = 2 -> screen x=1 lives at RAM col 3
+    assert.equal(s.i2cCmd(0x3c, 0xa1, 0xc8, 0xb0, colStart & 0x0f, 0x10 | (colStart >> 4), 0xaf), true);
+    s.i2cData(0x3c, 0x01, 0x02);
+    const upright = s.publishFrames().at(-1).data;
+    assert.equal(monoPixelAt(upright, 1, 0), 1, `${type} A1+C8 remains upright at (1,0)`);
+    assert.equal(monoPixelAt(upright, 2, 1), 1, `${type} A1+C8 remains upright at (2,1)`);
+
+    s.i2cCmd(0x3c, 0xc0);
+    const flipped = s.publishFrames().at(-1).data;
+    assert.equal(monoPixelAt(flipped, 1, 63), 1, `${type} A1+C0 remains vertically flipped at (1,63)`);
+    assert.equal(monoPixelAt(flipped, 1, 0), 0, `${type} A1+C0 clears top row (1,0)`);
+  }
 });
 
 test('ssd1312: SPI wiring, hardware RST, power cycle, window validation, and honest unmodeled reporting', async () => {
@@ -220,9 +260,14 @@ test('ssd1312: SPI wiring, hardware RST, power cycle, window validation, and hon
   const s = await bench({ type: 'ssd1312-spi', pins: { mosi: 'MOSI', sck: 'SCK', dc: 'DC', cs: 'CS', rst: 'RST' } });
   s.pin('RST', 1);
   s.pin('CS', 0);
-  s.spiCmd(0xa1, 0xc8, 0x20, 0x02, 0xb0, 0x02, 0x10, 0xaf);
-  s.spiData(0x01); // pixel (2, 0)
+  s.spiCmd(0xa1, 0xc0, 0x20, 0x02, 0xb0, 0x02, 0x10, 0xaf);
+  s.spiData(0x01); // pixel (2, 0) under SSD1312 upright A1 + C0
   assert.equal(monoPixelAt(s.publishFrames().at(-1).data, 2, 0), 1);
+
+  // Verify SPI vertical flip with 0xC8
+  s.spiCmd(0xc8);
+  assert.equal(monoPixelAt(s.publishFrames().at(-1).data, 2, 63), 1);
+  s.spiCmd(0xc0);
 
   // Unmodeled commands: SEG-Page 20h 09h (keeps previous valid Page mode), scroll 2Fh, blink 23h 30h, zoom D6h 01h, invalid opcode F0h
   s.spiCmd(0x20, 0x09, 0x2f, 0x23, 0x30, 0xd6, 0x01, 0xf0, 0x81, 0x55);

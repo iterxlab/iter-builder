@@ -1,8 +1,8 @@
 /**
  * [INPUT]: 依赖 ../define 的 address、int、dcSpi，../../world/frame 的 encodeFrame/framePublisher；命令集依据公开数据手册：
- *          Solomon SSD1306（Rev 1.1, Apr 2008，§9/§10 命令表）、SSD1312（Rev 1.1，128×64 命令表）、SSD1315（Rev 1.1, Apr 2017，Appendix IV 命令表）、SSD1309（Rev 1.1, Jul 2011，§9 命令表），Sino Wealth SH1106。
+ *          Solomon SSD1306（Rev 1.1, Apr 2008，§9/§10 命令表）、SSD1312（Rev 1.0/1.1，128×64 命令表与 COM0→COM63 正立扫描）、SSD1315（Rev 1.1, Apr 2017，Appendix IV 命令表）、SSD1309（Rev 1.1, Jul 2011，§9 命令表），Sino Wealth SH1106。
  * [OUTPUT]: 对外提供 ssd1306、ssd1306Spi、ssd1312、ssd1312Spi、ssd1315、ssd1315Spi、ssd1309、ssd1309Spi、sh1106、sh1106Spi 设备定义（chips = 逐条对照过命令表的芯片型号）。
- * [POS]: sim/devices/display 的单色 OLED；控制器差异是数据（参数表、显存宽、默认列偏移、寻址模式、列到头是否回绕、列地址位宽、命令表），I2C 与 SPI 只是同一模型的两种接线。
+ * [POS]: sim/devices/display 的单色 OLED；控制器差异是数据（参数表、显存宽、默认列偏移、寻址模式、列到头是否回绕、列地址位宽、COM 正立极性 uprightComFlip、命令表），I2C 与 SPI 只是同一模型的两种接线。
  *        帧是显存内容；显示开关 / 反色 / 全亮是面板状态，随帧事件一起发布（frame.data.on / inverted / allOn），不改写像素。
  *        面板是显存里的一个窗口：SSD13xx 显存固定 128 列（四份手册 GDDRAM 128 x 64 位），SH1106 132 列；xOffset 是 A1 时面板最左列对应的 RAM 列（模组接线，0.42" 72x40 = 28、0.49" 64x32 = 32）。
  *        SSD13xx 的命令表完整列出：表外操作码（手册“Patterns other than those given in the Command Table are prohibited”）与有显示效果但不渲染的命令
@@ -50,12 +50,12 @@ const SSD1309_EFFECTS = {
 };
 
 const CONTROLLERS = {
-  ssd1306: { chips: ['SSD1306'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, argCount: argCounts(SSD1306_TABLE), table: SSD1306_TABLE, effects: SCROLL },
-  ssd1312: { chips: ['SSD1312'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, strictModes: true, colMask: 0x7f, argCount: argCounts(SSD1312_TABLE), table: SSD1312_TABLE, effects: SSD1312_EFFECTS },
-  ssd1315: { chips: ['SSD1315'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, argCount: argCounts(SSD1315_TABLE), table: SSD1315_TABLE, effects: SSD1315_EFFECTS },
-  ssd1309: { chips: ['SSD1309'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0xff, argCount: argCounts(SSD1309_TABLE), table: SSD1309_TABLE, effects: SSD1309_EFFECTS, lock: 0xfd },
+  ssd1306: { chips: ['SSD1306'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, uprightComFlip: true, argCount: argCounts(SSD1306_TABLE), table: SSD1306_TABLE, effects: SCROLL },
+  ssd1312: { chips: ['SSD1312'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, strictModes: true, colMask: 0x7f, uprightComFlip: false, argCount: argCounts(SSD1312_TABLE), table: SSD1312_TABLE, effects: SSD1312_EFFECTS },
+  ssd1315: { chips: ['SSD1315'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0x7f, uprightComFlip: true, argCount: argCounts(SSD1315_TABLE), table: SSD1315_TABLE, effects: SSD1315_EFFECTS },
+  ssd1309: { chips: ['SSD1309'], ramWidth: 128, xOffset: 0, wrapColumn: true, modes: true, colMask: 0xff, uprightComFlip: true, argCount: argCounts(SSD1309_TABLE), table: SSD1309_TABLE, effects: SSD1309_EFFECTS, lock: 0xfd },
   sh1106: {
-    chips: ['SH1106'], ramWidth: 132, xOffset: 2, wrapColumn: false, modes: false, colMask: 0x7f, table: null, effects: {},
+    chips: ['SH1106'], ramWidth: 132, xOffset: 2, wrapColumn: false, modes: false, colMask: 0x7f, uprightComFlip: true, table: null, effects: {},
     argCount: { 0x81: 1, 0xa8: 1, 0xad: 1, 0xd3: 1, 0xd5: 1, 0xd9: 1, 0xda: 1, 0xdb: 1 },
   },
 };
@@ -174,7 +174,7 @@ function createOled(io, kind) {
     io.mark();
   };
   const buildFrame = () => {
-    cachedFrame ??= encodeFrame({ format: 'mono1-msb-rows', width, height, bytes: panelBits(ram, ramWidth, r, xOffset, width, height, frameOut) });
+    cachedFrame ??= encodeFrame({ format: 'mono1-msb-rows', width, height, bytes: panelBits(ram, ramWidth, r, xOffset, width, height, frameOut, k.uprightComFlip) });
     return { ...cachedFrame };
   };
   /* 面板开关随帧发布：AE/AF 显示开关、A6/A7 反色、A4/A5 全亮；与 state 同源 */
@@ -191,11 +191,13 @@ function createOled(io, kind) {
   return { device, command, data, reset, status: () => (r.on ? 0 : 0x40) };
 }
 
-/* 面板映射：常见模组 A1/C8 时 RAM 原样对应画面；A0/C0 分别左右、上下镜像；COM 看到的 RAM 行 = COM 索引 + 起始行 + 偏移。
+/* 面板映射：SSD1306/SSD1315/SSD1309/SH1106 常见模组 A1/C8（uprightComFlip=true）时 RAM 原样正立，A0/C0 分别左右、上下镜像；
+   SSD1312 128×64 模组（对照 Solomon SSD1312 手册与 U8g2 u8x8_d_ssd1312_128x64_noname_init_seq）A1/C0（uprightComFlip=false）为正立，A0/C8 为左右、上下镜像；
+   COM 看到的 RAM 行 = COM 索引 + 起始行 + 偏移。
    0xA8 (muxRatio) 决定有效扫描行数（activeLines = muxRatio + 1），超出该扫描范围的 COM 行为暗；
    0xDA (comPins: bit4 Alternative/Sequential, bit5 L/R remap) 按物理玻璃 COM 布线映射面板行到控制器 COM，配错时真实呈现隔行/压缩/上下错位。
    列：A1 时 RAM 列 = xOffset + x（列 127 接 SEG0），A0 时 RAM 列 = SEG 号 = ramWidth - 1 - xOffset - x，面板接在同一组 SEG 上 */
-function panelBits(ram, ramWidth, r, xOffset, width, height, out) {
+function panelBits(ram, ramWidth, r, xOffset, width, height, out, uprightComFlip = true) {
   const stride = Math.ceil(width / 8);
   const full = width >> 3;
   const tail = width & 7;
@@ -209,7 +211,7 @@ function panelBits(ram, ramWidth, r, xOffset, width, height, out) {
   const comLr = Boolean(r.comPins & 0x20);
   const half = height >> 1;
   for (let y = 0; y < height; y++) {
-    const panelRow = comFlip ? y : height - 1 - y;
+    const panelRow = (comFlip === uprightComFlip) ? y : height - 1 - y;
     let com;
     if (comAlt === panelAlt) {
       com = panelRow;
