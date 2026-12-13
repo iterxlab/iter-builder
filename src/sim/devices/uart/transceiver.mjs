@@ -29,6 +29,7 @@ export const TRANSCEIVERS = {
     sp3485: { chips: ['SP3485', 'SP3485E'], maxBaud: 10_000_000 },
     sp485e: { chips: ['SP485E'], maxBaud: 10_000_000 },
     tp8485e: { chips: ['TP8485E'], maxBaud: 250_000 },
+    'module-logic': { chips: [], maxBaud: null },
   },
   rs232: {
     max232: { chips: ['MAX232'], maxBaud: 120_000 },
@@ -52,7 +53,7 @@ const sendProblem = (args) => (Buffer.isBuffer(peerBytes(args)) ? null : peerByt
 export const rs485 = {
   type: 'rs485', ...chipsByParam('chip', TRANSCEIVERS.rs485), needs: ['uart'], pins: ['tx', 'rx'], optionalPins: ['de', 're'], actions: ['send'],
   params: {
-    chip: oneOf([...Object.keys(TRANSCEIVERS.rs485), 'module-logic'], 'max485'),
+    chip: oneOf(Object.keys(TRANSCEIVERS.rs485), 'max485'),
     baud: int(300, 10_000_000, 9600),
     autoDirection: flag(false),
     tied: tiedParam('{de?: 0 | 1, re?: 0 | 1}: DE / RE strapped to a supply rail on the module instead of wired to the MCU'),
@@ -91,7 +92,8 @@ export const rs485 = {
     const busRing = new Array(KEEP); let busHead = 0; let busLen = 0; let busLast = null;
     const collRing = new Array(KEEP); let collHead = 0; let collLen = 0;
     const gap = (reason, extra = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...extra }); io.mark(); };
-    if (chip !== 'module-logic' && baud > TRANSCEIVERS.rs485[chip].maxBaud) gap(`baud ${baud} is above the ${chip.toUpperCase()} data-rate rating; signal integrity is not modeled`);
+    const { maxBaud } = TRANSCEIVERS.rs485[chip];
+    if (maxBaud !== null && baud > maxBaud) gap(`baud ${baud} is above the ${chip.toUpperCase()} data-rate rating; signal integrity is not modeled`);
     /* DE 最近一次变化的时刻：判断一个字节发送期间 DE 是否变过 */
     let deChangedUs = -Infinity;
     if (!autoDirection && io.has('de')) io.onPin('de', (_, us) => { deChangedUs = us ?? io.nowUs(); });

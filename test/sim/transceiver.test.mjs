@@ -32,6 +32,7 @@ test('catalog: chips by chip, optional DE/RE, send action, modbus parameter', ()
     sp3485: ['SP3485', 'SP3485E'],
     sp485e: ['SP485E'],
     tp8485e: ['TP8485E'],
+    'module-logic': [],
   });
   assert.deepEqual(entry.optionalPins, ['de', 're']);
   assert.equal(entry.params.autoDirection.default, false);
