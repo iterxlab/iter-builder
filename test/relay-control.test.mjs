@@ -99,6 +99,8 @@ test('94726 limits validation to the common part of both supplier timing ranges'
   assert.equal(t.state().configured, true);
   t.advance(999);
   assert.equal(t.state().on, false);
+  assert.equal(t.state().delayPending, true);
   t.advance(1);
   assert.equal(t.state().on, true);
+  assert.equal(t.state().delayPending, false);
 });

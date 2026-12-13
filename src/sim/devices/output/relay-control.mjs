@@ -77,7 +77,7 @@ export const serialContactBank = {
 
 const timerOutputs = publishes('power-timer-relay', {
   on: ['boolean', 'The power timer currently energizes its relay coil.'],
-  timing: ['boolean', 'Power-on delay is running.'],
+  delayPending: ['boolean', 'Power-on delay is running.'],
   configured: ['boolean', 'The selected board has an explicit supported delay and jumper configuration.'],
 });
 const settings = { delayMs: { ...num(0, 3700000), required: false }, jumper: oneOf(['unset', 'S6', 'S7'], 'unset') };
@@ -102,7 +102,7 @@ export const powerTimerRelay = {
       delayMs,
       jumper = 'unset',
       cancel = null;
-    const state = () => ({ on, timing: cancel !== null, configured });
+    const state = () => ({ on, delayPending: cancel !== null, configured });
     function start() {
       cancel?.();
       cancel = null;
