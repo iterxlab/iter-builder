@@ -3,7 +3,7 @@
  * [OUTPUT]: rs485 / rs232 / Modbus RTU 从站离线回归：DE 低时 MCU 字节不上总线、DE 在字节中途变化计 truncated、DE 高且 RE 低时回显、
  *           场景 send 在 RE 低时交给 MCU、RE 高时 blocked、DE 高时争用（collision、unmodeled、不交付）、DE 悬空 unmodeled、tied 跳线、
  *           Modbus 03 / 04 / 06 / 16 应答与 CRC、异常 01 / 02 / 03、CRC 错与别的地址不应答、广播写不应答、t3.5 帧间隔；CRC-16/MODBUS 已知向量；
- *           超出手册数据率计 unmodeled；rs232 收发与 uart-peer 同形。
+ *           模块级收发不冒认芯片。超出手册数据率计 unmodeled。rs232 收发与 uart-peer 同形。
  * [POS]: test/sim 中无需工具链的线路收发器行为测试；依据见 src/sim/devices/uart/transceiver.mjs 与 modbus.mjs 文件头。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -36,6 +36,17 @@ test('catalog: chips by chip, optional DE/RE, send action, modbus parameter', ()
   assert.deepEqual(entry.optionalPins, ['de', 're']);
   assert.equal(entry.params.autoDirection.default, false);
   assert.deepEqual(describeDevices().find((d) => d.type === 'rs232').chips, ['MAX232', 'MAX3232', 'MAX3232E', 'SP3232E', 'SP3232', 'SP3232EEN']);
+});
+
+test('RS485 module-logic routes real bytes without advertising a chip alias', async () => {
+  const x = await line({ chip: 'module-logic', pins: { tx: 'TX', rx: 'RX' }, autoDirection: true });
+  x.write([0x41, 0x42]);
+  assert.deepEqual(x.state('x').bus.map(({ from, hex }) => [from, hex]), [['mcu', '4142']]);
+  x.advance(5 * MS);
+  x.act({ device: 'x', action: 'send', hex: '0311' });
+  x.advance(5 * MS);
+  assert.deepEqual(x.take(), [3, 17]);
+  assert.ok(!describeDevices().find(d => d.type === 'rs485').chips.includes('module-logic'));
 });
 
 test('CRC-16/MODBUS known vector', () => {

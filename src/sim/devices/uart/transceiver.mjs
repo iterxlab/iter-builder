@@ -11,6 +11,7 @@
  *          MCU 发字节时自动打开驱动器送上总线（不产生 DE 悬空 unmodeled，接收器关闭不产生回显），空闲时自动切回接收态监听总线；发送期间对端同时发字节照常记 collision。
  *        - 总线上另一方（场景的 send 动作、modbus 从站）发字节时驱动器使能：两个驱动器争用总线，手册只说限流与热关断，接收到的内容不确定——记 collision、计 unmodeled，这个字节不交给 RO。
  *        - 数据率上限：MAX485/MAX485ESA 2.5 Mbps、MAX3485/MAX3485E 10 Mbps（Maxim）、SP3485/SP3485E/SP485E 10 Mbps（MaxLinear）、TP8485E 250 kbps（3PEAK）；baud 超出时信号完整性不建模，计 unmodeled。
+ *        - module-logic 供已确认方向和线序的模块按项目波特率收发。不声明芯片型号和额定速率。
  *        - modbus 参数声明场景里的一台 Modbus RTU 从站（./modbus）。线圈模式另发布 relayMask，未声明继电器时为 null。
  *        RS-232（MAX232：TI 数据手册 operates up to 120 kbit/s；MAX3232/MAX3232E：Maxim/TI 保证 120 kbps；SP3232E/SP3232/SP3232EEN：MaxLinear 最低 120 kbps 满载）：
  *        电平转换不改逻辑内容（两次反相），与 uart-peer 同一套收发与 send 编码；baud 高于手册保证的速率时计 unmodeled。
@@ -51,7 +52,7 @@ const sendProblem = (args) => (Buffer.isBuffer(peerBytes(args)) ? null : peerByt
 export const rs485 = {
   type: 'rs485', ...chipsByParam('chip', TRANSCEIVERS.rs485), needs: ['uart'], pins: ['tx', 'rx'], optionalPins: ['de', 're'], actions: ['send'],
   params: {
-    chip: oneOf(Object.keys(TRANSCEIVERS.rs485), 'max485'),
+    chip: oneOf([...Object.keys(TRANSCEIVERS.rs485), 'module-logic'], 'max485'),
     baud: int(300, 10_000_000, 9600),
     autoDirection: flag(false),
     tied: tiedParam('{de?: 0 | 1, re?: 0 | 1}: DE / RE strapped to a supply rail on the module instead of wired to the MCU'),
@@ -90,7 +91,7 @@ export const rs485 = {
     const busRing = new Array(KEEP); let busHead = 0; let busLen = 0; let busLast = null;
     const collRing = new Array(KEEP); let collHead = 0; let collLen = 0;
     const gap = (reason, extra = {}) => { unmodeled++; io.emit('unmodeled', { reason, ...extra }); io.mark(); };
-    if (baud > TRANSCEIVERS.rs485[chip].maxBaud) gap(`baud ${baud} is above the ${chip.toUpperCase()} data-rate rating; signal integrity is not modeled`);
+    if (chip !== 'module-logic' && baud > TRANSCEIVERS.rs485[chip].maxBaud) gap(`baud ${baud} is above the ${chip.toUpperCase()} data-rate rating; signal integrity is not modeled`);
     /* DE 最近一次变化的时刻：判断一个字节发送期间 DE 是否变过 */
     let deChangedUs = -Infinity;
     if (!autoDirection && io.has('de')) io.onPin('de', (_, us) => { deChangedUs = us ?? io.nowUs(); });
