@@ -73,6 +73,15 @@ test('TM1638 sixteen keys: segment-major routing, partial writes, no wrap and in
   assert.deepEqual(d.read(), [0, 0, 0, 32]);
 });
 
+test('TM1638 accepts desktop key ids, releases across representations and rejects invalid keys', async () => {
+  const d = await board('tm1638', ['stb', 'clk', 'dio'], { layout: 'digits-keys8' });
+  d.action('press', '6');
+  assert.deepEqual(d.read(), [0, 16, 0, 0]);
+  d.action('release', 6);
+  assert.deepEqual(d.read(), [0, 0, 0, 0]);
+  for (const key of [0, '9', '06', '6.0', true]) assert.throws(() => d.action('press', key));
+});
+
 test('PNP four-digit display has low-active digit and segment inputs and no artificial ground', async () => {
   const d = await board('parallel-segment', ['d1', 'd2', 'd3', 'd4', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'dp']);
   assert.equal(d.state().on, false);

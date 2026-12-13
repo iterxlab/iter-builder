@@ -39,6 +39,13 @@ async function bench(device) {
     if (device.type === 'sh1107') assert.ok(write(device.address, [dc << 6, ...bytes]));
     else { pin('DC', dc); for (const byte of bytes) spi.transfer(byte); }
   };
+  const read = (count) => {
+    i2c.start();
+    assert.ok(i2c.connect(device.address, false));
+    const data = Array.from({ length: count }, (_, i) => i2c.read(i < count - 1));
+    i2c.stop();
+    return data;
+  };
   const pixels = () => {
     const { frame } = sim.report().screen.state;
     assert.equal(frame.format, 'mono1-msb-rows');
@@ -49,7 +56,7 @@ async function bench(device) {
     return lit;
   };
   const frames = () => { sim.finish(); return events.filter((e) => e.kind === 'frame').length; };
-  return { pin, send, write, pixels, frames, state: () => sim.report().screen.state };
+  return { pin, send, write, read, pixels, frames, state: () => sim.report().screen.state };
 }
 
 test('SH1107 rejects missing and non-SA0 addresses, other panel sizes and wrong transactions', async () => {
@@ -111,4 +118,23 @@ test('SH1107 SPI uses D/C and active-low CS, hard reset returns to page mode', a
   b.send(0, 0xaf, 0xb1, 0x10, 0x04);
   b.send(1, 1, 2);
   assert.deepEqual(b.pixels(), [[4, 8], [5, 9]]);
+});
+
+test('SH1107 I2C reads ID or RAM after the last D/C bit; read-modify-write restores the column', async () => {
+  const b = await bench({ ...wired, address: 0x3d });
+  b.send(0, 0xae);
+  assert.deepEqual(b.read(1), [0x47]);
+  b.send(0, 0xaf, 0xb4, 0x11, 0x02);
+  assert.deepEqual(b.read(1), [0x07]);
+  b.send(1, 0x53, 0x11, 0x07);
+  b.send(0, 0x11, 0x02);
+  b.send(1);
+  assert.deepEqual(b.read(4).slice(1), [0x53, 0x11, 0x07]);
+  b.send(0, 0x11, 0x03, 0xe0);
+  b.send(1);
+  assert.deepEqual(b.read(3).slice(1), [0x11, 0x11]);
+  b.send(1, 0x88);
+  b.send(0, 0xee);
+  b.send(1);
+  assert.deepEqual(b.read(3).slice(1), [0x88, 0x07]);
 });

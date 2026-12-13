@@ -3,7 +3,7 @@
  *          st7789 的 chips 逐条核对过 ST7789V（Version 1.3, 2014/03）与 ST7789V3（Version 0.1, 2020/08）：两份 §9 命令表只差 V3 的 D6h GATESEL（面板栅极选择，不影响显存），
  *          建模子集（SWRESET/SLPIN/SLPOUT/INVOFF/INVON/DISPOFF/DISPON/CASET/RASET/RAMWR/MADCTL/COLMOD）的参数、上电 / H/W / S/W Reset 默认值、240x320 显存、四线 SPI 的 03h/05h/06h 格式相同；
  *          ILITEK ILI9341（V1.11）、ILI9488（V1.00），GalaxyCore GC9A01（V1.0），Sitronix ST7789V2（V1.0）、ST7796S（V1.0）。
- * [OUTPUT]: 对外提供 st7789、ili9341、st7735、st7735s、gc9a01、ili9488、st7796s 设备定义（chips = 核对过的芯片型号）。
+ * [OUTPUT]: 提供 st7789、ili9341、st7735、st7735s、gc9a01、ili9488、st7796s 定义。i80 复用 dcsDevice 定义并口专用的写窗和翻屏。
  * [POS]: sim/devices/display 的彩屏；七款控制器共用一个 DCS 模型，差异是 CHIPS 里的一行数据（GM 引脚可选的显存几何、默认面板、默认安装方向、四线 SPI 可用的像素格式、COLMOD 复位值、软件复位保留的寄存器）。
  *        显存按物理坐标存 RGB565 大端，帧即显存里面板对应的窗口，面板窗口必须落在显存内（checkParams 在电路加载时拒绝）；12 位与 3 位输入按位复制展开（RGBSET 查找表不建模），18 位取每色高位；
  *        手册四线 SPI 章节不列的 COLMOD 不写显存，越出显存的地址丢弃；MADCTL 先交换行列再镜像物理 X/Y；反色、BGR、休眠作为状态报告，不改写像素数据。
@@ -85,13 +85,13 @@ function copyRow(out, ram, y, width, ramW, ramH, xOffset, yOffset, flipX, flipY)
   }
 }
 
-function dcsDevice(type, chip) {
+export function dcsDevice(type, chip) {
   const [panelW, panelH] = chip.panel;
   return {
     type, chips: chip.chips, needs: ['spi'], pins: ['mosi', 'sck', 'dc'], optionalPins: ['cs', 'rst'],
     observations: observe({boolean: 'on sleep inverted bgr', number: 'madctl colmod pixelBytes frames frame.width frame.height', object: 'frame', string: 'frame.format frame.sha256 frame.data'}, {pixelBytes: 'bytes'}),
     params: {
-      width: int(1, 320, panelW), height: int(1, 480, panelH), xOffset: int(0, 319, 0), yOffset: int(0, 479, 0),
+      width: int(1, Math.max(320, panelW), panelW), height: int(1, 480, panelH), xOffset: int(0, 319, 0), yOffset: int(0, 479, 0),
       mount: oneOf(['normal', 'flip-x', 'flip-y', 'flip-xy'], chip.mount ?? 'normal'), ram: oneOf(chip.ram, chip.ram[0]),
     },
     /* 面板是显存里的一个窗口：越出显存的面板行列没有存储单元可读 */
@@ -106,21 +106,29 @@ function dcsDevice(type, chip) {
       let formatMask = 0;
       for (const f of chip.formats) formatMask |= 1 << f;
       let cachedFrame = null;
-      let r = freshRegs(ramW, ramH, chip.colmod); let cmd = -1; const args = [];
+      const registers = (kept) => freshRegs(chip.zeroWindow ? 1 : ramW, chip.zeroWindow ? 1 : ramH, chip.colmod, kept);
+      let r = registers(); let cmd = -1; const args = [];
       let pLen = 0; let p0 = 0; let p1 = 0; let bytesIn = 0;
       /* MADCTL：MV 先交换行列（列计数器走物理 Y），MX 再镜像物理 X、MY 镜像物理 Y；依据各手册的“MADCTL 写方向”图 */
       const putBytes = (hi, lo) => {
         const madctl = r.madctl;
-        const swap = madctl & MV;
+        // ILI9481 §8.2.19/25、SSD1963 §9.18/24 的 MV 切换窗口内先行或先列，B1:B0 单独翻转显示。
+        const swap = !chip.windowOrder && (madctl & MV);
         let x = swap ? r.row : r.col;
         let y = swap ? r.col : r.row;
-        if (madctl & 0x40) x = ramW - 1 - x;
-        if (madctl & 0x80) y = ramH - 1 - y;
+        if (chip.windowOrder && (r.row > r.rowEnd || r.col > r.colEnd)) return;
+        if (madctl & 0x40) x = (chip.windowOrder ? r.colEnd + r.colStart : ramW - 1) - x;
+        if (madctl & 0x80) y = (chip.windowOrder ? r.rowEnd + r.rowStart : ramH - 1) - y;
         if (x >= 0 && y >= 0 && x < ramW && y < ramH) {
           const at = (y * ramW + x) * 2;
           if (ram[at] !== hi || ram[at + 1] !== lo) { ram[at] = hi; ram[at + 1] = lo; cachedFrame = null; }
         }
-        if (++r.col > r.colEnd) { r.col = r.colStart; if (++r.row > r.rowEnd) r.row = r.rowStart; }
+        if (chip.windowOrder && (madctl & MV)) {
+          if (++r.row > r.rowEnd) { r.row = r.rowStart; r.col++; }
+        } else if (++r.col > r.colEnd) {
+          r.col = r.colStart;
+          if (++r.row > r.rowEnd && !chip.windowOrder) r.row = r.rowStart;
+        }
         bytesIn += 2;
         io.mark();
       };
@@ -155,11 +163,16 @@ function dcsDevice(type, chip) {
         }
       };
       /* keep = 软件复位保留的寄存器名；RESX 与上电不保留任何寄存器 */
-      const reset = (keep = []) => { r = freshRegs(ramW, ramH, chip.colmod, Object.fromEntries(keep.map((k) => [k, r[k]]))); cmd = -1; args.length = 0; pLen = 0; };
+      const reset = (keep = []) => {
+        r = registers(Object.fromEntries(keep.map((k) => [k, r[k]])));
+        if (chip.windowOrder) cachedFrame = null;
+        cmd = -1; args.length = 0; pLen = 0;
+      };
       const command = (b) => {
         cmd = b; args.length = 0; pLen = 0;
         if (b === SWRESET) { reset(chip.swKeeps); io.mark(); return; }
         if (b === RAMWR) { r.col = r.colStart; r.row = r.rowStart; return; }
+        if (chip.windowOrder && b === 0x3c) { cmd = RAMWR; return; }
         const op = CMD_TABLE[b];
         if (op && op.n === 0) { op.run(r, EMPTY_ARGS); io.mark(); }
       };
@@ -169,12 +182,15 @@ function dcsDevice(type, chip) {
         const op = CMD_TABLE[cmd];
         if (!op || op.n === 0) return;
         args.push(b);
-        if (args.length === op.n) { op.run(r, args); args.length = 0; }
+        if (args.length === op.n) {
+          if (chip.windowOrder && cmd === 0x36) { cachedFrame = null; io.mark(); }
+          op.run(r, args); args.length = 0;
+        }
       };
       dcSpi(io, { command, data, reset: () => reset() });
       /* mount：显存原点相对面板的安装方向，由模组焊接决定（如 Adafruit 2.0" 模组是 flip-xy），不是固件能改的事实 */
       const flipX = /x/.test(io.params.mount.replace('flip-', '')); const flipY = /y/.test(io.params.mount.replace('flip-', ''));
-      const directRam = !flipX && !flipY && xOffset === 0 && yOffset === 0 && width === ramW && height === ramH;
+      const directRam = !chip.windowOrder && !flipX && !flipY && xOffset === 0 && yOffset === 0 && width === ramW && height === ramH;
       const frameOut = directRam ? null : new Uint8Array(width * height * 2);
       const buildFrame = () => {
         if (cachedFrame === null) {
@@ -183,7 +199,9 @@ function dcsDevice(type, chip) {
             bytes = ram;
           } else {
             bytes = frameOut;
-            for (let y = 0; y < height; y++) copyRow(bytes, ram, y, width, ramW, ramH, xOffset, yOffset, flipX, flipY);
+            const mirroredX = flipX !== Boolean(chip.windowOrder && (r.madctl & 2));
+            const mirroredY = flipY !== Boolean(chip.windowOrder && (r.madctl & 1));
+            for (let y = 0; y < height; y++) copyRow(bytes, ram, y, width, ramW, ramH, xOffset, yOffset, mirroredX, mirroredY);
           }
           cachedFrame = encodeFrame({ format: 'rgb565be', width, height, bytes });
         }

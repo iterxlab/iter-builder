@@ -73,7 +73,9 @@ const direct = 'digits-keys8';
 const transpose = 'transpose-keys16';
 const validateKey = ({ key }, params) => {
   const max = params.layout === direct ? 8 : 16;
-  return Number.isInteger(key) && key >= 1 && key <= max ? null : 'key must be 1..' + max;
+  // 桌面键盘控件传字符串，离线脚本可传整数。拒绝非规范编号。
+  const id = typeof key === 'string' && /^[1-9]\d?$/.test(key) ? Number(key) : key;
+  return Number.isInteger(id) && id >= 1 && id <= max ? null : 'key must be 1..' + max;
 };
 
 function readKeys(keys, layout) {
@@ -176,7 +178,7 @@ export const tm1638 = {
     return {
       state: () => ({ ...view(), writes, ram: Array.from(ram) }),
       publish: emitChanges(view),
-      actions: { press: ({ key }) => held.add(key), release: ({ key }) => held.delete(key) },
+      actions: { press: ({ key }) => held.add(Number(key)), release: ({ key }) => held.delete(Number(key)) },
       power(enabled) {
         close();
         on = false; brightness = 0; writes = 0; fixed = false; writeMode = true;

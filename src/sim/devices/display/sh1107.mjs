@@ -1,8 +1,8 @@
 /**
- * [INPUT]: Sino Wealth SH1107 V2.1，图 10、13、14 和第 23～42 页命令表。依赖总线、帧发布器及参数合同。
- * [OUTPUT]: sh1107 与 sh1107Spi，以同一份 16 页显存产生 128×128 单色帧。
+ * [INPUT]: Sino Wealth SH1107 V2.1，图 9、10、13、14 和第 23～42 页命令表。依赖总线、帧发布器及参数合同。
+ * [OUTPUT]: sh1107 与 sh1107Spi，以 16 页显存产生 128×128 单色帧。I2C 支持读 ID 和显存。
  * [POS]: OLED 控制器模型。按原生列与段输出，不假定玻璃装配方向、库存地址或模拟电源时序。
- * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+ * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { encodeFrame, framePublisher } from '../../world/frame.mjs';
 import { address, dcSpi, int, observe } from '../define.mjs';
@@ -21,18 +21,33 @@ function controller(io) {
   let r = initial();
   let pending = null;
   let saved = null;
+  let dummy = true;
   let cached = null;
   let unmodeled = 0;
 
   // --- SH1107 的页寻址和垂直寻址只推进一个计数器。 ---
+  function advance() {
+    if (r.vertical) r.page = (r.page + 1) % PAGE_COUNT;
+    else r.col = (r.col + 1) % SIDE;
+  }
+
+  function read() {
+    if (dummy) {
+      dummy = false;
+      return 0;
+    }
+    const byte = ram[r.page * SIDE + r.col];
+    if (!saved) advance();
+    return byte;
+  }
+
   function data(byte) {
     const i = r.page * SIDE + r.col;
     if (ram[i] !== byte) {
       ram[i] = byte;
       cached = null;
     }
-    if (r.vertical) r.page = (r.page + 1) % PAGE_COUNT;
-    else r.col = (r.col + 1) % SIDE;
+    advance();
     io.mark();
   }
 
@@ -50,10 +65,13 @@ function controller(io) {
       pending = op;
     } else if (op <= 0x0f) {
       r.col = (r.col & 0x70) | op;
+      dummy = true;
     } else if (op <= 0x17) {
       r.col = (r.col & 15) | ((op & 7) << 4);
+      dummy = true;
     } else if ((op & 0xf0) === 0xb0) {
       r.page = op & 15;
+      dummy = true;
     } else {
       switch (op) {
         case 0x20: case 0x21: r.vertical = op === 0x21; break;
@@ -62,8 +80,14 @@ function controller(io) {
         case 0xa4: case 0xa5: r.allOn = op === 0xa5; break;
         case 0xa6: case 0xa7: r.inverted = op === 0xa7; break;
         case 0xae: case 0xaf: r.on = op === 0xaf; break;
-        case 0xe0: saved = r.vertical ? 'page' : 'col'; r.savedAddress = r[saved]; break;
-        case 0xee: if (saved) r[saved] = r.savedAddress; saved = null; break;
+        case 0xe0:
+          saved = r.vertical ? { page: r.page } : { col: r.col };
+          break;
+        case 0xee:
+          if (saved) Object.assign(r, saved);
+          saved = null;
+          dummy = true;
+          break;
         case 0xe3: break;
         default:
           unmodeled++;
@@ -100,10 +124,11 @@ function controller(io) {
     pending = null;
     saved = null;
     cached = null;
+    dummy = true;
     io.mark();
   }
   return {
-    command, data, reset,
+    command, data, read, reset,
     status: () => (r.on ? 0x07 : 0x47),
     device: {
       state: () => ({ ...flags(), contrast: r.contrast, unmodeled, frames: frames.count(), frame: frames.current() }),
@@ -128,18 +153,21 @@ export const sh1107 = {
   create(io) {
     const core = controller(io);
     let control = null;
+    let ramRead = false;
     io.i2c(io.params.address, {
       begin() { control = null; },
       write(byte) {
-        if (control === null) control = byte;
-        else {
+        if (control === null) {
+          control = byte;
+          ramRead = Boolean(control & 0x40);
+        } else {
           if (control & 0x40) core.data(byte);
           else core.command(byte);
           if (control & 0x80) control = null;
         }
         return true;
       },
-      read: core.status,
+      read: () => ramRead ? core.read() : core.status(),
     });
     return core.device;
   },

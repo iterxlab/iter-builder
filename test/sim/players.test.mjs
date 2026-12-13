@@ -106,6 +106,15 @@ test('trigger-player: fixed nine tracks use the wired S number and do not infer 
   }
 });
 
+test('trigger-player: fixed nine PLAY reports idle at power-up and after a released track ends', async () => {
+  const p = await trig({ select: 'fixed-nine', pins: { io8: 'S9', busy: 'PLAY' }, busyActive: 'high', tracks: 9 });
+  assert.equal(p.level('PLAY'), 0);
+  p.pin('S9', 0); p.advance(40 * MS);
+  assert.equal(p.level('PLAY'), 1);
+  p.pin('S9', 1); p.advance(1100 * MS);
+  assert.equal(p.level('PLAY'), 0);
+});
+
 test('trigger-player: old IO0 requirement and the eight-key limit stay in force', async () => {
   await assert.rejects(trig({ pins: { io2: 'S3' } }), /io0/);
   await assert.rejects(trig({ pins: { io0: 'I0', io8: 'S9' } }), /io8/);

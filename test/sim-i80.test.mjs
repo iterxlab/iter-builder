@@ -15,7 +15,7 @@ async function setup(controller, width, mutate) {
   const pins = Object.fromEntries([...bits, 'wr', 'dc', 'rd', 'cs', 'rst'].map(k => [k, k]));
   mutate?.(pins);
   const circuit = await loadCircuit({ devices: [{ id: 'screen', type: 'i80', controller, pins }] });
-  const hw = { nowUs: () => 0, gpio: () => true, adcPin: () => true, analog: () => {}, boot: () => {}, halt: () => {}, idleTo: () => {} };
+  const hw = { nowUs: () => 0, input() {}, boot() {}, halt() {}, idleTo() {} };
   const port = new McuPort({ engine: 'test', caps: ['gpio-out', 'edges'], resolve: name => name, hw });
   port.powered = true;
   const world = createWorld({ circuit, port });
@@ -66,3 +66,42 @@ test('a partial upper byte or duplicate pin is never silently read as an 8-bit b
   await assert.rejects(setup('ili9341', 16, pins => { delete pins.d14; }), /data pins/);
   await assert.rejects(setup('ili9341', 8, pins => { pins.d3 = pins.d1; }), /distinct/);
 });
+
+for (const [controller, width, height] of [['ili9481', 320, 480], ['ssd1963', 800, 480]]) {
+  test(controller + ' / 16-bit host format, reversed window and panel scan are independent', async () => {
+    await assert.rejects(setup(controller, 8), /16 data pins/);
+    const { write, pin, state } = await setup(controller, 16);
+    pin('cs', 0);
+    write(0, 0x11); write(0, 0x29);
+    write(0, 0x36); write(1, 0x48);
+    const ssd = controller === 'ssd1963';
+    write(0, ssd ? 0x3a : 0xf0); write(1, ssd ? 0x55 : 3);
+    write(0, 0x2c); write(1, 0xffff);
+    assert.equal(state().pixelBytes, 0);
+    assert.equal(state().unmodeled, 1);
+    write(0, ssd ? 0xf0 : 0x3a); write(1, ssd ? 3 : 0x55);
+    write(0, 0x2a); for (const n of [0, 1, 0, 2]) write(1, n);
+    write(0, 0x2b); for (const n of [0, 2, 0, 2]) write(1, n);
+    write(0, 0x2c); write(1, 0xf800); write(1, 0x07e0);
+    const out = state();
+    assert.deepEqual([out.frame.width, out.frame.height, out.bgr, out.on, out.sleep], [width, height, true, true, false]);
+    const pixels = (frame, x, y) => Buffer.from(frame.data, 'base64').subarray((y * width + x) * 2, (y * width + x + 2) * 2).toString('hex');
+    assert.equal(pixels(out.frame, 1, 2), '07e0f800');
+    write(0, 0x36); write(1, 0x4b);
+    assert.equal(pixels(state().frame, width - 3, height - 3), 'f80007e0');
+    write(0, 0x36); write(1, 0x48);
+    assert.equal(pixels(state().frame, 1, 2), '07e0f800');
+    write(0, 0x36); write(1, 0x20);
+    write(0, 0x2b); for (const n of [0, 2, 0, 3]) write(1, n);
+    write(0, 0x2c); write(1, 0x001f); write(1, 0x07e0);
+    write(0, 0x3c); write(1, 0xf800); write(1, 0xffe0); write(1, 0xffff);
+    assert.equal(pixels(state().frame, 1, 2), '001ff800');
+    assert.equal(pixels(state().frame, 1, 3), '07e0ffe0');
+    assert.equal(state().pixelBytes, 12);
+    write(0, 0x01);
+    assert.equal(state().on, false);
+    assert.equal(state().madctl, ssd ? 0 : 0x20);
+    write(0, 0x2c); write(1, 0xffff);
+    assert.equal(state().pixelBytes, ssd ? 12 : 14);
+  });
+}

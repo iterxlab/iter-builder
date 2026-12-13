@@ -54,7 +54,7 @@ async function bench(device) {
 
 test('every published observation belongs to the one event its device publishes, with a description and a unique path', () => {
   assert.deepEqual(PUBLISHING.map((d) => d.type).sort(),
-    ['ad9833', 'analog-conditioner', 'at-modem', 'audio-amp', 'bl0942', 'can-transceiver', 'dfplayer-mini', 'digital-sensor', 'dy-player', 'esp-at', 'fingerprint', 'hc165', 'hlw8012', 'ht16k33', 'ir-transmitter', 'jq-dy-player', 'ld2410', 'ld2450', 'mcp23017', 'mcp3008', 'mcp4725', 'mfrc522', 'mhz19', 'mmwave-radar', 'modbus-meter', 'ndir-gas', 'opto-coupler', 'pca9685', 'pcf8574', 'pcf8591', 'pir', 'pms3003', 'pms5003', 'pms5003st', 'pms7003', 'pn532', 'rf-transmitter', 'rs485', 'scd30', 'serial-hmi', 'sx127x', 'syn6288', 'tca9548a', 'tcs3200', 'touch-key', 'trigger-player', 'uart-bridge', 'winsen-gas', 'xl9535', 'xl9555', 'yx5300']);
+    ['ad9833', 'analog-conditioner', 'at-modem', 'audio-amp', 'audio-line', 'bl0942', 'can-transceiver', 'contact-relay', 'dfplayer-mini', 'digital-sensor', 'dy-player', 'esp-at', 'fingerprint', 'hc165', 'hlw8012', 'ht16k33', 'ir-transmitter', 'jq-dy-player', 'key-latch-relay', 'ld2410', 'ld2450', 'limit-relay', 'mcp23017', 'mcp3008', 'mcp4725', 'mfrc522', 'mhz19', 'mmwave-radar', 'modbus-meter', 'ndir-gas', 'opto-coupler', 'pca9685', 'pcf8574', 'pcf8591', 'pir', 'pms3003', 'pms5003', 'pms5003st', 'pms7003', 'pn532', 'power-timer-relay', 'rf-transmitter', 'rs485', 'scd30', 'serial-contact-bank', 'serial-hmi', 'sx127x', 'syn6288', 'tca9548a', 'tcs3200', 'touch-key', 'trigger-player', 'uart-bridge', 'winsen-gas', 'xl9535', 'xl9555', 'yx5300']);
   for (const d of PUBLISHING) {
     assert.equal(new Set(published(d).map((o) => o.published)).size, 1, `${d.type}: one event kind`);
     for (const o of published(d)) assert.ok(typeof o.description === 'string' && o.description.length > 20, `${d.type}.${o.path}: description`);
@@ -67,7 +67,9 @@ test('the first publication of every publishing device is exactly its published 
   for (const d of PUBLISHING) {
     const pins = Object.fromEntries(d.pins.map((p) => [p, p.toUpperCase()]));
     /* 自动波特率模组与透传模组没有手册缺省的波特率 / 链路形态；trigger-player 的 BUSY 极性、winsen-gas 与 audio-amp 的型号是必给的配置 */
+    if (d.type === 'trigger-player') pins.io0 = 'IO0';
     const config = {
+      'serial-contact-bank': { channels: 4 }, 'power-timer-relay': { model: 'yl21' },
       'at-modem': { baud: 9600 }, 'uart-bridge': { baud: 9600, link: 'broadcast' },
       'trigger-player': { busyActive: 'high' }, 'winsen-gas': { model: 'ze08-ch2o' }, 'audio-amp': { chip: 'pam8403' }, ad9833: { mclkHz: 25e6 },
       'serial-hmi': { pages: [{ name: 'p0', components: [{ name: 't0', attrs: { txt: '' } }] }] },

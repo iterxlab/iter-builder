@@ -67,6 +67,8 @@ export const triggerPlayer = {
       return key ? IO.indexOf(key) + 1 : 0;
     };
     const clock = trackClock(io, { trackMs: () => card.trackMs, busy: busyLevels(io.params.busyActive), onEnd: ended });
+    // 初次装配时已供电，不会先调用 power(true)。九路板的 PLAY 停止时输出 0 V。
+    if (fixed) clock.idle();
     function ended(track) {
       finished++; io.emit('finished', { track });
       /* 按住期间循环（两种模式都是），否则播完即停 */

@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 公开 simDevices、实际设备世界、UART_DESCRIPTORS、电路刺激与引擎时钟合同，显式提供必填的开关执行器与三类内联描述符（i2c/spi/uart-sensor）配置。
+ * [INPUT]: 公开 simDevices、实际设备世界、UART_DESCRIPTORS、电路刺激与引擎时钟合同，显式提供开关执行器、默认八键播放器接线与三类内联描述符（i2c/spi/uart-sensor）配置。
  * [OUTPUT]: 设备描述的序列化（含按参数覆盖多组型号的 chipsBy；描述文件设备按 address 分时键是允许地址）、实时/计划刺激的一致性及动态描述的离线回归。
  * [POS]: test/sim；不依赖固件工具链。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as builder from '../../src/index.mjs';
-import { DEVICE_TYPES } from '../../src/sim/devices/index.mjs';
+import { DEVICE_TYPES, deviceSetParams } from '../../src/sim/devices/index.mjs';
 import { UART_DESCRIPTORS } from '../../src/sim/devices/uart/described/index.mjs';
 import { BleController } from '../../src/sim/esp/ble-controller.mjs';
 import { SoftApPeer } from '../../src/sim/esp/softap-peer.mjs';
@@ -21,7 +21,10 @@ const describe = (type, options) => simDevices(options).find((d) => d.type === t
 const wire = (type, pins) => ({ id: 'sensor', type, pins });
 const set = (args) => ({ device: 'sensor', action: 'set', ...args });
 /* 必填参数（没有缺省、由宿主按实物给出）的设备，测试给一个合法值 */
-const REQUIRED = { 'low-side-switch': { gatePull: 'down', freewheel: 'diode' }, 'trigger-player': { busyActive: 'high' }, 'winsen-gas': { model: 'ze08-ch2o' }, 'audio-amp': { chip: 'pam8403' }, ad9833: { mclkHz: 25e6 }, mcp2515: { oscillatorHz: 8e6 }, 'wifi-client': { ssid: 'phone-ap' } };
+const REQUIRED = {
+  'ascii-probe': { model: 'sht30', baud: 9600 }, 'i80': { controller: 'ili9341' },
+  'sh1107': { address: 0x3c }, 'serial-contact-bank': { channels: 4 },
+  'power-timer-relay': { model: 'yl21' }, 'low-side-switch': { gatePull: 'down', freewheel: 'diode' }, 'trigger-player': { busyActive: 'high' }, 'winsen-gas': { model: 'ze08-ch2o' }, 'audio-amp': { chip: 'pam8403' }, ad9833: { mclkHz: 25e6 }, mcp2515: { oscillatorHz: 8e6 }, 'wifi-client': { ssid: 'phone-ap' } };
 
 test('the public pin directory describes every real pin state and identifies precise timing evidence', () => {
   assert.equal(typeof builder.simPinObservations, 'function');
@@ -221,11 +224,23 @@ test('each registered static set action exports typed arguments accepted by the 
       args[p.name] = p.default ?? p.min ?? (p.type === 'boolean' ? false : p.values?.[0]);
     }
     if (d.type === 'ds1307') args.time = '2026-11-12T23:59:50';
+    if (d.type === 'serial-contact-bank') args.frame = 'A00101A2';
+    if (d.type === 'power-timer-relay') args.delayMs = 500;
     const device = { ...wire(d.type, Object.fromEntries(d.pins.map((pin) => [pin, pin]))), ...REQUIRED[d.type] };
     if (d.type === 'i2c-regs') device.address = 0x30;
     Object.assign(device, UART_CONFIGS[d.type]);
-    const circuit = await loadCircuit({ devices: [device], stimuli: [set(args)] });
-    assert.deepEqual(circuit.stimuli[0].args, set(args), d.type);
+    // 对每个实际机型验证允许的输入，并核对合并后覆盖目录里的全部控件。
+    const variants = d.type === 'ascii-probe' ? ['sht30', 'tcs230', 'max31865'] : [device.model];
+    const seen = new Set();
+    for (const model of variants) {
+      const selected = model === undefined ? device : { ...device, model };
+      const controls = deviceSetParams(DEVICE_TYPES.get(d.type), selected);
+      const values = Object.fromEntries(Object.entries(args).filter(([key]) => key in controls));
+      for (const name of Object.keys(values)) seen.add(name);
+      const circuit = await loadCircuit({ devices: [selected], stimuli: [set(values)] });
+      assert.deepEqual(circuit.stimuli[0].args, set(values), d.type);
+    }
+    assert.deepEqual(seen, new Set(Object.keys(args)), d.type);
   }
 });
 
@@ -264,6 +279,8 @@ test('observable metadata describes real device states in the wired world', asyn
         : rawD;
     const required = d.variants?.pins[configs[d.type]?.[d.variants.by] ?? d.params[d.variants.by].default]?.channels;
     const pins = [...d.pins, ...(required ? Object.values(required).flat() : []), ...(d.type === 'keypad' ? ['r1'] : []),
+      /* 默认八键板必接 io0。仅九路固定曲目允许任接一路。 */
+      ...(d.type === 'trigger-player' ? ['io0'] : []),
       /* dc-motor 两端都是可选针（一端可以 tied 在电源轨上），但至少要接一端；这里两端都接 */
       ...(d.type === 'dc-motor' ? ['m1', 'm2'] : [])];
     const device = { ...wire(d.type, Object.fromEntries(pins.map((pin) => [pin, pin]))), ...configs[d.type] };
