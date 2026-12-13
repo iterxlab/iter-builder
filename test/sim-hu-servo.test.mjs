@@ -18,7 +18,7 @@ async function fixture(params = {}) {
   });
   port.powered = true;
   const events = [];
-  const circuit = await loadCircuit({ devices: [{ id:'M1', type:'hu-servo', pins:{signal:'D9'}, params }] });
+  const circuit = await loadCircuit({ devices: [{ id:'M1', type:'hu-servo', pins:{signal:'D9'}, ...params }] });
   const world = createWorld({ circuit, port, onEvent: e => events.push(e) });
   const advance = us => {
     const end = now + us;

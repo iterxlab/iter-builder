@@ -11,7 +11,7 @@
  *          MCU 发字节时自动打开驱动器送上总线（不产生 DE 悬空 unmodeled，接收器关闭不产生回显），空闲时自动切回接收态监听总线；发送期间对端同时发字节照常记 collision。
  *        - 总线上另一方（场景的 send 动作、modbus 从站）发字节时驱动器使能：两个驱动器争用总线，手册只说限流与热关断，接收到的内容不确定——记 collision、计 unmodeled，这个字节不交给 RO。
  *        - 数据率上限：MAX485/MAX485ESA 2.5 Mbps、MAX3485/MAX3485E 10 Mbps（Maxim）、SP3485/SP3485E/SP485E 10 Mbps（MaxLinear）、TP8485E 250 kbps（3PEAK）；baud 超出时信号完整性不建模，计 unmodeled。
- *        - modbus 参数声明场景里的一台 Modbus RTU 从站（./modbus），它听总线上 MCU 与场景发的字节、经同一条总线应答。
+ *        - modbus 参数声明场景里的一台 Modbus RTU 从站（./modbus）。线圈模式另发布 relayMask，未声明继电器时为 null。
  *        RS-232（MAX232：TI 数据手册 operates up to 120 kbit/s；MAX3232/MAX3232E：Maxim/TI 保证 120 kbps；SP3232E/SP3232/SP3232EEN：MaxLinear 最低 120 kbps 满载）：
  *        电平转换不改逻辑内容（两次反相），与 uart-peer 同一套收发与 send 编码；baud 高于手册保证的速率时计 unmodeled。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -43,6 +43,7 @@ const OUTPUTS = publishes('rs485', {
   receiver: ['boolean', 'Receiver enabled (RE low) right now; null when RE is floating.'],
   busBytes: ['number', 'Bytes that went onto the bus from any side (MCU, scene, Modbus slave).'],
   collisions: ['number', 'Bytes another side sent while this driver was enabled (bus contention).'],
+  relayMask: ['number', 'Energized Modbus relay coils, bit 0 is the first channel; null for non-relay buses.'],
 });
 
 const sendProblem = (args) => (Buffer.isBuffer(peerBytes(args)) ? null : peerBytes(args));
@@ -166,7 +167,8 @@ export const rs485 = {
       for (let i = 0; i < n; i++) seqQueue.push({ from, byte: bytes[i], due: start + i * charUs });
       if (!seqTimer) seqTimer = later(seqQueue[seqHead].due - now, pumpSeq);
     };
-    const slave = io.params.modbus ? createModbusSlave({ config: io.params.modbus, send: (bytes) => sendSequence('modbus', bytes), after: later, charUs: () => charUs, baud: () => baud, emit: io.emit }) : null;
+    const slave = io.params.modbus ? createModbusSlave({ config: io.params.modbus, send: (bytes) => sendSequence('modbus', bytes), after: later, charUs: () => charUs, baud: () => baud, emit: io.emit, mark: io.mark }) : null;
+    const mask = () => slave?.relayMask ?? null;
 
     /* MCU 发来的一个字节：它在线上从起始位（世界层给出的 startUs；给不出的引擎按到达 = 停止位结束倒推一个字符时间）开始 */
     function fromMcu(b, given) {
@@ -193,6 +195,7 @@ export const rs485 = {
     }
 
     let hasPub = false; let lastPubDrv = undefined; let lastPubRcv = undefined; let lastPubBytes = -1; let lastPubColl = -1;
+    let lastMask = null;
     const readDir = () => {
       if (autoDirection) {
         const autoDriving = Boolean(ro.hostSending?.());
@@ -217,7 +220,7 @@ export const rs485 = {
         receiver: dir.receiver,
         busBytes, sent, dropped, truncated, blocked, delivered, echoed, collisions, collisionsAt: collOut, unmodeled,
         bus: busOut,
-        modbus: slave ? slave.state() : null,
+        modbus: slave ? slave.state() : null, relayMask: mask(),
       };
     };
     return {
@@ -232,9 +235,11 @@ export const rs485 = {
           driver = de === null ? null : de === 1;
           receiver = re === null ? null : re === 0;
         }
-        if (hasPub && driver === lastPubDrv && receiver === lastPubRcv && busBytes === lastPubBytes && collisions === lastPubColl) return null;
+        const relayMask = mask();
+        if (hasPub && driver === lastPubDrv && receiver === lastPubRcv && busBytes === lastPubBytes && collisions === lastPubColl && relayMask === lastMask) return null;
+        lastMask = relayMask;
         hasPub = true; lastPubDrv = driver; lastPubRcv = receiver; lastPubBytes = busBytes; lastPubColl = collisions;
-        return { kind: 'rs485', data: { driver, receiver, busBytes, collisions } };
+        return { kind: 'rs485', data: { driver, receiver, busBytes, collisions, relayMask } };
       },
       power: (on) => { if (!on) { for (const cancel of [...timers]) cancel(); seqQueue.length = 0; seqHead = 0; seqTimer = null; slave?.cancel(); otherBusyUntil = -Infinity; queueEnd = -Infinity; } },
       actions: {

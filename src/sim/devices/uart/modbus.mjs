@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 无依赖（总线一侧的设备把收到的字节与写字节的函数交进来）。
+ * [INPUT]: 总线接收字节、应答与静默时钟，以及 relay-modbus 的独立线圈协议。
  * [OUTPUT]: 对外提供 crc16Modbus(bytes)、modbusParam（rs485 的 modbus 参数规格）、createModbusSlave({config, send, after, charUs, baud, emit}) → {byte(b), state(), cancel()}。
- * [POS]: sim/devices/uart 的 Modbus RTU 从站（场景里的总线对端），只做 03 读保持寄存器、04 读输入寄存器、06 写单个寄存器、16（0x10）写多个寄存器。
+ * [POS]: sim/devices/uart 的 Modbus RTU 从站。常规寄存器模式只做 03、04、06、16，显式选择 relay 后由线圈模式接管。
  *        依据 MODBUS Application Protocol Specification V1.1b3（下称 AP）与 MODBUS over Serial Line Specification V1.02（下称 SL）：
  *        - 帧：地址 1 字节 + 功能码 + 数据 + CRC-16（多项式 0xA001 反射、初值 0xFFFF、低字节在前，SL §2.5.1.2 / 附录 B）；
  *          帧以至少 3.5 个字符时间的静默分隔，波特率高于 19200 时取固定 1.750 ms（SL §2.5.1.1）——从站在静默满 t3.5 时认定请求结束。
@@ -12,6 +12,8 @@
  *        寄存器表是电路数据：holding / input 是 {地址: 0..65535}，只有声明了的地址存在。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+
+import { createRelay, validRelay } from './relay-modbus.mjs';
 
 const CRC16_MODBUS_TABLE = new Uint16Array(256);
 for (let i = 0; i < 256; i++) {
@@ -32,13 +34,15 @@ export function crc16Modbus(bytes, start = 0, end = bytes.length) {
 const regTable = (v) => v === undefined || (v && typeof v === 'object' && !Array.isArray(v) && Object.entries(v).every(([k, x]) => /^\d+$/.test(k) && Number(k) <= 0xffff && Number.isInteger(x) && x >= 0 && x <= 0xffff));
 export const modbusParam = {
   default: null, required: false, parse: (v) => v,
-  check: (v) => v === null || (v && Number.isInteger(v.address) && v.address >= 1 && v.address <= 247 && regTable(v.holding) && regTable(v.input)),
-  hint: 'null, or a Modbus RTU slave on the bus: {address: 1..247, holding?: {register: 0..65535}, input?: {register: 0..65535}}',
+  check: (v) => v === null || (v && (v.relay !== undefined ? validRelay(v) :
+    Number.isInteger(v.address) && v.address >= 1 && v.address <= 247 && regTable(v.holding) && regTable(v.input))),
+  hint: 'null, {address: 1..247, holding?: {register: 0..65535}, input?: {register: 0..65535}}, or {address: 1..255, relay: {profile: dam (1/2 channels) or rtu (4/8 channels), channels}}',
 };
 
 const FN = { READ_HOLDING: 0x03, READ_INPUT: 0x04, WRITE_SINGLE: 0x06, WRITE_MULTIPLE: 0x10 };
 
-export function createModbusSlave({ config, send, after, charUs, baud, emit }) {
+export function createModbusSlave({ config, send, after, charUs, baud, emit, mark = () => {} }) {
+  const relay = config.relay && createRelay(config.relay, after, mark);
   const holding = new Map(Object.entries(config.holding ?? {}).map(([k, v]) => [Number(k), v]));
   const input = new Map(Object.entries(config.input ?? {}).map(([k, v]) => [Number(k), v]));
   const holdingKeys = [...holding.keys()].sort((a, b) => a - b);
@@ -69,6 +73,7 @@ export function createModbusSlave({ config, send, after, charUs, baud, emit }) {
     const u16 = (i) => (f[i] << 8) | f[i + 1];
     const record = { address: addr, function: fn };
     requests.push(record); emit('modbus', { ...record });
+    if (relay) return relay.handle(f, reply, exception);
     if (fn === FN.READ_HOLDING || fn === FN.READ_INPUT) {
       if (broadcast) return;
       const start = u16(2); const n = u16(4); const table = fn === FN.READ_HOLDING ? holding : input;
@@ -116,7 +121,8 @@ export function createModbusSlave({ config, send, after, charUs, baud, emit }) {
       cancelGap?.();
       cancelGap = after(t35(), onGap);
     },
-    cancel() { cancelGap?.(); cancelGap = null; frame = []; },
+    cancel() { cancelGap?.(); cancelGap = null; frame = []; relay?.cancel(); },
+    get relayMask() { return relay?.mask ?? null; },
     state() {
       const hObj = {};
       for (let i = 0; i < holdingKeys.length; i++) { const k = holdingKeys[i]; hObj[k] = holding.get(k); }
