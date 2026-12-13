@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ../define 的 int。
- * [OUTPUT]: 对外提供 hc595（74HC595 / 74HCT595 8 位串入并出移位寄存器，带输出锁存）设备定义。
+ * [OUTPUT]: 对外提供 hc595（74HC595 / 74HCT595 移位与输出锁存），可接首片并行 Q0..7 和最末串行 Q7S。
  * [POS]: sim/devices/output 的移位输出；依据 Nexperia 74HC595/74HCT595 产品数据手册（功能描述与功能表）和 TI SN74HC595 数据手册（SCLS041）实现。
  *        引脚按 Nexperia 命名，括号内是 TI 名：SHCP（SRCLK）上升沿把 DS（SER）移入第 0 级、各级后移一位，第 7 级即 Q7S（QH'）串行输出；
  *        STCP（RCLK）上升沿把移位寄存器整体送入存储寄存器，即 Q0..Q7（QA..QH）；MR（SRCLR）低电平异步清零移位寄存器，不动存储寄存器；
@@ -14,11 +14,12 @@
 import { int, observe } from '../define.mjs';
 
 const STAGES = 8;
+const PARALLEL = Array.from({ length: STAGES }, (_, i) => 'q' + i);
 const zeros = (n) => new Array(n).fill(0);
 const bitsOf = (byte, enabled) => Array.from({ length: STAGES }, (_, n) => (enabled ? (byte >> n) & 1 : null));
 
 export const hc595 = {
-  type: '74hc595', needs: ['gpio-out'], pins: ['ds', 'shcp', 'stcp'], optionalPins: ['oe', 'mr', 'q7s'],
+  type: '74hc595', needs: ['gpio-out'], pins: ['ds', 'shcp', 'stcp'], optionalPins: ['oe', 'mr', 'q7s', ...PARALLEL],
   observations: observe({boolean: 'enabled', number: 'q7s clocks latches', array: 'latched outputs shift'}),
   params: { count: int(1, 32, 1) },
   create(io) {
@@ -38,6 +39,12 @@ export const hc595 = {
     const mrAsserted = () => (hasMr ? io.level('mr') === 0 : false);
     const serialOut = () => (shift[count - 1] >> (STAGES - 1)) & 1;
     const driveSerial = () => { if (hasQ7s) io.drive('q7s', on ? serialOut() : null); };
+    // count > 1 时，q0..q7 只指直接接 DS 的首片，级联末端仍使用 q7s。
+    const connected = PARALLEL.map((pin, bit) => ({ pin, bit })).filter(({ pin }) => io.has(pin));
+    const driveParallel = (us) => {
+      const en = enabled();
+      for (const { pin, bit } of connected) io.drive(pin, en ? (storage[0] >> bit) & 1 : null, us);
+    };
 
     /* DS 记下同一时刻变化前的电平：时钟沿采样的是沿之前已建立的数据 */
     const trackDs = () => { const level = io.level('ds'); ds = { now: level, before: level, at: null }; };
@@ -63,6 +70,7 @@ export const hc595 = {
     const latch = (us) => {
       storage.set(exact && us === shiftedAt ? before : shift);
       latches++;
+      driveParallel(us);
       io.mark();
     };
     const clear = () => { shift.fill(0); driveSerial(); };
@@ -76,8 +84,9 @@ export const hc595 = {
     };
     const resync = [rising('stcp', latch), rising('shcp', clock)];
     if (hasMr) io.onPin('mr', (level) => { if (level === 0) clear(); });
-    if (hasOe) io.onPin('oe', () => io.mark());
+    if (hasOe) io.onPin('oe', (_level, us) => { driveParallel(us); io.mark(); });
     driveSerial();
+    driveParallel(io.nowUs());
 
     const state = () => {
       const en = enabled();
@@ -111,6 +120,7 @@ export const hc595 = {
         for (const sync of resync) sync();
         trackDs();
         driveSerial();
+        driveParallel(io.nowUs());
         io.mark();
       },
     };

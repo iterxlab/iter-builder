@@ -3,7 +3,7 @@
  * [OUTPUT]: 对外提供 hBridge（h-bridge 设备定义，chips 是全部变体覆盖的芯片型号，variants 列出每个变体的接线与型号）与 H_BRIDGE_CHIPS（芯片数据表）。
  * [POS]: sim/devices/output 的电机驱动；芯片差异全部是数据：引脚名、内部下拉、未接引脚的接法、真值表。真值表依据
  *        Toshiba TB6612FNG、ST L298、TI DRV8833/DRV8837/L293D、Allegro A4950、Infineon BTS7960（IBT-2 半桥对）、RZ TA6586、HGSEMI/UMW L9110S
- *        公开数据手册；l298p-dir-pwm 是 L298 加板上反相器的 DIR/PWM 叠插板接法。每路输出由输入电平查表得到
+ *        公开数据手册；l298p-dir-pwm 和 l293dd-dir-pwm 是双通道芯片加板上反相器的 DIR/PWM 接法。每路输出由输入电平查表得到
  *        forward（OUT1 高 OUT2 低）/ reverse / brake（两端接同一电源轨，短路制动）/ coast（高阻），占空比与频率由“驱动态”的边沿计量得出，
  *        因此 EN 上的 PWM、TB6612 的 PWM 脚、DRV8833 的 IN1 PWM（快衰减）与 IN2 PWM（慢衰减）都用同一套计算。
  *        输出脚可选接：按同一真值表逐边沿驱动逻辑电平，forward = (1, 0)、reverse = (0, 1)、brake = 两端在同一轨、coast = 高阻；
@@ -28,6 +28,20 @@ const COAST_WHEN_BOTH_LOW = [
   { in1: 1, in2: 0, out: 'forward' },
   { in1: 1, in2: 1, out: 'brake' },
 ];
+
+// 方向控制板的反相器给两只桥臂互补信号，PWM 接使能脚。
+// L298P (HW-172) 与 L293DD (NodeMCU) 仅共用这套逻辑，不共享芯片或供电数据。
+const directionEnable = (chip) => ({
+  chips: [chip],
+  channels: { a: { dir: 'dira', pwm: 'pwma' }, b: { dir: 'dirb', pwm: 'pwmb' } },
+  outputs: { a: ['out1', 'out2'], b: ['out3', 'out4'] },
+  optional: {}, pulldown: false,
+  table: [
+    { pwm: 0, out: 'coast' },
+    { pwm: 1, dir: 1, out: 'forward' },
+    { pwm: 1, dir: 0, out: 'reverse' },
+  ],
+});
 
 export const H_BRIDGE_CHIPS = {
   /* TB6612FNG：IN1/IN2/PWM + STBY；PWM 低电平时短路制动；STBY 低为待机（输出关断）；输入有 200 kΩ 下拉。STBY 不接视为接 VCC */
@@ -159,20 +173,8 @@ export const H_BRIDGE_CHIPS = {
       { en1: 0, en2: 0, out: 'coast' },
     ],
   },
-  /* L298P DIR/PWM shield (HW-172 class: per channel only DIR and PWM reach the MCU). With a single direction pin the board has to feed the
-     L298's second input from an inverter (input 1 = DIR, input 2 = NOT DIR) and PWM drives the L298 enable, so the L298 table gives:
-     PWM low -> coast (Ven=L free running); PWM high -> DIR high forward, DIR low reverse. Such a board cannot brake. */
-  'l298p-dir-pwm': {
-    chips: ['L298P'],
-    channels: { a: { dir: 'dira', pwm: 'pwma' }, b: { dir: 'dirb', pwm: 'pwmb' } },
-    outputs: { a: ['out1', 'out2'], b: ['out3', 'out4'] },
-    optional: {}, pulldown: false,
-    table: [
-      { pwm: 0, out: 'coast' },
-      { pwm: 1, dir: 1, out: 'forward' },
-      { pwm: 1, dir: 0, out: 'reverse' },
-    ],
-  },
+  'l298p-dir-pwm': directionEnable('L298P'),
+  'l293dd-dir-pwm': directionEnable('L293DD'),
 };
 
 const ALL_PINS = [...new Set(Object.values(H_BRIDGE_CHIPS).flatMap((c) => [...Object.values(c.channels).flatMap(Object.values), ...(c.enable ? [c.enable] : []), ...Object.values(c.outputs).flat()]))];

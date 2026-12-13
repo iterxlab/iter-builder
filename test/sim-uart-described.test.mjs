@@ -3,7 +3,7 @@
  *          devices/uart/transceiver、devices/uart/described-engine 与 devices/uart/described 的全部导出。
  * [OUTPUT]: Phase 2A 离线回归：
  *           - RS-485 autoDirection（自动流控收发/无回显/无 DE 悬空 unmodeled/Modbus 往返/总线争用 collision/与 DE/RE 或 tied 冲突拒建）与 autoDirection:false 默认合同保持、芯片别名扩充与 TP8485E 250 kbps 速率上限；
- *           - uart-described 引擎原语（4 种校验和、10 种物理量编解码含 scale/offset/clamp、描述符编译校验）与 define.mjs 目录/观测/发布合同；
+ *           - uart-described 引擎编解码与校验、Modbus 两字有符号值、描述符编译与 define.mjs 目录/观测/发布合同；
  *           - uart-sensor 内联 JSON 描述符（自定义魔数帧头、xor8、负温度 i16be + f32be 问答与周期上报、set 注入与越界拒建、兼容 I2C 描述符透传）；
  *           - 4 款内置声明式串口模型（modbus-meter、ndir-gas、mmwave-radar、dy-player）全芯片变体真实串口字节级收发、校验与状态输出验证。
  * [POS]: test/ 下的 Phase 2A 串口外设与收发器离线测试，无需固件工具链，npm test 必跑。
@@ -282,6 +282,29 @@ const CUSTOM_UART_DESCRIPTOR = {
     },
   },
 };
+
+test('i32be preserves bipolar high-word-first measurements and partial Modbus reads', async () => {
+  const field = { type: 'i32be', scale: 1000 };
+  for (const word of [-2147483648, -33539, 0, 33577, 2147483647]) {
+    const bytes = Buffer.alloc(4);
+    bytes.writeInt32BE(word);
+    assert.deepEqual(encodeField(word / 1000, field), [...bytes]);
+    assert.equal(decodeField([99, ...bytes], 1, field), word / 1000);
+  }
+  assert.equal(decodeField([255, 255, 255, 255], 0, { type: 'u32be' }), 0xffffffff);
+  assert.deepEqual(encodeField(-2147483649, { type: 'i32be' }), [128, 0, 0, 0]);
+  const descriptor = {
+    type: 'bipolar-meter', baud: 9600,
+    quantities: { current: { min: -70, max: 70, default: -33.539, unit: 'mA' } },
+    modbus: { functions: [3], holding: [{ addr: 0, quantity: 'current', ...field }] },
+  };
+  const h = await uartWorld([{ id: 'meter', type: 'uart-sensor', pins: { tx: 'TX', rx: 'RX' }, descriptor }]);
+  for (const [start, count, data] of [[0, 2, [255, 255, 124, 253]], [0, 1, [255, 255]], [1, 1, [124, 253]]]) {
+    h.send(withModbusCrc([1, 3, 0, start, 0, count]));
+    h.advance(50 * MS);
+    assert.deepEqual(h.take(), withModbusCrc([1, 3, data.length, ...data]));
+  }
+});
 
 test('uart-sensor inline descriptor: query/reply, periodic reporting, set injection, validation & foreign I2C safety', async () => {
   /* 传 I2C 描述符给 uartSensor.setParams/observations 不崩溃 */

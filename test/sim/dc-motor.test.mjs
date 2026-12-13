@@ -3,7 +3,7 @@
  * [OUTPUT]: 直流电机一阶近似与 H 桥输出脚的离线回归：直接接两只脚时的一阶上升（t=τ 时 63.2%）、反转、制动与滑行衰减、圈数积分、
  *           供电电压比例、断电停转；H 桥按真值表驱动输出脚（正/反/高低轨制动/高阻），覆盖 L293D 的每对使能、TA6586 与两家 L9110S，
  *           TB6612 PWM 经虚拟网驱动电机得到按占空比的稳态转速；DRV8837/A4950 全部输入行、nSLEEP 下拉与 tied 参数、IBT-2 半桥各自使能、L298P DIR/PWM、chipsBy 目录。
- * [POS]: test/sim 的电机执行端证据，npm test 必跑。
+ * [POS]: test/sim 的电机执行端证据。含串行锁存至 L293D 与板载反相器至 L293DD 的真实虚拟网联动。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import assert from 'node:assert/strict';
@@ -259,14 +259,74 @@ test('h-bridge l298p-dir-pwm: PWM low coasts, PWM high runs in the DIR direction
   assert.deepEqual(b.state('drv').a, { direction: 'forward', dutyPct: 25, frequencyHz: 500 });
 });
 
+test('L293DD DIR/PWM: enable controls independent complementary outputs', async () => {
+  const b = await world([
+    { id: 'shield', type: 'h-bridge', chip: 'l293dd-dir-pwm', pins: {
+      dira: 'D3', dirb: 'D4', pwma: 'D1', pwmb: 'D2',
+      out1: 'net:a1', out2: 'net:a2', out3: 'net:b1', out4: 'net:b2',
+    } },
+    motor({ pins: { m1: 'net:a1', m2: 'net:a2' } }),
+    motor({ id: 'n', pins: { m1: 'net:b1', m2: 'net:b2' } }),
+  ]);
+  b.set('D3', 1); b.set('D4', 0);
+  b.set('D1', 1); b.set('D2', 1); b.advance(500_000);
+  assert.ok(b.state('m').rpm > 0 && b.state('n').rpm < 0);
+  b.set('D1', 0); b.set('D4', 1);
+  assert.equal(b.state('m').drive, 'coast');
+  assert.equal(b.state('n').drive, 'forward');
+});
+
+test('74HC595 Q0..7 follow latch and OE, leaving shift, MR and Q7S independent', async () => {
+  const parallel = Array.from({ length: 8 }, (_, i) => ['q' + i, 'net:q' + i]);
+  const b = await world([
+    { id: 'latch', type: '74hc595', pins: {
+      ds: 'D8', shcp: 'D4', stcp: 'D12', oe: 'D7', mr: 'D2', q7s: 'net:serial', ...Object.fromEntries(parallel),
+    } },
+    { id: 'bridge', type: 'h-bridge', chip: 'l293d', pins: {
+      '1a': 'net:q2', '2a': 'net:q3', '12en': 'D11', '1y': 'net:plus', '2y': 'net:minus',
+    } },
+    motor({ pins: { m1: 'net:plus', m2: 'net:minus' } }),
+  ]);
+  const read = () => parallel.map(([, pin]) => b.port.level(pin));
+  const rise = (pin) => {
+    b.set(pin, 0); b.advance(1); b.set(pin, 1); b.advance(1);
+  };
+  const shift = (data) => {
+    for (let bit = 7; bit >= 0; bit--) {
+      b.set('D8', (data >> bit) & 1); rise('D4');
+    }
+  };
+  b.set('D2', 1); b.set('D7', 0); b.set('D11', 1);
+  shift(0x27);
+  assert.deepEqual(read(), Array(8).fill(0));
+  rise('D12');
+  assert.deepEqual(read(), [1, 1, 1, 0, 0, 1, 0, 0]);
+  assert.equal(b.state('m').drive, 'forward');
+  shift(0xd8);
+  assert.equal(b.port.level('net:serial'), 1);
+  assert.equal(b.state('m').drive, 'forward');
+  rise('D12');
+  assert.equal(b.state('m').drive, 'reverse');
+  b.set('D2', 0);
+  assert.equal(b.port.level('net:serial'), 0);
+  assert.equal(b.state('m').drive, 'reverse');
+  b.set('D7', 1);
+  assert.deepEqual(read(), Array(8).fill(null));
+  b.set('D7', 0);
+  assert.deepEqual(read(), [0, 0, 0, 1, 1, 0, 1, 1]);
+  rise('D12');
+  assert.equal(b.state('m').drive, 'brake');
+});
+
 test('h-bridge directory maps each chip parameter value to the chips it covers (chipsBy), and lists their union', async () => {
   const d = simDevices().find(({ type }) => type === 'h-bridge');
   assert.equal(d.chipsBy.param, 'chip');
   assert.deepEqual(d.chipsBy.values, {
     tb6612fng: ['TB6612FNG'], l298n: ['L298N', 'L298P'], drv8833: ['DRV8833'], ta6586: ['TA6586'], l293d: ['L293D'],
     'l9110s-hgsemi': ['L9110S'], 'l9110s-umw': ['L9110S'], drv8837: ['DRV8837'], a4950: ['A4950'], btn7960: ['BTN7960', 'BTS7960'], 'l298p-dir-pwm': ['L298P'],
+    'l293dd-dir-pwm': ['L293DD'],
   });
-  assert.deepEqual(d.chips, ['TB6612FNG', 'L298N', 'L298P', 'DRV8833', 'TA6586', 'L293D', 'L9110S', 'DRV8837', 'A4950', 'BTN7960', 'BTS7960']);
+  assert.deepEqual(d.chips, ['TB6612FNG', 'L298N', 'L298P', 'DRV8833', 'TA6586', 'L293D', 'L9110S', 'DRV8837', 'A4950', 'BTN7960', 'BTS7960', 'L293DD']);
   assert.deepEqual(Object.keys(d.chipsBy.values), Object.keys(d.variants.pins), 'every variant declares its chips');
   assert.deepEqual(d.variants.pins.btn7960, { channels: { a: ['rpwm', 'lpwm', 'r_en', 'l_en'] }, outputs: { a: ['mplus', 'mminus'] }, optional: { r_en: 1, l_en: 1 } });
   assert.deepEqual(d.params.tied, { default: {}, hint: d.params.tied.hint });

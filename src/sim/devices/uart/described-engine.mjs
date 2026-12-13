@@ -7,7 +7,7 @@
  *        - 指令表与 Modbus 寄存器表：按前缀/命令码/匹配字节分发请求帧、解码参数、执行纯数据状态更新与范围检查、按 replyPort 安静规则回复响应帧；
  *          Modbus 模式支持 0x03 读保持寄存器 / 0x04 读输入寄存器 / 0x06 写单寄存器、异常码 01/02/03 与自定义功能码；
  *        - 周期上报：按上电绝对网格定时发出编码帧，可受状态条件门控（active / qa 模式切换）；
- *        - 多物理量编解码：u8 / u16be / u16le / i16be / i16le / u24le / i24le / u32be / u32le / u32cdab / f32be / f32le，支持 scale / offset / clamp；
+ *        - 多物理量编解码：u8 / u16be / u16le / i16be / i16le / u24le / i24le / u32be / i32be / u32le / u32cdab / f32be / f32le，支持 scale / offset / clamp；
  *        - 芯片/型号差异全部在描述数据里（models + chipsBy），引擎本身无任何芯片分支。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -31,6 +31,7 @@ export const FIELD_TYPES = Object.freeze({
   u24le: { bytes: 3, min: 0, max: 0xffffff, float: false },
   i24le: { bytes: 3, min: -0x800000, max: 0x7fffff, float: false },
   u32be: { bytes: 4, min: 0, max: 0xffffffff, float: false },
+  i32be: { bytes: 4, min: -0x80000000, max: 0x7fffffff, float: false },
   u32le: { bytes: 4, min: 0, max: 0xffffffff, float: false },
   u32cdab: { bytes: 4, min: 0, max: 0xffffffff, float: false },
   f32be: { bytes: 4, min: -Infinity, max: Infinity, float: true },
@@ -120,6 +121,7 @@ function encodeFieldInto(out, value, spec) {
       out.push(u & 0xff, (u >> 8) & 0xff, (u >> 16) & 0xff);
       return;
     }
+    case 'i32be':
     case 'u32be': {
       const u = v >>> 0;
       out.push((u >>> 24) & 0xff, (u >>> 16) & 0xff, (u >>> 8) & 0xff, u & 0xff);
@@ -182,8 +184,10 @@ export function decodeField(bytes, offset, spec) {
       raw = u & 0x800000 ? u - 0x1000000 : u;
       break;
     }
+    case 'i32be':
     case 'u32be':
-      raw = ((b0 << 24) | (((bytes[offset + 1] ?? 0) & 0xff) << 16) | (((bytes[offset + 2] ?? 0) & 0xff) << 8) | ((bytes[offset + 3] ?? 0) & 0xff)) >>> 0;
+      raw = (b0 << 24) | (((bytes[offset + 1] ?? 0) & 0xff) << 16) | (((bytes[offset + 2] ?? 0) & 0xff) << 8) | ((bytes[offset + 3] ?? 0) & 0xff);
+      if (type === 'u32be') raw >>>= 0;
       break;
     case 'u32le':
       raw = (b0 | (((bytes[offset + 1] ?? 0) & 0xff) << 8) | (((bytes[offset + 2] ?? 0) & 0xff) << 16) | (((bytes[offset + 3] ?? 0) & 0xff) << 24)) >>> 0;
@@ -364,7 +368,7 @@ function validateModbusRegisters(list, where, problems) {
     if (!isObject(r) || !isIntRange(r.addr, 0, 0xffff)) { problems.push(`${w}.addr must be 0..65535`); continue; }
     const type = r.type ?? 'u16be';
     if (!(type in FIELD_TYPES) || ![2, 4].includes(FIELD_TYPES[type].bytes)) {
-      problems.push(`${w}.type "${type}" must be a 16-bit or 32-bit type (u16be, u16le, i16be, i16le, u32be, u32le, u32cdab, f32be, f32le)`);
+      problems.push(`${w}.type "${type}" must be a 16-bit or 32-bit type (u16be, u16le, i16be, i16le, u32be, i32be, u32le, u32cdab, f32be, f32le)`);
       continue;
     }
     const field = validateFieldSpec({ ...r, type }, w, problems);
