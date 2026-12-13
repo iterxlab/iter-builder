@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 设备模型、实际crypto哈希计数与手动设备时钟夹具；无固件/工具链。
+ * [INPUT]: DCS 设备实例、实际 crypto 哈希计数与手动时钟。并口复用的工厂不属于设备实例。
  * [OUTPUT]: DCS/SSD1680未变帧编码预算、快照隔离、复位与I2S混合FIFO回归。
  * [POS]: test/sim 的设备模型性能行为证据。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
-import * as dcs from '../../src/sim/devices/display/dcs.mjs';
+import * as display from '../../src/sim/devices/display/dcs.mjs';
 import { ssd1680 } from '../../src/sim/devices/display/ssd1680.mjs';
 import { i2sMic } from '../../src/sim/devices/audio/i2s.mjs';
 import { deviceIo } from './fixtures/device-io.mjs';
@@ -20,6 +20,9 @@ function countHashes(run) {
 }
 
 test('all DCS controllers reuse unchanged pixels, preserve independent frames and invalidate actual writes', () => {
+  const { dcsDevice, ...dcs } = display;
+  assert.equal(typeof dcsDevice, 'function');
+  assert.ok(Object.keys(dcs).length >= 7);
   for (const definition of Object.values(dcs)) countHashes((hashes) => {
     const b = deviceIo(definition, { width: 2, height: 2, mount: 'normal' });
     const first = b.device.state().frame;

@@ -3,6 +3,18 @@
 本文写给把 `@iterx/builder` 当库用的宿主（IterxAI 桌面端、agent、IDE 插件）。CLI 的用法见 README。
 字段名与取值是稳定合同；新增字段只增不改。所有函数都在包入口 `import … from '@iterx/builder'`。
 
+## 目录外设的行为范围
+
+宿主按选款和接线决定是否实例化。输入和可观察量以 `simDevices()` 为准。
+同一个输出名要保留原义。延时继电器的倒计时状态为 `delayPending`，事件的 `timing` 仍表示时钟模式。
+
+- `hu-servo` 接收单线位置指令并回读。普通 PWM 不会驱动它。`servo-tester` 从已知周期产生脉冲。
+- `manual-dc-driver` 和 `manual-dc-reverser` 驱动直流电机模型。参考转速不提供实物校准。
+- `contact-relay`、`limit-relay`、`key-latch-relay`、`power-timer-relay` 和 `serial-contact-bank` 输出逻辑触点状态。串行命令从解码后起算。
+- `i80`、`sh1107`、`sh1107-spi` 发布帧。`tm1638`、`hc164-display`、`parallel-segment` 按各自总线和接线输出段码。
+- `ascii-probe` 和 `ydlidar` 返回选定协议的数据。`rs485` 的 `module-logic` 只表示已核方向的模块，不声明芯片型号或额定速率。
+- `panel-voltmeter` 读取已知电平或电源轨。`audio-line` 表示线路和静音控制。二者都不估算输出功率。
+
 ## 1. 宿主边界
 
 iterb 只出数据，不碰宿主进程：
