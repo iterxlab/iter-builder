@@ -1,6 +1,6 @@
 /**
- * [INPUT]: X2 开发手册 V1.1 §2、§4 和 X4PRO 开发手册 V1.0 §4–5 的字节序与校验规则。
- * [OUTPUT]: 单向测距帧、量程、断电与角度回绕的回归测试。
+ * [INPUT]: X2 V1.1 §2、§4、X4PRO V1.0 §4–5、T-mini Plus V1.0 §3.1 的报文定义。
+ * [OUTPUT]: 单向测距、命令触发、量程、断电与角度回绕的回归测试。
  * [POS]: 独立核对传给 UART 线路的原始字节，避免仅断言场景值。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -8,18 +8,20 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ydlidar } from '../src/sim/devices/uart/ydlidar.mjs';
 
-function fixture(model) {
+function fixture(model, txPin = model === 't-mini-plus') {
   const tx = [];
-  let baud;
+  let baud, input;
   const sensor = ydlidar.create({
-    params: { model, angle: 0, distance: 1000 },
-    uart(rate) {
+    params: { model, angle: 0, distance: 1000, intensity: 0 },
+    has: pin => pin === 'rx' || txPin,
+    uart(rate, onByte) {
       baud = rate;
+      input = onByte;
       return bytes => tx.push(...bytes);
     },
     mark() {},
   });
-  return { sensor, baud, receive: () => Buffer.from(tx.splice(0)).toString('hex') };
+  return { sensor, baud, write: (...bytes) => bytes.forEach(b => input(b)), receive: () => Buffer.from(tx.splice(0)).toString('hex') };
 }
 
 test('X2L reference injects two ranges directly into MCU RX, once prefixed on each power cycle', () => {
@@ -53,8 +55,34 @@ test('X4PRO has its own baud, wraps at 360 degrees and has no previous-turn CRC 
 test('the model-specific range is enforced at configuration and stimulus boundaries', () => {
   assert.ok(ydlidar.checkParams({ model: 'x2l', distance: 8001 }));
   assert.equal(ydlidar.checkParams({ model: 'x4pro', distance: 8001 }), null);
-  assert.equal(ydlidar.setParams.distance.maxBy.values.x2l, 8000);
-  assert.equal(ydlidar.setParams.distance.maxBy.values.x4pro, 10000);
-  assert.equal(ydlidar.setParams.distance.check(119), false);
+  assert.deepEqual(ydlidar.setParams.distance.rangeBy.values.x2l, { min: 120, max: 8000 });
+  assert.deepEqual(ydlidar.setParams.distance.rangeBy.values.x4pro, { min: 120, max: 10000 });
+  assert.deepEqual(ydlidar.setParams.distance.rangeBy.values['t-mini-plus'], { min: 50, max: 12000 });
   assert.equal(ydlidar.setParams.angle.check(360), false);
+});
+
+test('T-mini Plus waits for A5 60, reports intensity, stops, and discards partial commands at power loss', () => {
+  const { sensor, write, receive, baud } = fixture('t-mini-plus');
+  assert.equal(baud, 230400);
+  sensor.actions.set({ distance: 1000, intensity: 100 });
+  write(0x60);
+  assert.equal(receive(), '');
+  write(0xa5, 0x60);
+  assert.equal(receive(), 'a55a0500004081aa550002010081002a5764a00f64a00f');
+  sensor.actions.set({ distance: 50, intensity: 255 });
+  assert.equal(receive(), 'aa550002010081002a57ffc800ffc800');
+  write(0xa5, 0x65);
+  sensor.actions.set({ distance: 12000 });
+  assert.equal(receive(), '');
+  write(0xa5);
+  sensor.power(false); sensor.power(true);
+  write(0x60);
+  assert.equal(receive(), '');
+  write(0xa5, 0x60);
+  assert.equal(receive(), 'a55a0500004081aa550002010081002a57ff80bbff80bb');
+});
+
+test('only the bidirectional model accepts an MCU transmitter', () => {
+  assert.throws(() => fixture('t-mini-plus', false), { code: 'SIM_CIRCUIT_INVALID' });
+  assert.throws(() => fixture('x2l', true), { code: 'SIM_CIRCUIT_INVALID' });
 });

@@ -3,7 +3,7 @@
  * [OUTPUT]: 播放器与语音合成离线回归：jq-dy-player（0xAA 帧与 SM、上电缺省、查询应答、模式 00/01/02/07 的曲末行为、BUSY 高有效、越界与表外命令 unmodeled、坏 SM 不应答）；
  *           trigger-player（独立模式一脚一曲、按键模式松开后播完即停与按住循环、电平模式释放即停、组合模式按取反二进制选曲且中间组合不触发、卡上没有的曲目 unmodeled）；
  *           syn6288（XOR 帧、0x4A/0x41/0x45/0x4F 回传、GB2312 与 UNICODE 文本解码、控制标记、BUSY 高 = 忙、查询忙闲、暂停恢复、长度与校验错、帧内 8 ms 间隔）。
- * [POS]: test/sim 中无需工具链的播放器模型行为测试；依据见 src/sim/devices/audio/aa-player.mjs、trigger-player.mjs、syn6288.mjs 文件头。
+ * [POS]: test/sim 中无需工具链的播放器模型行为测试，覆盖九键板正负触发和第九首。依据见 src/sim/devices/audio/aa-player.mjs、trigger-player.mjs、syn6288.mjs 文件头。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import assert from 'node:assert/strict';
@@ -85,6 +85,32 @@ test('jq-dy-player: volume, selecting without playing, out-of-range and unmodell
 
 /* ---------------- trigger-player ---------------- */
 const trig = (params) => bench({ type: 'trigger-player', pins: { io0: 'I0', io1: 'I1', io2: 'I2', busy: 'BUSY' }, busyActive: 'high', tracks: 8, trackMs: 1000, ...params });
+
+test('trigger-player: fixed nine tracks use the wired S number and do not infer a pull or a BUSY line', async () => {
+  for (const [activeLevel, active] of [['high', 1], ['low', 0]]) {
+    const p = await trig({ select: 'fixed-nine', activeLevel, pins: { io2: 'S3', io8: 'S9' }, busyActive: 'none', tracks: 9 });
+    p.advance(60 * MS);
+    assert.equal(p.state().status, 'stopped');
+    p.pin('S9', active); p.advance(40 * MS);
+    assert.equal(p.state().track, 9);
+    p.advance(1100 * MS);
+    assert.equal(p.state().finished, 1);
+    assert.equal(p.state().status, 'playing');
+    p.pin('S3', active); p.advance(40 * MS);
+    assert.equal(p.state().track, 3);
+    p.pin('S3', 1 - active); p.advance(40 * MS);
+    assert.equal(p.state().track, 3);
+    assert.equal(p.state().status, 'playing');
+    p.advance(1100 * MS);
+    assert.equal(p.state().status, 'stopped');
+  }
+});
+
+test('trigger-player: old IO0 requirement and the eight-key limit stay in force', async () => {
+  await assert.rejects(trig({ pins: { io2: 'S3' } }), /io0/);
+  await assert.rejects(trig({ pins: { io0: 'I0', io8: 'S9' } }), /io8/);
+  await assert.rejects(trig({ select: 'fixed-nine', busyActive: 'none' }), /busy/i);
+});
 
 test('trigger-player key mode: a pulse plays the pin track to its end, held loops, another pin changes the track', async () => {
   const p = await trig({});

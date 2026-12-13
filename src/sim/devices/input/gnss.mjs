@@ -26,6 +26,7 @@
  *        set 改场景量，取值与参数同一规格，先全部校验再生效，非法值按用法错误失败、场景不变。
  *        天空是合成的：每个系统的卫星号从 1 起，均布在 45° 仰角圈上，载噪比取 cn0；不是星历轨道模型。
  *        tx/rx 按 MCU 视角接线（与 vc0706 相同）：rx 接模块 TXD（NMEA 输出），tx 接模块 RXD。
+ * [UPDATE]: model=nmea 只按联调情景每秒发 GNGGA 和 GNRMC；不套用特定接收机、惯导或 RTK 行为。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { fail, EXIT } from '../../../core/errors.mjs';
@@ -68,6 +69,13 @@ const CASIC = {
   digits: { time: 3, minutes: 4, alt: 2, sep: 2, dop: 2, knots: 3, kph: 3, rmcCourse: 3, vtgCourse: 2 },
 };
 const MODELS = {
+  // 通用串口联调，取场景给定定位状态。没有芯片工作上限、私有指令或卫星观测输出。
+  nmea: {
+    nmea41: false, systems: [GPS, BDS], maxUsed: 24, lifetimeUs: EPOCH_US, noFixDop: '99.9',
+    limits: { altitude: Infinity, speedMs: Infinity, pdopMask: null }, cogMinSpeedMs: 0, hold2dAltitude: false,
+    sentences: ['GGA', 'RMC'],
+    digits: { time: 2, minutes: 4, alt: 1, sep: 1, dop: 1, knots: 2, rmcCourse: 2 },
+  },
   'neo-6m': UBLOX6,
   at6558: CASIC,
   at6558r: { ...CASIC, nmea41: true, gsvEvery: 3, sentences: [...CASIC.sentences, 'ZDA'] },
