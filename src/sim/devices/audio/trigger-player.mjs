@@ -13,13 +13,15 @@
  *        IO 脚按说明书“接地触发”视为模块内部上拉（悬空 = 未触发，固件 pinMode(INPUT) 释放即回到高）。
  *        曲目号大于 tracks（卡上没有这个文件）：说明书没写，不播放，计 unmodeled。
  *        BUSY：DY-SV5W 说明书引脚表写播放时低、同一份文档的模式说明与 DY-HV20T 写播放时高，互相矛盾；busyActive 必填，由宿主按实物给出。
- *        不建模：DY-HL50T 等一键一曲板的“不可打断 / 可打断 / 播放暂停切换 / 插播”拨码模式（拨码到模式的对照表在图片里，没有可靠依据）、高电平光耦触发版的电平门限。
+ *        fixed-nine：DY-F5WL 与 H/L30、H/L50 同版资料的“电平触发可打断”档，S1..S9 对应第 1..9 首，最新触发优先，当前触发维持才循环。可选 PLAY 输出。
+ *        不建模其余拨码档、输入门限、默认拨码和音频波形。九键板只按逻辑电平检测，不推断上拉与下拉。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
+import { fail, EXIT } from '../../../core/errors.mjs';
 import { int, oneOf, inputs, observe, observeInputs, publishes, publisher } from '../define.mjs';
 import { busyLevels, trackClock } from './playback.mjs';
 
-const IO = ['io0', 'io1', 'io2', 'io3', 'io4', 'io5', 'io6', 'io7'];
+const IO = ['io0', 'io1', 'io2', 'io3', 'io4', 'io5', 'io6', 'io7', 'io8'];
 
 const CARD = { tracks: int(0, 255, 8), trackMs: int(1, 3_600_000, 3000) };
 const CARD_INPUTS = inputs(CARD, {
@@ -35,10 +37,10 @@ const OUTPUTS = publishes('player', {
 });
 
 export const triggerPlayer = {
-  type: 'trigger-player', chips: ['DY-SV5W'], needs: ['gpio-out'], pins: ['io0'], optionalPins: [...IO.slice(1), 'busy'], actions: ['set'],
+  type: 'trigger-player', chips: ['DY-SV5W'], needs: ['gpio-out'], pins: [], optionalPins: [...IO, 'busy'], actions: ['set'],
   params: {
-    ...CARD, select: oneOf(['independent', 'combination'], 'independent'), trigger: oneOf(['key', 'level'], 'key'),
-    busyActive: oneOf(['high', 'low']), debounceMs: { ...int(0, 1000, 20), unit: 'ms' },
+    ...CARD, select: oneOf(['independent', 'combination', 'fixed-nine'], 'independent'), trigger: oneOf(['key', 'level'], 'key'),
+    activeLevel: oneOf(['high', 'low'], 'low'), busyActive: oneOf(['high', 'low', 'none']), debounceMs: { ...int(0, 1000, 20), unit: 'ms' },
   },
   setParams: CARD_INPUTS,
   observations: [...observeInputs(CARD_INPUTS), ...observe({ string: 'inputs', number: 'unmodeled' }), ...OUTPUTS],
@@ -46,14 +48,21 @@ export const triggerPlayer = {
     const card = { tracks: io.params.tracks, trackMs: io.params.trackMs };
     const { select, trigger } = io.params; const debounceUs = io.params.debounceMs * 1000;
     const wired = IO.filter((key) => io.has(key));
+    const fixed = select === 'fixed-nine';
+    const active = io.params.activeLevel === 'high' ? 1 : 0;
+    const invalid = (fix) => fail('SIM_CIRCUIT_INVALID', `device "${io.id}" (trigger-player): ${fix}`, { exit: EXIT.USAGE, fix });
+    if (!fixed && !io.has('io0')) throw invalid('wire io0 for the eight-key modes');
+    if (!fixed && (io.has('io8') || active === 1)) throw invalid('io8 and active-high inputs require fixed-nine');
+    if (fixed && (!wired.length || trigger !== 'key')) throw invalid('fixed-nine requires a wired io0..io8 and trigger=key');
+    if (io.params.busyActive === 'none' && io.has('busy')) throw invalid('declare the observed polarity before wiring busy');
     let selected = 0; let triggers = 0; let finished = 0; let unmodeled = 0;
-    for (const key of wired) io.wirePull(key, 1);
+    if (!fixed) for (const key of wired) io.wirePull(key, 1);
 
-    const low = (key) => io.level(key) === 0;
+    const asserted = (key) => io.level(key) === active;
     /* 当前电平选中的曲目：组合模式按 IO7..IO0 取反成二进制；独立模式取最近一次变为有效、仍然有效的脚 */
     let pressed = [];
     const chosen = () => {
-      if (select === 'combination') return IO.reduce((n, key, bit) => n | ((io.has(key) && low(key) ? 1 : 0) << bit), 0);
+      if (select === 'combination') return IO.reduce((n, key, bit) => n | ((io.has(key) && asserted(key) ? 1 : 0) << bit), 0);
       const key = pressed.at(-1);
       return key ? IO.indexOf(key) + 1 : 0;
     };
@@ -80,17 +89,24 @@ export const triggerPlayer = {
     };
     let pending = null;
     const changed = (key) => {
-      if (select === 'independent') { pressed = pressed.filter((k) => k !== key); if (low(key)) pressed.push(key); }
+      if (select !== 'combination') {
+        pressed = pressed.filter((k) => k !== key);
+        if (asserted(key)) {
+          // 九路板换曲后，松开新触发键不能让此前未释放的旧键再次抢播。
+          if (fixed) pressed = [];
+          pressed.push(key);
+        }
+      }
       pending?.(); pending = io.after(debounceUs, settled);
     };
     for (const key of wired) io.onPin(key, () => changed(key));
 
-    const state = () => ({ ...card, inputs: wired.map((key) => (low(key) ? '0' : '1')).join(''), status: clock.status, track: selected, triggers, finished, unmodeled });
+    const state = () => ({ ...card, inputs: wired.map((key) => String(io.level(key) ?? 'Z')).join(''), status: clock.status, track: selected, triggers, finished, unmodeled });
     const pubState = () => ({ status: clock.status, track: selected, triggers, finished });
     return {
       state,
       publish: publisher(OUTPUTS, pubState),
-      power(on) { pending?.(); pending = null; clock.off(); selected = 0; held = 0; pressed = wired.filter(low); if (on) { clock.idle(); pending = io.after(debounceUs, settled); } io.mark(); },
+      power(on) { pending?.(); pending = null; clock.off(); selected = 0; held = 0; pressed = wired.filter(asserted); if (fixed) pressed = pressed.slice(-1); if (on) { clock.idle(); pending = io.after(debounceUs, settled); } io.mark(); },
       actions: { set(args) { for (const key of Object.keys(CARD)) if (args[key] !== undefined) card[key] = args[key]; io.mark(); } },
     };
   },
