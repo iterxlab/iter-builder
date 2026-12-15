@@ -3,7 +3,7 @@
  *          Adafruit GFX Library 与 Adafruit SSD1306 的公开头文件（BSD）、U8g2 的 C 接口 clib/u8g2.h（BSD-2-Clause）、TFT_eSPI 的公开头文件 TFT_eSPI.h（FreeBSD/MIT 混合许可）、
  *          Itanium C++ ABI 的构造函数修饰名（C1）、hal/uart_ll.h 的 UART0 发送 / 接收 FIFO 与 FIFO 满中断、esp_intr_alloc.h 的中断向量分配、RISC-V WFI（riscv/rv_utils.h）、ESP-IDF esp_wifi.h / esp_event.h / esp_netif_types.h 的公开类型与事件编号（Apache-2.0）、
  *          ESP-IDF esp_random.h 的 esp_random / esp_fill_random 函数形状（Apache-2.0）、SplitMix64 的公开说明（Sebastiano Vigna，公有领域 / CC0，https://prng.di.unimi.it/splitmix64.c）。
- * [OUTPUT]: 对外提供一组 __wrap_* 符号，在 setup() 入口报到（Z 帧，启动事实），由 --wrap 链接参数接管 GPIO/LEDC/RMT（Arduino 与 IDF 两层）/ADC/I2C/SPI/I2S/UART1-2 的调用、pulseIn、DHT 读取、OneWire 库的 1-Wire 时隙（o 帧）与 BLE 的 VHCI 层；
+ * [OUTPUT]: 仅在 SDK 提供旧版 MCPWM 时接管其调用。对外提供一组 __wrap_* 符号，在 setup() 入口报到（Z 帧，启动事实），由 --wrap 链接参数接管 GPIO/LEDC/RMT（Arduino 与 IDF 两层）/ADC/I2C/SPI/I2S/UART1-2 的调用、pulseIn、DHT 读取、OneWire 库的 1-Wire 时隙（o 帧）与 BLE 的 VHCI 层；
  *           新版 I2S 只在这里提供实现（iterb_i2s_*），IDF 入口的 __wrap_ 在按需链接单元 esp32_shim_i2s.cpp；
  *           并在 Adafruit_GFX::write、SSD1306 begin/display/clearDisplay、U8g2 DrawGlyph/DrawStr/DrawUTF8/刷新入口执行后上报屏上文字（[ ] C Y K X 帧，接管代码在与 RP2040 共用的 ../../firmware/iterb_text_hooks.h，帧经本文件的 Frame 送出）；
  *           TFT_eSPI 经构造函数接管：对象换成同布局子类，三个画字虚函数（drawChar ×2、drawGlyph）执行后上报（E 帧），fillScreen 清屏（K 帧）；
@@ -44,14 +44,19 @@
 #include <driver/rmt_encoder.h>
 #include <driver/rmt_tx.h>
 #include <soc/soc_caps.h>
+#include <esp_idf_version.h>
 #include <esp_sleep.h>
+#if ESP_IDF_VERSION_MAJOR < 6 || (SOC_UART_HP_NUM > 2 && !SOC_PM_RTC_NOT_SUPPORT_UART2_WAKEUP)
+#define ITERB_SIM_UART2_WAKE 1
+#endif
 #include <esp_system.h>
 #include <esp_private/startup_internal.h>
 #include <esp_private/panic_internal.h>
 #if SOC_RTCIO_PIN_COUNT > 0
 #include <driver/rtc_io.h>
 #endif
-#if SOC_MCPWM_SUPPORTED
+#if SOC_MCPWM_SUPPORTED && __has_include(<driver/mcpwm.h>)
+#define ITERB_SIM_LEGACY_MCPWM 1
 /* 旧版 MCPWM 只取类型（mcpwm_config_t、占空模式枚举）；接管见下方 MCPWM 段，原驱动不会被调用 */
 #define MCPWM_SUPPRESS_DEPRECATE_WARN 1
 #include <driver/mcpwm.h>
@@ -884,7 +889,9 @@ esp_err_t __wrap_esp_sleep_disable_wakeup_source(esp_sleep_source_t source) {
   if (all || source == ESP_SLEEP_WAKEUP_GPIO) { gpioWakeHigh = gpioWakeLow = 0; lightGpioWake = false; }
   if (all || source == ESP_SLEEP_WAKEUP_UART) uartWakeMask &= ~1u;
   if (all || source == ESP_SLEEP_WAKEUP_UART1) uartWakeMask &= ~2u;
+#ifdef ITERB_SIM_UART2_WAKE
   if (all || source == ESP_SLEEP_WAKEUP_UART2) uartWakeMask &= ~4u;
+#endif
   if (all || source == ESP_SLEEP_WAKEUP_WIFI) wifiWake = wifiBeaconWake = false;
   if (all || source == ESP_SLEEP_WAKEUP_BT) btWake = false;
   if (all || source == ESP_SLEEP_WAKEUP_USB) usbWake = false;
@@ -943,12 +950,20 @@ esp_err_t __wrap_esp_sleep_disable_ext1_wakeup_io(uint64_t mask) {
 uint64_t __real_esp_sleep_get_ext1_wakeup_status(void);
 uint64_t __wrap_esp_sleep_get_ext1_wakeup_status(void) { return hostWakeCause() ? wakeFacts.ext1 : __real_esp_sleep_get_ext1_wakeup_status(); }
 #endif
-#if SOC_GPIO_SUPPORT_DEEPSLEEP_WAKEUP
+#if SOC_GPIO_SUPPORT_HP_PERIPH_PD_SLEEP_WAKEUP || SOC_GPIO_SUPPORT_DEEPSLEEP_WAKEUP
+// IDF 6 更名 GPIO 唤醒入口。高低电平保留原记录，边沿模式不可当成低电平。
+#if ESP_IDF_VERSION_MAJOR >= 6
+esp_err_t __real_esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(uint64_t mask, esp_sleep_gpio_wake_up_mode_t mode);
+esp_err_t __wrap_esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(uint64_t mask, esp_sleep_gpio_wake_up_mode_t mode) {
+  esp_err_t err = __real_esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(mask, mode);
+#else
 esp_err_t __real_esp_deep_sleep_enable_gpio_wakeup(uint64_t mask, esp_deepsleep_gpio_wake_up_mode_t mode);
 esp_err_t __wrap_esp_deep_sleep_enable_gpio_wakeup(uint64_t mask, esp_deepsleep_gpio_wake_up_mode_t mode) {
   esp_err_t err = __real_esp_deep_sleep_enable_gpio_wakeup(mask, mode);
+#endif
   if (err == ESP_OK) {
-    if (mode == ESP_GPIO_WAKEUP_GPIO_HIGH) { gpioWakeHigh |= mask; gpioWakeLow &= ~mask; } else { gpioWakeLow |= mask; gpioWakeHigh &= ~mask; }
+    if (mode == ESP_GPIO_WAKEUP_GPIO_HIGH) { gpioWakeHigh |= mask; gpioWakeLow &= ~mask; }
+    else if (mode == ESP_GPIO_WAKEUP_GPIO_LOW) { gpioWakeLow |= mask; gpioWakeHigh &= ~mask; }
   }
   return err;
 }
@@ -1010,7 +1025,10 @@ static uint8_t wakeKindOf(esp_sleep_wakeup_cause_t cause) {
     case ESP_SLEEP_WAKEUP_GPIO: return WAKE_GPIO;
     case ESP_SLEEP_WAKEUP_TOUCHPAD: return WAKE_TOUCH;
     case ESP_SLEEP_WAKEUP_ULP: return WAKE_ULP;
-    case ESP_SLEEP_WAKEUP_UART: case ESP_SLEEP_WAKEUP_UART1: case ESP_SLEEP_WAKEUP_UART2: return WAKE_UART;
+#ifdef ITERB_SIM_UART2_WAKE
+    case ESP_SLEEP_WAKEUP_UART2:
+#endif
+    case ESP_SLEEP_WAKEUP_UART: case ESP_SLEEP_WAKEUP_UART1: return WAKE_UART;
     case ESP_SLEEP_WAKEUP_WIFI: return WAKE_WIFI;
     case ESP_SLEEP_WAKEUP_BT: return WAKE_BT;
     case ESP_SLEEP_WAKEUP_USB: return WAKE_USB;
@@ -1530,7 +1548,7 @@ void __wrap_analogWriteResolution(uint8_t, uint8_t bits) { writeRes = bits; }
  * ESP32Servo 3.x 在 ESP32-S3 上优先走 MCPWM（mcpwm_gpio_init / mcpwm_init / mcpwm_set_duty…）。模拟器没有 MCPWM 外设，
  * 原驱动写寄存器后得不到任何引脚波形，舵机永远收不到脉冲（固件在 attach 处也可能卡住）。这里按硬件语义接管：
  * 输出信号 MCPWMnA/B 是本单元第 n 个操作器（旧接口里与定时器 n 一一对应）的发生器 A/B；占空比按 duty_mode 0（高有效）/1（低有效）计。 */
-#if SOC_MCPWM_SUPPORTED
+#ifdef ITERB_SIM_LEGACY_MCPWM
 static const int MCPWM_UNITS = 2, MCPWM_TIMERS = 3;
 struct McpwmGen { int8_t pin; float duty; bool low; };
 struct McpwmTimer { uint32_t freq; bool running; McpwmGen gen[2]; };

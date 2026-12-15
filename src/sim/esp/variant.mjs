@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 node:url 定位随包的固件替身。
+ * [INPUT]: 依赖 node:url 定位随包的固件替身。GPIO 唤醒区分 IDF 5 和 6 的公共入口。
  * [OUTPUT]: 对外提供 espSimVariant(arch) → {extraSources, onDemandSources, properties}。
  * [POS]: sim/esp 的构建变体；ESP32 族唯一的 --wrap 清单（含射频事实的 esp_wifi_set_config、esp_event_loop_create_default，只观察不改调用；含硬件随机数的 esp_random、esp_fill_random、hal_random，换成由运行种子决定的序列；含生命周期：深睡与浅睡的入口、唤醒源配置（含浅睡专用的 GPIO / UART / Wi-Fi / BT / USB）、唤醒原因与复位原因、引脚保持、Arduino 核心的 panic 钩子，见 sleep.mjs 与 boot.mjs；含 UART0 中断源的分配 esp_intr_alloc / esp_intr_free，等回复时由 FIFO 满中断唤醒）。替身是独立翻译单元，经 build 的 extraSources 编入，属性进入构建目录身份，因此与普通构建互不干扰；
  *        新版 I2S 驱动的接管入口另成一个按需链接单元（onDemandSources → esp32_shim_i2s.cpp），只在固件引用了新版 I2S 驱动时链进来。
@@ -18,6 +18,7 @@ const ESP32_WRAPPED = [
   'esp_deep_sleep_start', 'esp_deep_sleep_try_to_start', 'esp_deep_sleep', 'esp_deep_sleep_try',
   'esp_sleep_enable_timer_wakeup', 'esp_sleep_disable_wakeup_source', 'esp_sleep_enable_ulp_wakeup', 'esp_sleep_enable_touchpad_wakeup',
   'esp_sleep_enable_ext0_wakeup', 'esp_sleep_enable_ext1_wakeup', 'esp_sleep_enable_ext1_wakeup_io', 'esp_sleep_disable_ext1_wakeup_io', 'esp_deep_sleep_enable_gpio_wakeup',
+  'esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown',
   'esp_sleep_get_wakeup_cause', 'esp_sleep_get_wakeup_causes', 'esp_sleep_get_ext1_wakeup_status', 'esp_sleep_get_gpio_wakeup_status', 'esp_reset_reason',
   /* 浅睡：入口（替身报入睡与返回，睡眠本身交给模拟器）与只在浅睡里起作用的唤醒源配置 */
   'esp_light_sleep_start', 'esp_sleep_enable_gpio_wakeup', 'esp_sleep_enable_uart_wakeup', 'esp_sleep_enable_wifi_wakeup', 'esp_sleep_disable_wifi_wakeup',

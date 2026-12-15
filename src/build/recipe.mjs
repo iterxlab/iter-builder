@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 arduino/properties 的 splitQuoted/recipeKeys，core/proc 的 run，native 的 builtin（内置 mergehex 等），./search 的 runSearched。
  * [OUTPUT]: 对外提供 recipeCommand(props, key, vars)（带 useNativeTools 的 iterb.native.* 标记）、runCommand(cmd, opts)（opts.slots 给了就在子进程运行期间占一个并发槽；带 cmd.search 的编译命令按缩短的 include 搜索链执行，结果与原命令相同；先问 native 的 builtin：mergehex，Windows 构建的 esptool、cmd /c 钩子与 gen_esp32part 记忆）、commandError(cmd, r, label)、COMMAND_TIMEOUT_MS、runRecipe、runHooks、quoteList、pool、responseFileDigests(lines, cwd)、buildRecipeContext（Windows 非 ASCII 构建目录：工具以构建目录为 cwd、file 映射输入输出路径、relative: true；否则在 RECIPE_CWD 属性给的固定工作目录执行）、RECIPE_CWD、recipeCwd(cacheDir)。
- * [POS]: build 的执行原语；配方 → 参数数组 → 子进程（不经 shell），钩子按字典序执行，失败带完整 stderr 与可执行 fix。
+ * [POS]: build 的执行原语。普通配方直传参数。Windows 的 ESP32 预链接批处理仅由固定解释器入口执行。钩子按字典序执行，失败带完整 stderr 与可执行 fix。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import fs from 'node:fs/promises';
@@ -121,6 +121,18 @@ export function recipeCommand(props, key, vars = null) {
   return esptool || cmdFlag || memo ? { key, line, argv, native: { esptool, cmd: cmdFlag, memo } } : { key, line, argv };
 }
 
+// Windows 不允许直接 spawn .cmd。只接受平台预链接的两个目录参数。
+// 环境变量一次展开已引用的路径，不执行配方原文，也不改变普通工具的参数解析。
+function runTool(key, argv, opts) {
+  if (process.platform !== 'win32' || !/^recipe\.hooks\.linking\.prelink\.\d+\.pattern$/.test(key)
+    || path.basename(argv[0]).toLowerCase() !== 'configure_link_libs.cmd' || !path.isAbsolute(argv[0])
+    || argv.length !== 3 || argv.some((arg) => /["\r\n]/.test(arg))) {
+    return run(argv[0], argv.slice(1), opts);
+  }
+  const env = { ...process.env, ITERB_ESP_LINK: argv.map((arg) => `"${arg}"`).join(' ') };
+  return run(path.join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/v:off', '/s', '/c', '%ITERB_ESP_LINK%'], { ...opts, env });
+}
+
 /* slots：子进程并发上限（build 传进程唯一的 processJobLimit）；只在真正起子进程时占一个槽，进程结束（含超时、取消被杀）即归还。
  * 进程内执行的 builtin 不占槽。烧录等不传 slots 的调用不受限。 */
 export async function runCommand(cmd, { log, signal, cwd, label, stream, slots } = {}) {
@@ -133,7 +145,7 @@ export async function runCommand(cmd, { log, signal, cwd, label, stream, slots }
   let r;
   try {
     /* cmd.search（编译单元）：按缩短的 include 搜索链执行，结果与原命令逐字节相同（./search） */
-    r = await runSearched(cmd, (argv) => run(argv[0], argv.slice(1), { signal, cwd, timeoutMs: COMMAND_TIMEOUT_MS, onStdout: tee, onStderr: tee }), { signal });
+    r = await runSearched(cmd, (argv) => runTool(cmd.key, argv, { signal, cwd, timeoutMs: COMMAND_TIMEOUT_MS, onStdout: tee, onStderr: tee }), { signal });
   } finally {
     release?.();
   }
