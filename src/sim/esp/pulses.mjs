@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 McuPort 的 driverAt 与定时器。
- * [OUTPUT]: 对外提供 PwmTrains、RmtTrains（各引脚的有序 RMT 发送，定时生效并可取消）、playRmt（一次 RMT 波形）、bytesToSymbols（IDF 字节编码器的位型展开）。
+ * [OUTPUT]: 对外提供 PwmTrains（同频同分辨率的连续 PWM 在周期起点采纳最新占空比）、RmtTrains（各引脚的有序 RMT 发送，定时生效并可取消）、playRmt（一次 RMT 波形）、bytesToSymbols（IDF 字节编码器的位型展开）。
  * [POS]: sim/esp 的波形合成；ESP 引擎没有周期精确的 GPIO，LEDC/RMT 的波形却是确定的，这里按理想时刻回放到引脚上，舵机、LED、灯带、扬声器不需要知道波形从哪来。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -12,23 +12,27 @@ export class PwmTrains {
 
   set(pin, freq, duty, res) {
     const current = this.trains.get(pin);
-    if (current?.freq === freq && current.duty === duty && current.res === res) return;
-    this.stop(pin);
     const full = 2 ** res;
+    // 运行中的高电平有自己的下降时刻。重启计时会把已输出的部分叠加到新脉宽上。
+    if (current && current.freq === freq && current.res === res && duty > 0 && duty < full) {
+      current.duty = duty;
+      return;
+    }
+    this.stop(pin);
     if (!freq || !res || duty <= 0) { this.port.driver(pin, 0, null); return; }
     if (duty >= full) { this.port.driver(pin, 1, null); return; }
     const periodUs = 1e6 / freq;
-    const highUs = periodUs * (duty / full);
     const { port } = this;
-    const train = { freq, duty, res, periodUs, highUs, at: port.nowUs(), cancel: null, onFall: null, onRise: null };
+    const train = { freq, duty, res, periodUs, highUs: 0, at: port.nowUs(), cancel: null, onFall: null, onRise: null };
     train.onFall = () => {
-      port.driverAt(pin, 0, null, train.at + highUs);
+      port.driverAt(pin, 0, null, train.at + train.highUs);
       train.at += periodUs;
       train.cancel = port.at(train.at, train.onRise);
     };
     train.onRise = () => {
+      train.highUs = periodUs * (train.duty / full);
       port.driverAt(pin, 1, null, train.at);
-      train.cancel = port.at(train.at + highUs, train.onFall);
+      train.cancel = port.at(train.at + train.highUs, train.onFall);
     };
     this.trains.set(pin, train);
     train.onRise();
