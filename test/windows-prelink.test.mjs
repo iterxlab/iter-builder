@@ -26,4 +26,13 @@ test('Windows: ESP32 prelink receives two literal paths and propagates failure',
   await assert.rejects(runCommand(cmd, { cwd }), /exit 13/);
   await assert.rejects(runCommand({ ...cmd, key: 'recipe.cpp.o.pattern' }, { cwd }), /cannot start/);
   await assert.rejects(runCommand({ ...cmd, argv: [...argv, 'extra'] }, { cwd }), /cannot start/);
+  await fs.writeFile(script, '@echo off\r\n>fallback.txt echo ok\r\n');
+  const prevRoot = process.env.SystemRoot;
+  delete process.env.SystemRoot;
+  try {
+    await runCommand(cmd, { cwd });
+  } finally {
+    if (prevRoot !== undefined) process.env.SystemRoot = prevRoot;
+  }
+  assert.equal((await fs.readFile(path.join(cwd, 'fallback.txt'), 'utf8')).trim(), 'ok');
 });

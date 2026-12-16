@@ -125,12 +125,12 @@ export function recipeCommand(props, key, vars = null) {
 // 环境变量一次展开已引用的路径，不执行配方原文，也不改变普通工具的参数解析。
 function runTool(key, argv, opts) {
   if (process.platform !== 'win32' || !/^recipe\.hooks\.linking\.prelink\.\d+\.pattern$/.test(key)
-    || path.basename(argv[0]).toLowerCase() !== 'configure_link_libs.cmd' || !path.isAbsolute(argv[0])
-    || argv.length !== 3 || argv.some((arg) => /["\r\n]/.test(arg))) {
+    || argv.length !== 3 || path.basename(argv[0]).toLowerCase() !== 'configure_link_libs.cmd'
+    || !path.isAbsolute(argv[0]) || argv.some((arg) => /["\r\n]/.test(arg))) {
     return run(argv[0], argv.slice(1), opts);
   }
   const env = { ...process.env, ITERB_ESP_LINK: argv.map((arg) => `"${arg}"`).join(' ') };
-  return run(path.join(process.env.SystemRoot, 'System32', 'cmd.exe'), ['/d', '/v:off', '/s', '/c', '%ITERB_ESP_LINK%'], { ...opts, env });
+  return run(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe'), ['/d', '/v:off', '/s', '/c', '%ITERB_ESP_LINK%'], { ...opts, env });
 }
 
 /* slots：子进程并发上限（build 传进程唯一的 processJobLimit）；只在真正起子进程时占一个槽，进程结束（含超时、取消被杀）即归还。
