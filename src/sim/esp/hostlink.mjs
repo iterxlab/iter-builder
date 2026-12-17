@@ -2,7 +2,7 @@
  * [INPUT]: 依赖 McuPort（电平、总线、1-Wire 逻辑时隙 askRead('onewire')、总线活动括号、ADC、定时器、I2S 枢纽、BLE 控制器、文字层 port.text：../world/text-frames 的 textFrameOps（GFX C 帧、U8g2 Y 帧、TFT_eSPI E 帧、清屏 K 帧、擦除 X 帧、括号 [ ]）、射频事实 port.radio：V 帧、启动事实 port.boot：Z 帧（带 esp_reset_reason）与 ! 帧（panic）、随机数种子 port.random：r 帧、深度睡眠 port.sleep（../esp/sleep.mjs）：y/z/b/j 帧、引脚保持：k 帧）、./pulses 的 PwmTrains、RmtTrains、bytesToSymbols。
  * [OUTPUT]: 对外提供 createHostlink({port, write, onConsole, window?}) → {feed(text), console(bytes), reset({releaseRmtPins?}), sleep(), keepHolds(pins), releaseHolds(), waveforms()}（waveforms：此刻还在跑的主机 PWM / RMT 波形所在的脚；sleep：入睡时停下 LEDC/RMT 波形；keepHolds / releaseHolds：深睡唤醒后只留仍保持的脚 / 关电解除全部保持）、hostInput(write, window?) → {line, raw, credit, reset}（主机 → 固件字节流的限流）、UART_RX_FIFO_BYTES（ESP32 族 UART 接收 FIFO，128）。
  * [POS]: sim/esp 的主机侧行协议；n / m 帧是固件软 AP 的数据面（交给 port.softAp，见 ./softap-peer）；R 帧标志字节 bit1（经典 ESP32 / QEMU 的替身给）：这一帧在主机时间放完时回复一字节，复位、入睡作废未回的确认；把固件替身的 HAL 调用翻译成 McuPort 上的事实，操作码查表；回复以完整十六进制行一次编码，设备不感知固件通道。
- *        引脚保持（gpio_hold_en）：保持期间 P / L 帧只记下来、不改变驱动，解除时按当时的配置落定；固件自己复位不解除，关电解除。
+ *        引脚保持（gpio_hold_en）：保持期间 P / L 帧只记下来、不改变驱动，解除时按当时的配置落定；固件自己复位不解除，关电解除。未保持时 P 帧切回输入会停下该脚正在跑的 PWM 波形。
  *        不接管深睡的端口（没有 port.sleep：QEMU）对 z、b 帧回 [0]，替身退回 IDF 原实现、不是唤醒；l 帧（浅睡请求）同样回 [0]、e 帧（浅睡返回）忽略；接管深睡的端口在模拟器自己睡眠时（port.sleep.enter 给出回复）同样回 [0]。
  *        window（QEMU 给 UART_RX_FIFO_BYTES）：回复行与控制台字节同一条有序流，一段不超过固件接收 FIFO，长回复每段末尾放 '+'、等固件的 '+' 帧再写下一段（QEMU 的 Windows 标准输入在 FIFO 满时丢字节）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -167,6 +167,8 @@ export function createHostlink({ port, write, onConsole, window }) {
   /* 被 gpio_hold_en 锁住的脚（GPIO 号）：保持期间 pinMode / digitalWrite 只记下来、不改变驱动，gpio_hold_dis 时按当时的配置落定；
    * 固件自己复位时保持照旧（IDF：看门狗、软件复位不解除保持），关电解除，深睡唤醒只留下唤醒后仍保持的脚（keepHolds） */
   const held = new Set();
+  /* 保持期间收到切回输入的 P 帧时记录待停 PWM：若解除前又切回 OUTPUT，解除保持仍须停掉已被固件释放的旧 PWM 波形 */
+  const heldStopPwm = new Set();
   const trains = new PwmTrains(port);
   const rmt = new RmtTrains(port);
   /* 待回复的 RMT 结束确认（定时器的取消函数）：复位、入睡时作废，迟到的回复不能落进下一次启动的串口 */
@@ -219,6 +221,10 @@ export function createHostlink({ port, write, onConsole, window }) {
     P: (p) => {
       const pin = p[0]; const m = pinModeFacts(p[1]);
       if (pin < 64) modesArr[pin] = m; else modesExtra.set(pin, m);
+      if (!m.output) {
+        if (held.size && held.has(pin)) heldStopPwm.add(pin);
+        else trains.stop(gpioName(pin));
+      }
       applyPin(pin);
     },
     p: askPulse,
@@ -235,6 +241,7 @@ export function createHostlink({ port, write, onConsole, window }) {
     L: (p) => {
       const pin = p[0];
       if (pin < 64) levelsArr[pin] = p[1]; else levelsExtra.set(pin, p[1]);
+      heldStopPwm.delete(pin);
       trains.stop(gpioName(pin));
       applyPin(pin);
     },
@@ -246,7 +253,7 @@ export function createHostlink({ port, write, onConsole, window }) {
       adcBuf.writeUInt32LE(port.adc.millivolts(pin, port.analogs.get(pin) ?? 0));
       reply(adcBuf);
     },
-    W: (p) => trains.set(gpioName(p[0]), p.readUInt32LE(1), p.readUInt32LE(5), p[9]),
+    W: (p) => { heldStopPwm.delete(p[0]); trains.set(gpioName(p[0]), p.readUInt32LE(1), p.readUInt32LE(5), p[9]); },
     /* p[5]：bit0 结束帧（放这一串符号）；bit1 放完这一帧时回复（墙钟引擎 QEMU 上替身等这条回复再返回，固件不会跑到灯带前面） */
     R: (p) => {
       rmtPending.push(p.subarray(6));
@@ -343,7 +350,15 @@ export function createHostlink({ port, write, onConsole, window }) {
     '!': (p) => port.boot.panic(p),
     /* GPIO 中断服务没装上（attachInterrupt 什么也没挂上）：IDF 错误码与调度器是否已启动，见 port.mjs 的 isrServiceWarnings */
     J: (p) => port.isrServiceFailed(p),
-    k: (p) => { if (p[1]) held.add(p[0]); else { held.delete(p[0]); applyPin(p[0]); } },
+    k: (p) => {
+      if (p[1]) { held.add(p[0]); return; }
+      const pin = p[0];
+      held.delete(pin);
+      const stoppedDeferred = heldStopPwm.delete(pin);
+      const mode = (pin < 64 ? modesArr[pin] : modesExtra.get(pin)) ?? DEFAULT_MODE;
+      if (!mode.output || stoppedDeferred) trains.stop(gpioName(pin));
+      applyPin(pin);
+    },
     y: (p) => port.sleep?.upload(p),
     /* 接管深睡的端口：主机接管时不回复（CPU 停在等回复处），交给模拟器自己睡（esp/sleep.mjs 的原生睡眠）时回 [0] */
     z: (p) => { const answer = port.sleep ? port.sleep.enter(p) : [0]; if (answer) reply(answer); },
@@ -385,6 +400,7 @@ export function createHostlink({ port, write, onConsole, window }) {
             const val = hexByteAt(rest, pStart + 2);
             if (pin >= 0 && val >= 0) {
               if (pin < 64) levelsArr[pin] = val; else levelsExtra.set(pin, val);
+              heldStopPwm.delete(pin);
               trains.stop(gpioName(pin));
               applyPin(pin);
               pos = end + 1;
@@ -450,17 +466,18 @@ export function createHostlink({ port, write, onConsole, window }) {
     /* 宿主给固件的控制台字节：与回复同一条流，排在没写完的回复之后 */
     console: (bytes) => input.raw(Buffer.from(bytes)),
     /* 入睡：LEDC / RMT 的波形停下（外设断电）；引脚怎么放由 esp/sleep.mjs 决定 */
-    sleep() { trains.stopAll(); rmtPending.length = 0; dropRmtAcks(); rmt.stopAll(); },
+    sleep() { heldStopPwm.clear(); trains.stopAll(); rmtPending.length = 0; dropRmtAcks(); rmt.stopAll(); },
     /* 此刻还在跑的主机合成波形（LEDC 的 PWM、RMT 的帧）所在的脚，排序 */
     waveforms: () => [...new Set([...trains.trains.keys(), ...rmt.trains.keys()])].sort(),
     /* 深睡唤醒复位之后只有这些脚（GPIO 号）仍保持 */
-    keepHolds(pins) { for (const pin of [...held]) if (!pins.has(pin)) held.delete(pin); },
+    keepHolds(pins) { for (const pin of [...held]) if (!pins.has(pin)) { held.delete(pin); heldStopPwm.delete(pin); } },
     /* 关电解除全部保持 */
-    releaseHolds() { held.clear(); },
+    releaseHolds() { held.clear(); heldStopPwm.clear(); },
     reset({ releaseRmtPins = true } = {}) {
       input.reset();
       partial = ''; rmtPending.length = 0; apIn.length = 0; port.softAp?.reset(); dropRmtAcks();
       levelsArr.fill(0); modesArr.fill(undefined); levelsExtra.clear(); modesExtra.clear();
+      heldStopPwm.clear();
       i2cPins.clear(); spiPins = null; spiBusCached = null; spiWriteOpts = null; spiDuplexOpts = null;
       trains.stopAll(); rmt.stopAll((name) => releaseRmtPins && !held.has(Number(name.slice(4))));
       port.activity.clear(); port.text.reset();

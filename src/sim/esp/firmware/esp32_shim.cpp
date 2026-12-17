@@ -3,7 +3,7 @@
  *          Adafruit GFX Library 与 Adafruit SSD1306 的公开头文件（BSD）、U8g2 的 C 接口 clib/u8g2.h（BSD-2-Clause）、TFT_eSPI 的公开头文件 TFT_eSPI.h（FreeBSD/MIT 混合许可）、
  *          Itanium C++ ABI 的构造函数修饰名（C1）、hal/uart_ll.h 的 UART0 发送 / 接收 FIFO 与 FIFO 满中断、esp_intr_alloc.h 的中断向量分配、RISC-V WFI（riscv/rv_utils.h）、ESP-IDF esp_wifi.h / esp_event.h / esp_netif_types.h 的公开类型与事件编号（Apache-2.0）、
  *          ESP-IDF esp_random.h 的 esp_random / esp_fill_random 函数形状（Apache-2.0）、SplitMix64 的公开说明（Sebastiano Vigna，公有领域 / CC0，https://prng.di.unimi.it/splitmix64.c）。
- * [OUTPUT]: 仅在 SDK 提供旧版 MCPWM 时接管其调用。对外提供一组 __wrap_* 符号，在 setup() 入口报到（Z 帧，启动事实），由 --wrap 链接参数接管 GPIO/LEDC/RMT（Arduino 与 IDF 两层）/ADC/I2C/SPI/I2S/UART1-2 的调用、pulseIn、DHT 读取、OneWire 库的 1-Wire 时隙（o 帧）与 BLE 的 VHCI 层；
+ * [OUTPUT]: 仅在 SDK 提供旧版 MCPWM 时接管其调用。对外提供一组 __wrap_* 符号，在 setup() 入口报到（Z 帧，启动事实），由 --wrap 链接参数接管 GPIO（按 GPIO_IS_VALID_GPIO / GPIO_IS_VALID_OUTPUT_GPIO 守卫输出与上下拉，切回输入释放 LEDC 通道）/LEDC（按芯片 SOC_LEDC_* 通道数、定时器数、最大位宽与通道冲突规则管理，analogWriteFrequency/Resolution 按引脚独立）/RMT（Arduino 与 IDF 两层）/ADC（非经典 ESP32 补齐 __wrap_analogSetWidth）/I2C/SPI/I2S/UART1-2 的调用、pulseIn、DHT 读取、OneWire 库的 1-Wire 时隙（o 帧）与 BLE 的 VHCI 层；
  *           新版 I2S 只在这里提供实现（iterb_i2s_*），IDF 入口的 __wrap_ 在按需链接单元 esp32_shim_i2s.cpp；
  *           并在 Adafruit_GFX::write、SSD1306 begin/display/clearDisplay、U8g2 DrawGlyph/DrawStr/DrawUTF8/刷新入口执行后上报屏上文字（[ ] C Y K X 帧，接管代码在与 RP2040 共用的 ../../firmware/iterb_text_hooks.h，帧经本文件的 Frame 送出）；
  *           TFT_eSPI 经构造函数接管：对象换成同布局子类，三个画字虚函数（drawChar ×2、drawGlyph）执行后上报（E 帧），fillScreen 清屏（K 帧）；
@@ -1179,16 +1179,25 @@ void __wrap__Z5setupv() {
 }
 
 /* ---------------- GPIO：输出与方向只上报，输入一律问主机（主机才知道外部接了什么） ---------------- */
+static void ledcReleasePinSilent(uint8_t pin);
+
 void __real_pinMode(uint8_t pin, uint8_t mode);
 void __wrap_pinMode(uint8_t pin, uint8_t mode) {
   __real_pinMode(pin, mode);
+  if (!GPIO_IS_VALID_GPIO((int)pin)) return;
+  if (!GPIO_IS_VALID_OUTPUT_GPIO((int)pin)) {
+    mode &= ~(uint8_t)(0x02 | PULLUP | PULLDOWN | OPEN_DRAIN);
+  }
+  if (!(mode & 0x02)) ledcReleasePinSilent(pin);
   Frame('P').u8(pin).u8(mode);
 }
 
 esp_err_t __real_gpio_set_level(gpio_num_t pin, uint32_t level);
 esp_err_t __wrap_gpio_set_level(gpio_num_t pin, uint32_t level) {
-  Frame('L').u8(pin).u8(level ? 1 : 0);
-  return __real_gpio_set_level(pin, level);
+  if (!GPIO_IS_VALID_OUTPUT_GPIO((int)pin)) return __real_gpio_set_level(pin, level);
+  esp_err_t err = __real_gpio_set_level(pin, level);
+  if (err == ESP_OK) Frame('L').u8(pin).u8(level ? 1 : 0);
+  return err;
 }
 
 /* GPIO 中断服务（attachInterrupt 第一次调用时由 Arduino 核心安装）：结果原样返回，装不上时上报（J 帧：IDF 错误码 u32、调度器是否已启动 u8），主机写进 warnings。
@@ -1479,70 +1488,352 @@ uint16_t __wrap_analogRead(uint8_t pin) { return __real_analogRead(pin); }
 void __wrap_analogReadResolution(uint8_t bits) { __real_analogReadResolution(bits); }
 void __wrap_analogSetAttenuation(adc_attenuation_t attenuation) { __real_analogSetAttenuation(attenuation); }
 void __wrap_analogSetPinAttenuation(uint8_t pin, adc_attenuation_t attenuation) { __real_analogSetPinAttenuation(pin, attenuation); }
+void __wrap_analogSetWidth(uint8_t) {}
 #endif
 
-/* ---------------- LEDC / analogWrite：只记参数并上报，波形由主机按参数合成 ---------------- */
+/* ---------------- LEDC / analogWrite：按芯片 SOC_LEDC_* 硬件合同管通道与定时器，波形由主机按参数合成 ---------------- */
 struct Pwm { uint32_t freq; uint32_t duty; uint8_t res; };
 static const size_t PWM_PINS = 64;
 static Pwm pwm[PWM_PINS];
-static int8_t channelPin[32] = {};
-static uint32_t writeFreq = 1000; static uint8_t writeRes = 8;
 
-static void reportPwm(uint8_t pin) {
+#ifdef SOC_LEDC_SUPPORT_HS_MODE
+static const uint8_t LEDC_GROUPS = 2;
+#else
+static const uint8_t LEDC_GROUPS = 1;
+#endif
+#ifdef SOC_LEDC_CHANNEL_NUM
+static const uint8_t LEDC_CH_PER_GROUP = SOC_LEDC_CHANNEL_NUM;
+#else
+static const uint8_t LEDC_CH_PER_GROUP = 8;
+#endif
+#ifdef SOC_LEDC_TIMER_NUM
+static const uint8_t LEDC_TIMERS_PER_GROUP = SOC_LEDC_TIMER_NUM;
+#else
+static const uint8_t LEDC_TIMERS_PER_GROUP = 4;
+#endif
+#ifdef SOC_LEDC_TIMER_BIT_WIDTH
+static const uint8_t LEDC_MAX_RES = SOC_LEDC_TIMER_BIT_WIDTH;
+#else
+static const uint8_t LEDC_MAX_RES = 14;
+#endif
+static const uint8_t LEDC_TOTAL_CHANNELS = LEDC_GROUPS * LEDC_CH_PER_GROUP;
+static const uint32_t ANALOG_DEFAULT_FREQ = 1000;
+static const uint8_t ANALOG_DEFAULT_RES = 8;
+
+struct LedcTimer { uint32_t freq; uint8_t res; uint8_t refCount; };
+struct LedcChannel { bool used; uint8_t pin; uint8_t group; uint8_t timer; };
+static portMUX_TYPE ledcMux = portMUX_INITIALIZER_UNLOCKED;
+static LedcTimer ledcTimers[LEDC_GROUPS][LEDC_TIMERS_PER_GROUP];
+static LedcChannel ledcChannels[LEDC_TOTAL_CHANNELS];
+/* 0 = 未绑定；ch + 1 = 绑定到 LEDC 通道 ch */
+static uint8_t pinLedcCh[PWM_PINS];
+/* 按引脚记录的 analogWrite 配置；0 表示沿用默认值（1000 Hz / 8 位） */
+static uint32_t analogPinFreq[PWM_PINS];
+static uint8_t analogPinRes[PWM_PINS];
+
+class LedcGuard {
+  bool isr;
+public:
+  LedcGuard() : isr(xPortInIsrContext()) {
+    if (isr) { portENTER_CRITICAL_ISR(&ledcMux); } else { portENTER_CRITICAL(&ledcMux); }
+  }
+  ~LedcGuard() {
+    if (isr) { portEXIT_CRITICAL_ISR(&ledcMux); } else { portEXIT_CRITICAL(&ledcMux); }
+  }
+};
+
+static void emitPwm(uint8_t pin, const Pwm &p) {
   if (pin >= PWM_PINS) return;
-  Frame('W').u8(pin).u32(pwm[pin].freq).u32(pwm[pin].duty).u8(pwm[pin].res);
+  Frame('W').u8(pin).u32(p.freq).u32(p.duty).u8(p.res);
 }
-bool __wrap_ledcAttach(uint8_t pin, uint32_t freq, uint8_t res) {
-  if (pin >= PWM_PINS) return false;
-  pwm[pin] = {freq, 0, res};
-  reportPwm(pin);
+static bool ledcPinValid(uint8_t pin) {
+  return pin < PWM_PINS && GPIO_IS_VALID_OUTPUT_GPIO((int)pin);
+}
+static bool ledcParamsValid(uint32_t freq, uint8_t res) {
+  return freq > 0 && res >= 1 && res <= LEDC_MAX_RES;
+}
+/* 同组内优先复用 (freq, res) 相同的定时器，没有则分配空闲定时器；全满返回 -1 */
+static int ledcFindTimerLocked(uint8_t group, uint32_t freq, uint8_t res) {
+  int freeIdx = -1;
+  for (uint8_t t = 0; t < LEDC_TIMERS_PER_GROUP; t++) {
+    const LedcTimer &tm = ledcTimers[group][t];
+    if (tm.refCount > 0) {
+      if (tm.freq == freq && tm.res == res) return t;
+    } else if (freeIdx < 0) {
+      freeIdx = t;
+    }
+  }
+  return freeIdx;
+}
+static void ledcReleaseChannelLocked(uint8_t ch) {
+  LedcChannel &c = ledcChannels[ch];
+  if (!c.used) return;
+  LedcTimer &tm = ledcTimers[c.group][c.timer];
+  if (tm.refCount > 0) {
+    tm.refCount--;
+    if (tm.refCount == 0) { tm.freq = 0; tm.res = 0; }
+  }
+  if (c.pin < PWM_PINS && pinLedcCh[c.pin] == ch + 1) pinLedcCh[c.pin] = 0;
+  c = {false, 0, 0, 0};
+}
+static void ledcReleasePinSilent(uint8_t pin) {
+  if (pin >= PWM_PINS) return;
+  LedcGuard guard;
+  if (!pinLedcCh[pin]) return;
+  ledcReleaseChannelLocked(pinLedcCh[pin] - 1);
+  pwm[pin] = {0, 0, 0};
+}
+static bool ledcBindChannel(uint8_t pin, uint32_t freq, uint8_t res, uint8_t channel, uint32_t initialDuty) {
+  if (!ledcPinValid(pin) || !ledcParamsValid(freq, res) || channel >= LEDC_TOTAL_CHANNELS) return false;
+  Pwm snapshot = {freq, initialDuty, res};
+  {
+    LedcGuard guard;
+    if (ledcChannels[channel].used && ledcChannels[channel].pin != pin) return false;
+    const uint8_t prev = pinLedcCh[pin];
+    const bool hadPrev = prev > 0;
+    const uint8_t prevCh = hadPrev ? (uint8_t)(prev - 1) : 0;
+    LedcChannel savedCh = {};
+    LedcTimer savedTm = {};
+    if (hadPrev) {
+      savedCh = ledcChannels[prevCh];
+      savedTm = ledcTimers[savedCh.group][savedCh.timer];
+      ledcReleaseChannelLocked(prevCh);
+    }
+    const uint8_t group = channel / LEDC_CH_PER_GROUP;
+    const int timer = ledcFindTimerLocked(group, freq, res);
+    if (timer < 0) {
+      if (hadPrev) {
+        ledcChannels[prevCh] = savedCh;
+        ledcTimers[savedCh.group][savedCh.timer] = savedTm;
+        pinLedcCh[pin] = prevCh + 1;
+      }
+      return false;
+    }
+    LedcTimer &tm = ledcTimers[group][timer];
+    if (tm.refCount == 0) { tm.freq = freq; tm.res = res; }
+    tm.refCount++;
+    ledcChannels[channel] = {true, pin, group, (uint8_t)timer};
+    pinLedcCh[pin] = channel + 1;
+    pwm[pin] = snapshot;
+  }
+  emitPwm(pin, snapshot);
   return true;
 }
+static bool ledcAttachAutoLocked(uint8_t pin, uint32_t freq, uint8_t res, uint32_t initialDuty, Pwm *out) {
+  const uint8_t prev = pinLedcCh[pin];
+  const bool hadPrev = prev > 0;
+  const uint8_t prevCh = hadPrev ? (uint8_t)(prev - 1) : 0;
+  LedcChannel savedCh = {};
+  LedcTimer savedTm = {};
+  if (hadPrev) {
+    savedCh = ledcChannels[prevCh];
+    savedTm = ledcTimers[savedCh.group][savedCh.timer];
+    ledcReleaseChannelLocked(prevCh);
+  }
+  int pickedCh = -1;
+  int pickedTimer = -1;
+  uint8_t pickedGroup = 0;
+  for (uint8_t g = 0; g < LEDC_GROUPS; g++) {
+    int freeCh = -1;
+    const uint8_t base = g * LEDC_CH_PER_GROUP;
+    for (uint8_t offset = 0; offset < LEDC_CH_PER_GROUP; offset++) {
+      if (!ledcChannels[base + offset].used) { freeCh = base + offset; break; }
+    }
+    if (freeCh < 0) continue;
+    int timer = ledcFindTimerLocked(g, freq, res);
+    if (timer < 0) continue;
+    pickedCh = freeCh;
+    pickedTimer = timer;
+    pickedGroup = g;
+    break;
+  }
+  if (pickedCh < 0) {
+    if (hadPrev) {
+      ledcChannels[prevCh] = savedCh;
+      ledcTimers[savedCh.group][savedCh.timer] = savedTm;
+      pinLedcCh[pin] = prevCh + 1;
+    }
+    return false;
+  }
+  LedcTimer &tm = ledcTimers[pickedGroup][pickedTimer];
+  if (tm.refCount == 0) { tm.freq = freq; tm.res = res; }
+  tm.refCount++;
+  ledcChannels[pickedCh] = {true, pin, pickedGroup, (uint8_t)pickedTimer};
+  pinLedcCh[pin] = (uint8_t)pickedCh + 1;
+  Pwm snapshot = {freq, initialDuty, res};
+  pwm[pin] = snapshot;
+  if (out) *out = snapshot;
+  return true;
+}
+static bool ledcAttachAuto(uint8_t pin, uint32_t freq, uint8_t res, uint32_t initialDuty) {
+  if (!ledcPinValid(pin) || !ledcParamsValid(freq, res)) return false;
+  Pwm snapshot = {};
+  bool ok = false;
+  {
+    LedcGuard guard;
+    ok = ledcAttachAutoLocked(pin, freq, res, initialDuty, &snapshot);
+  }
+  if (ok) emitPwm(pin, snapshot);
+  return ok;
+}
+static uint32_t ledcUpdateTimer(uint8_t pin, uint32_t freq, uint8_t res, bool setDuty, uint32_t duty) {
+  if (pin >= PWM_PINS || !ledcParamsValid(freq, res)) return 0;
+  struct PwmEmit { uint8_t pin; Pwm p; } emits[LEDC_TOTAL_CHANNELS];
+  size_t emitCount = 0;
+  {
+    LedcGuard guard;
+    if (!pinLedcCh[pin]) return 0;
+    const LedcChannel &c = ledcChannels[pinLedcCh[pin] - 1];
+    ledcTimers[c.group][c.timer].freq = freq;
+    ledcTimers[c.group][c.timer].res = res;
+    for (uint8_t i = 0; i < LEDC_TOTAL_CHANNELS; i++) {
+      if (ledcChannels[i].used && ledcChannels[i].group == c.group && ledcChannels[i].timer == c.timer) {
+        uint8_t p = ledcChannels[i].pin;
+        pwm[p].freq = freq;
+        pwm[p].res = res;
+        if (setDuty && p == pin) pwm[p].duty = duty;
+        emits[emitCount++] = {p, pwm[p]};
+      }
+    }
+  }
+  for (size_t i = 0; i < emitCount; i++) emitPwm(emits[i].pin, emits[i].p);
+  return freq;
+}
+
+bool __wrap_ledcAttach(uint8_t pin, uint32_t freq, uint8_t res) {
+  return ledcAttachAuto(pin, freq, res, 0);
+}
 bool __wrap_ledcAttachChannel(uint8_t pin, uint32_t freq, uint8_t res, uint8_t channel) {
-  if (channel < 32) channelPin[channel] = pin + 1;
-  return __wrap_ledcAttach(pin, freq, res);
+  return ledcBindChannel(pin, freq, res, channel, 0);
 }
 bool __wrap_ledcWrite(uint8_t pin, uint32_t duty) {
   if (pin >= PWM_PINS) return false;
-  pwm[pin].duty = duty;
-  reportPwm(pin);
+  Pwm snapshot = {};
+  {
+    LedcGuard guard;
+    if (!pinLedcCh[pin]) return false;
+    pwm[pin].duty = duty;
+    snapshot = pwm[pin];
+  }
+  emitPwm(pin, snapshot);
   return true;
 }
 bool __wrap_ledcWriteChannel(uint8_t channel, uint32_t duty) {
-  return channel < 32 && channelPin[channel] && __wrap_ledcWrite(channelPin[channel] - 1, duty);
+  if (channel >= LEDC_TOTAL_CHANNELS) return false;
+  uint8_t pin = 0;
+  Pwm snapshot = {};
+  {
+    LedcGuard guard;
+    if (!ledcChannels[channel].used) return false;
+    pin = ledcChannels[channel].pin;
+    if (pin >= PWM_PINS || pinLedcCh[pin] != channel + 1) return false;
+    pwm[pin].duty = duty;
+    snapshot = pwm[pin];
+  }
+  emitPwm(pin, snapshot);
+  return true;
 }
 uint32_t __wrap_ledcWriteTone(uint8_t pin, uint32_t freq) {
   if (pin >= PWM_PINS) return 0;
-  pwm[pin].freq = freq; pwm[pin].res = 10; pwm[pin].duty = freq ? 512 : 0;
-  reportPwm(pin);
-  return freq;
+  if (!freq) {
+    Pwm snapshot = {};
+    {
+      LedcGuard guard;
+      if (!pinLedcCh[pin]) return 0;
+      pwm[pin].duty = 0;
+      snapshot = pwm[pin];
+    }
+    emitPwm(pin, snapshot);
+    return 0;
+  }
+  return ledcUpdateTimer(pin, freq, 10, true, 512);
 }
 uint32_t __wrap_ledcWriteNote(uint8_t pin, int note, uint8_t octave) {
   static const uint16_t base[] = {4186, 4435, 4699, 4978, 5274, 5588, 5920, 6272, 6645, 7040, 7459, 7902};
   if (octave > 8 || note < 0 || note >= 12) return 0;
   return __wrap_ledcWriteTone(pin, base[note] / (1 << (8 - octave)));
 }
-uint32_t __wrap_ledcRead(uint8_t pin) { return pin < PWM_PINS ? pwm[pin].duty : 0; }
-uint32_t __wrap_ledcReadFreq(uint8_t pin) { return pin < PWM_PINS ? pwm[pin].freq : 0; }
+uint32_t __wrap_ledcRead(uint8_t pin) {
+  if (pin >= PWM_PINS) return 0;
+  LedcGuard guard;
+  return pinLedcCh[pin] ? pwm[pin].duty : 0;
+}
+uint32_t __wrap_ledcReadFreq(uint8_t pin) {
+  if (pin >= PWM_PINS) return 0;
+  LedcGuard guard;
+  return pinLedcCh[pin] ? pwm[pin].freq : 0;
+}
 bool __wrap_ledcDetach(uint8_t pin) {
   if (pin >= PWM_PINS) return false;
-  pwm[pin] = {0, 0, 0};
-  reportPwm(pin);
+  {
+    LedcGuard guard;
+    if (!pinLedcCh[pin]) return false;
+    ledcReleaseChannelLocked(pinLedcCh[pin] - 1);
+    pwm[pin] = {0, 0, 0};
+  }
+  emitPwm(pin, {0, 0, 0});
   return true;
 }
 uint32_t __wrap_ledcChangeFrequency(uint8_t pin, uint32_t freq, uint8_t res) {
-  if (pin >= PWM_PINS) return 0;
-  pwm[pin].freq = freq; pwm[pin].res = res;
-  reportPwm(pin);
-  return freq;
+  return ledcUpdateTimer(pin, freq, res, false, 0);
 }
 void __wrap_analogWrite(uint8_t pin, int value) {
-  if (pin >= PWM_PINS) return;
-  pwm[pin] = {writeFreq, (uint32_t)value, writeRes};
-  reportPwm(pin);
+  if (!ledcPinValid(pin)) return;
+  const uint32_t duty = value < 0 ? 0u : (uint32_t)value;
+  bool emit = false;
+  Pwm snapshot = {};
+  {
+    LedcGuard guard;
+    if (pinLedcCh[pin]) {
+      pwm[pin].duty = duty;
+      snapshot = pwm[pin];
+      emit = true;
+    } else {
+      const uint32_t freq = analogPinFreq[pin] ? analogPinFreq[pin] : ANALOG_DEFAULT_FREQ;
+      const uint8_t res = analogPinRes[pin] ? analogPinRes[pin] : ANALOG_DEFAULT_RES;
+      if (ledcParamsValid(freq, res)) {
+        emit = ledcAttachAutoLocked(pin, freq, res, duty, &snapshot);
+      }
+    }
+  }
+  if (emit) emitPwm(pin, snapshot);
 }
-void __wrap_analogWriteFrequency(uint8_t, uint32_t freq) { writeFreq = freq; }
-void __wrap_analogWriteResolution(uint8_t, uint8_t bits) { writeRes = bits; }
+void __wrap_analogWriteFrequency(uint8_t pin, uint32_t freq) {
+  if (!ledcPinValid(pin) || freq == 0) return;
+  bool emit = false;
+  Pwm snapshot = {};
+  {
+    LedcGuard guard;
+    if (!pinLedcCh[pin]) {
+      analogPinFreq[pin] = freq;
+    } else {
+      const uint8_t res = analogPinRes[pin] ? analogPinRes[pin] : (pwm[pin].res ? pwm[pin].res : ANALOG_DEFAULT_RES);
+      if (ledcParamsValid(freq, res) && ledcAttachAutoLocked(pin, freq, res, pwm[pin].duty, &snapshot)) {
+        analogPinFreq[pin] = freq;
+        emit = true;
+      }
+    }
+  }
+  if (emit) emitPwm(pin, snapshot);
+}
+void __wrap_analogWriteResolution(uint8_t pin, uint8_t bits) {
+  if (!ledcPinValid(pin) || bits < 1 || bits > LEDC_MAX_RES) return;
+  bool emit = false;
+  Pwm snapshot = {};
+  {
+    LedcGuard guard;
+    if (!pinLedcCh[pin]) {
+      analogPinRes[pin] = bits;
+    } else {
+      const uint32_t freq = analogPinFreq[pin] ? analogPinFreq[pin] : (pwm[pin].freq ? pwm[pin].freq : ANALOG_DEFAULT_FREQ);
+      if (ledcParamsValid(freq, bits) && ledcAttachAutoLocked(pin, freq, bits, pwm[pin].duty, &snapshot)) {
+        analogPinRes[pin] = bits;
+        emit = true;
+      }
+    }
+  }
+  if (emit) emitPwm(pin, snapshot);
+}
 
 /* ---------------- MCPWM（ESP-IDF 旧版 driver/mcpwm.h）：只记参数并按 LEDC 同一 W 帧上报，波形由主机合成 ----------------
  * ESP32Servo 3.x 在 ESP32-S3 上优先走 MCPWM（mcpwm_gpio_init / mcpwm_init / mcpwm_set_duty…）。模拟器没有 MCPWM 外设，
@@ -1561,11 +1852,11 @@ static void mcpwmReport(int unit, int timer, int g) {
   float high = gen.low ? 100.0f - gen.duty : gen.duty;
   if (high < 0) high = 0; if (high > 100) high = 100;
   pwm[pin] = {t.running ? t.freq : 0, (uint32_t)(high * 65535.0f / 100.0f + 0.5f), 16};
-  reportPwm(pin);
+  emitPwm(pin, pwm[pin]);
 }
 static void mcpwmReportTimer(int unit, int timer) { mcpwmReport(unit, timer, 0); mcpwmReport(unit, timer, 1); }
 esp_err_t __wrap_mcpwm_gpio_init(int unit, int signal, int gpio) {
-  if (unit < 0 || unit >= MCPWM_UNITS || signal < 0 || signal > 5 || gpio < 0 || gpio >= (int)PWM_PINS) return ESP_ERR_INVALID_ARG;
+  if (unit < 0 || unit >= MCPWM_UNITS || signal < 0 || signal > 5 || gpio < 0 || gpio >= (int)PWM_PINS || !GPIO_IS_VALID_OUTPUT_GPIO(gpio)) return ESP_ERR_INVALID_ARG;
   mcpwm[unit][signal / 2].gen[signal % 2].pin = gpio + 1;
   mcpwmReport(unit, signal / 2, signal % 2);
   return ESP_OK;

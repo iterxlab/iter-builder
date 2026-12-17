@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 src/sim/esp 的端口工厂与行协议、pulses，src/sim/world 的电路合同与世界；手动时钟，不需要固件与工具链。
- * [OUTPUT]: 替身逻辑层接管的离线回归：I2C 写事务的数据字节 NACK（中止、回 [2, n]）、重复 PWM 写入保持波形相位、IDF RMT 字节编码帧、同引脚帧排队、RMT 结束帧的确认位（QEMU：放完才回复，复位作废）、pulseIn 与 DHT 的逻辑读取、第二路串口的收发与节拍、UART0 引脚拒绝、关电清空、SPI 重复帧（F）与逐字写等价及畸形帧失败、多硬件 SPI 总线经 S 帧切换路由、每次引擎冷启动的 runtime-started 事件、启动事实（Z 帧 = 进了 setup()，没有它运行结束时警告 driver 'boot'）、随机数种子（r 帧：本次启动的 64 位种子小端回复，按运行种子与启动序号派生，对照 SplitMix64 公开参考输出）；第二路串口两个方向都按波特率：固件写出的字节逐个在停止位结束时到达设备，设备的回复同样在停止位结束时进固件缓冲、空闲线不提前补到过去，关电切断线上的字节；
+ * [OUTPUT]: 替身逻辑层接管的离线回归：I2C 写事务的数据字节 NACK（中止、回 [2, n]）、重复 PWM 写入保持波形相位、P 帧切回输入停下正在跑的 PWM 波形（含 gpio_hold_en 保持期间推迟至解除）、IDF RMT 字节编码帧、同引脚帧排队、RMT 结束帧的确认位（QEMU：放完才回复，复位作废）、pulseIn 与 DHT 的逻辑读取、第二路串口的收发与节拍、UART0 引脚拒绝、关电清空、SPI 重复帧（F）与逐字写等价及畸形帧失败、多硬件 SPI 总线经 S 帧切换路由、每次引擎冷启动的 runtime-started 事件、启动事实（Z 帧 = 进了 setup()，没有它运行结束时警告 driver 'boot'）、随机数种子（r 帧：本次启动的 64 位种子小端回复，按运行种子与启动序号派生，对照 SplitMix64 公开参考输出）；第二路串口两个方向都按波特率：固件写出的字节逐个在停止位结束时到达设备，设备的回复同样在停止位结束时进固件缓冲、空闲线不提前补到过去，关电切断线上的字节；
  *           屏上文字帧（[ ] C Y E K X）：实心矩形按覆盖面积使文字失效；GFX 逐字拼段、换行与自动换行、覆盖重画、缓冲面刷新、括号归属、U8g2 参考点与字号、TFT_eSPI 字形与颜色、text 断言目标与不可观测、链接审计的可观测判定；RP2040 的 BKPT 通道（r0/r1 指向固件内存里的同一套帧）与 RP2040 家族的审计（不接管 TFT_eSPI）。
  * [POS]: test/sim 的行协议语义，npm test 必跑；真实固件走这些操作码的证据在 boards.test.mjs。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -45,6 +45,82 @@ test('repeated unchanged PWM writes preserve frequency, duty and phase', () => {
   for (let us = 7; us < 300; us += 7) { advanceTo(us); e.send('W', frame); }
   advanceTo(300);
   assert.deepEqual(edges.slice(0, 6), [[1, 0], [0, 31.25], [1, 50], [0, 81.25], [1, 100], [0, 131.25]]);
+});
+
+test('switching a PWM pin back to INPUT or INPUT_PULLUP stops its PWM train, deferring while held', () => {
+  const e = espBench();
+  const edges = [];
+  e.port.onPin('GPIO12', (level, us) => edges.push([level, us]));
+  const advanceTo = (end) => {
+    while (e.port.nextDueUs() <= end) {
+      e.setNow(e.port.nextDueUs()); e.port.fireDue();
+    }
+    e.setNow(end);
+  };
+  const pwmFrame = Buffer.concat([Buffer.from([12]), u32(1000), u32(128), Buffer.from([8])]);
+  e.send('W', pwmFrame);
+  assert.deepEqual(e.hostlink.waveforms(), ['GPIO12']);
+  advanceTo(1200);
+  const countBeforeInput = edges.length;
+  assert.ok(countBeforeInput >= 3, 'PWM train produced edges before switching to INPUT');
+
+  // Switch to INPUT (0x01): PWM stops immediately and pin goes high-Z.
+  e.send('P', [12, 0x01]);
+  assert.deepEqual(e.hostlink.waveforms(), []);
+  assert.equal(e.port.level('GPIO12'), null);
+  advanceTo(5000);
+  assert.equal(edges.length, countBeforeInput + 1, 'no further PWM edges after switching to INPUT');
+  assert.deepEqual(edges.at(-1), [null, 1200]);
+
+  // Restart PWM, then switch to INPUT_PULLUP (0x05): PWM stops and pull-up drives weak HIGH.
+  e.send('W', pwmFrame);
+  advanceTo(6200);
+  e.send('P', [12, 0x05]);
+  assert.deepEqual(e.hostlink.waveforms(), []);
+  assert.equal(e.port.level('GPIO12'), 1);
+  const countAfterPullup = edges.length;
+  advanceTo(9000);
+  assert.equal(edges.length, countAfterPullup, 'no further PWM edges after switching to INPUT_PULLUP');
+
+  // While gpio_hold_en (k=1) is active, P(INPUT) defers stopping PWM until gpio_hold_dis (k=0).
+  e.send('W', pwmFrame);
+  advanceTo(9200);
+  e.send('k', [12, 1]);
+  e.send('P', [12, 0x01]);
+  assert.deepEqual(e.hostlink.waveforms(), ['GPIO12']);
+  e.send('k', [12, 0]);
+  assert.deepEqual(e.hostlink.waveforms(), []);
+  assert.equal(e.port.level('GPIO12'), null);
+  const countAfterRelease = edges.length;
+  advanceTo(12000);
+  assert.equal(edges.length, countAfterRelease, 'no PWM edges resume after hold release into INPUT');
+
+  // W -> k(1) -> P(INPUT) -> P(OUTPUT) -> k(0): deferred PWM stop still fires on hold release even if mode returned to OUTPUT.
+  e.send('W', pwmFrame);
+  advanceTo(12200);
+  e.send('k', [12, 1]);
+  e.send('P', [12, 0x01]);
+  e.send('P', [12, 0x03]);
+  assert.deepEqual(e.hostlink.waveforms(), ['GPIO12']);
+  e.send('k', [12, 0]);
+  assert.deepEqual(e.hostlink.waveforms(), []);
+  assert.equal(e.port.level('GPIO12'), 0);
+  const countAfterOutputRelease = edges.length;
+  advanceTo(15000);
+  assert.equal(edges.length, countAfterOutputRelease, 'stale PWM train stays stopped when hold releases into OUTPUT after INPUT');
+
+  // A fresh W frame after P(INPUT) during hold supersedes the deferred stop.
+  e.send('W', pwmFrame);
+  advanceTo(15200);
+  e.send('k', [12, 1]);
+  e.send('P', [12, 0x01]);
+  e.send('W', pwmFrame);
+  e.send('P', [12, 0x03]);
+  e.send('k', [12, 0]);
+  assert.deepEqual(e.hostlink.waveforms(), ['GPIO12']);
+  const countBeforeFresh = edges.length;
+  advanceTo(17500);
+  assert.ok(edges.length > countBeforeFresh, 'fresh PWM attached after P(INPUT) keeps running after hold release');
 });
 
 /* WS2812 位型，10 MHz tick：0 = 高 4 低 8，1 = 高 8 低 4 */
