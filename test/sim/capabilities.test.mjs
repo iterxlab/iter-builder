@@ -10,7 +10,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { simCapabilities } from '../../src/index.mjs';
+import { createContext, simCapabilities } from '../../src/index.mjs';
 import { createEspPort } from '../../src/sim/esp/port.mjs';
 import { CLOCKS } from '../../src/sim/index.mjs';
 import { loadCircuit } from '../../src/sim/world/circuit.mjs';
@@ -182,4 +182,60 @@ test('ESP32 capability gaps fail before the firmware runs: BLE phone on C6, Wi-F
     assert.ok(other.capabilities.includes(needs) && other.deviceTypes.includes(device.type), `${hostedOn} hosts ${device.type}`);
     assert.doesNotThrow(assemble('esp-emu', hostedOn, circuit), `${device.type} on ${hostedOn}`);
   }
+});
+
+test('simCapabilities fails fast with PLATFORM_NOT_INSTALLED when platform or referenced core is missing, never fetching or installing', async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'iterb-caps-missing-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  let fetched = 0;
+  const ctx = await createContext({
+    env: { ...process.env, ITERB_HOME: home, ITERB_REUSE_ARDUINO: '0' },
+    quiet: true,
+    fetch: () => {
+      fetched += 1;
+      throw new Error('simCapabilities must never call fetch');
+    },
+  });
+
+  /* 1. 未装平台直接报 PLATFORM_NOT_INSTALLED（不查索引、不下归档、不创建下载或锁文件） */
+  await assert.rejects(
+    simCapabilities(ctx, { fqbn: 'rp2040:rp2040:rpipico' }),
+    (e) => e.code === 'PLATFORM_NOT_INSTALLED' && e.exit === 3
+      && e.details?.vendor === 'rp2040' && e.details?.arch === 'rp2040'
+      && /iterb install rp2040:rp2040/.test(e.fix ?? ''),
+  );
+  assert.equal(fetched, 0);
+
+  /* 2. 指定了未安装的 platformVersion 同样报 PLATFORM_NOT_INSTALLED（即使已装其他版本） */
+  const avrDir = path.join(home, 'packages/arduino/hardware/avr/1.8.6');
+  await fs.mkdir(avrDir, { recursive: true });
+  await fs.writeFile(path.join(avrDir, 'iterb.json'), JSON.stringify({ entry: { version: '1.8.6', toolsDependencies: [] } }));
+  await fs.writeFile(path.join(avrDir, 'boards.txt'), 'uno.name=Arduino Uno\nuno.build.mcu=atmega328p\n');
+  await fs.writeFile(path.join(avrDir, 'platform.txt'), 'name=AVR\n');
+  await assert.rejects(
+    simCapabilities(ctx, { fqbn: 'arduino:avr:uno', platformVersion: '9.9.9' }),
+    (e) => e.code === 'PLATFORM_NOT_INSTALLED' && e.details?.version === '9.9.9',
+  );
+  assert.equal(fetched, 0);
+
+  /* 3. 已装第三方板卡引用了未装的跨厂商 core（vendor:core），同样报 PLATFORM_NOT_INSTALLED 不触发下载 */
+  const customDir = path.join(home, 'packages/custom/hardware/avr/1.0.0');
+  await fs.mkdir(customDir, { recursive: true });
+  await fs.writeFile(path.join(customDir, 'iterb.json'), JSON.stringify({ entry: { version: '1.0.0', toolsDependencies: [] } }));
+  await fs.writeFile(path.join(customDir, 'boards.txt'), 'b.name=Custom\nb.build.mcu=atmega328p\nb.build.core=missingvendor:arduino\n');
+  await fs.writeFile(path.join(customDir, 'platform.txt'), 'name=Custom\n');
+  await assert.rejects(
+    simCapabilities(ctx, { fqbn: 'custom:avr:b' }),
+    (e) => e.code === 'PLATFORM_NOT_INSTALLED' && e.details?.vendor === 'missingvendor' && e.details?.arch === 'avr',
+  );
+  assert.equal(fetched, 0);
+
+  /* 4. 传入已中止的 signal 立即报 ABORTED */
+  const ac = new AbortController();
+  ac.abort('caller-timeout');
+  await assert.rejects(
+    simCapabilities(ctx, { fqbn: 'arduino:avr:uno', signal: ac.signal }),
+    (e) => e.code === 'ABORTED' && e.details?.reason === 'caller-timeout',
+  );
+  assert.equal(fetched, 0);
 });

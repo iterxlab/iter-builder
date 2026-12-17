@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./indexes 的 catalog 查询（findInCatalog：查不到且有索引从未取到时补取一次，仍缺报 INDEX_UNAVAILABLE）、./hosts 的 pickSystem、./download、./extract，core/config 的目录与复用根。
- * [OUTPUT]: 对外提供 packageRoots、ensurePlatform、resolveTools、ensureTool、ensureTools（无依赖多工具受控并发安装）、locateAnyTool、locateAnyTools、TOOL_CONCURRENCY、listInstalledPlatforms、dependedTools、removePlatform，
+ * [OUTPUT]: 对外提供 packageRoots、locatePlatform（仅查本地已安装平台，不联网不下载）、ensurePlatform、resolveTools、ensureTool、ensureTools（无依赖多工具受控并发安装）、locateAnyTool、locateAnyTools、TOOL_CONCURRENCY、listInstalledPlatforms、dependedTools、removePlatform，
  *           pendingPlatformArchive / pendingToolArchives（还没装、将要下载的归档：文件名与索引里的字节数，供下载清单）。
  * [POS]: store 的安装编排层；按“平台 + toolsDependencies”闭包按需安装到 ITERB_HOME/packages（等锁、下载、解包都接 ctx.signal），
  *        已存在于 ITERB_HOME 或已有 Arduino15 的同版本直接复用，离线时只靠本地元数据也能解析闭包。
@@ -147,6 +147,33 @@ async function resolveEntry(ctx, vendor, arch, version) {
     });
   }
   return { found, entry };
+}
+
+/**
+ * 仅定位本地已安装平台（ITERB_HOME 及配置允许复用的 Arduino15 根）；绝不查远端索引或下载归档。
+ * 平台未安装时直接抛出 PLATFORM_NOT_INSTALLED（EXIT.ENV）。
+ * @returns {Promise<{id, vendor, arch, version, dir, entry}>}
+ */
+export async function locatePlatform(ctx, { vendor, arch, version }) {
+  const found = await locate(ctx, [vendor, 'hardware', arch], version);
+  if (!found) {
+    const subject = `platform ${vendor}:${arch}${version ? `@${version}` : ''}`;
+    throw fail('PLATFORM_NOT_INSTALLED', `${subject} is not installed`, {
+      exit: EXIT.ENV,
+      details: { vendor, arch, ...(version ? { version } : {}) },
+      fix: `iterb install ${vendor}:${arch}${version ? `@${version}` : ''}`,
+    });
+  }
+  const meta = await readMeta(found.dir);
+  const entry = meta?.entry ?? { version: found.version, toolsDependencies: [] };
+  return {
+    id: `${vendor}:${arch}`,
+    vendor,
+    arch,
+    version: entry.version ?? found.version,
+    dir: await installedPath(found.dir),
+    entry,
+  };
 }
 
 /**

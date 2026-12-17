@@ -72,10 +72,10 @@ const avrProbes = (extra) => [
 
 test('AVR (avr8js): power cycles of every gap are cold boots, EEPROM survives them, nothing runs while off, millis() runs at host speed, runs repeat exactly and extra observation timers change nothing', { skip: !enabled }, async () => {
   const ctx = await createContext({ quiet: true });
+  const artifact = await prepareSimulation(ctx, { sketch: sketch('inv_avr_clock'), fqbn: AVR, wired: true });
   const caps = await simCapabilities(ctx, { fqbn: AVR });
   assert.equal(caps.lifecycle.powerCycle.supported, true);
   assert.equal(caps.lifecycle.storage.eeprom.preservedOnPowerCycle, true);
-  const artifact = await prepareSimulation(ctx, { sketch: sketch('inv_avr_clock'), fqbn: AVR, wired: true });
   const run = async (extra = []) => {
     const power = [];
     const r = await simulate(ctx, {
@@ -185,8 +185,8 @@ let espRuns = null;
 function esp() {
   espRuns ??= (async () => {
     const ctx = await createContext({ quiet: true });
-    const caps = await simCapabilities(ctx, { fqbn: C3 });
     const artifact = await prepareSimulation(ctx, { sketch: sketch('inv_esp_clock'), fqbn: C3, wired: true });
+    const caps = await simCapabilities(ctx, { fqbn: C3 });
     const run = async (extra = []) => {
       const power = [];
       const r = await simulate(ctx, {

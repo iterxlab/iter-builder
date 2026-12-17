@@ -23,10 +23,10 @@ const sha256 = async (file) => createHash('sha256').update(await readFile(file))
 for (const fqbn of ['esp32:esp32:esp32c3', 'esp32:esp32:esp32s3']) {
   test(`${fqbn} (esp-emu): Preferences commits survive power cycles without leaking into another run`, { skip: process.env.ITERB_E2E !== '1' }, async () => {
     const ctx = await createContext({ quiet: true });
+    const artifact = await prepareSimulation(ctx, { sketch, fqbn, wired: true });
     const caps = await simCapabilities(ctx, { fqbn });
     assert.deepEqual(caps.lifecycle.storage.flash, { preservedOnPowerCycle: true });
     assert.equal(caps.lifecycle.powerCycle.preservesStorage, true);
-    const artifact = await prepareSimulation(ctx, { sketch, fqbn, wired: true });
     const initial = artifact.artifacts.find((a) => a.name.endsWith('.merged.bin'));
     assert.ok(initial, 'the wired artifact has a complete initial flash image');
     const imageBefore = await sha256(initial.path);

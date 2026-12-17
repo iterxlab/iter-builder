@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createContext, simCapabilities, simulate } from '../../src/index.mjs';
+import { createContext, install, simCapabilities, simulate } from '../../src/index.mjs';
 import { adcReadingOk, adcSpecText } from './esp-adc-spec.mjs';
 import { followFirmware } from './follow.mjs';
 
@@ -132,7 +132,9 @@ test('m5stack-core (QEMU): Wire, SPI, LEDC, RMT and ADC through the shim', { ski
  * ESP8266 各板走同一分支（架构没有引擎），留 NodeMCU 一块 */
 for (const fqbn of ['esp32:esp32:esp32s2', 'esp8266:esp8266:nodemcuv2']) {
   test(`${fqbn}: simCapabilities says there is no simulator`, { skip: !enabled }, async () => {
-    const caps = await simCapabilities(await createContext({ quiet: true }), { fqbn });
+    const ctx = await createContext({ quiet: true });
+    await install(ctx, fqbn);
+    const caps = await simCapabilities(ctx, { fqbn });
     assert.equal(caps.engine, null);
     assert.equal(caps.circuit.code, 'SIM_UNSUPPORTED');
   });

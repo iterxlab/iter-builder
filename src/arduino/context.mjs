@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 store/install 的 ensurePlatform/resolveTools/ensureTools/locateAnyTools，./platform 与 ./properties。
- * [OUTPUT]: 对外提供 resolveBoard(ctx, fqbn, opts) → BoardContext {fqbn, props, platform, corePlatform, menus, tools}、
+ * [INPUT]: 依赖 store/install 的 locatePlatform/ensurePlatform/resolveTools/ensureTools/locateAnyTools，./platform 与 ./properties。
+ * [OUTPUT]: 对外提供 resolveBoard(ctx, fqbn, opts) → BoardContext {fqbn, props, platform, corePlatform, menus, tools}（opts.install=false 仅查本地已装平台，不触发下载）、
  *           referencedTools(board, keys)（配方键引用、尚未解析的工具，不安装）、ensureReferencedTools(ctx, board, keys)。
  * [POS]: arduino 的构建上下文装配器；平台 + 引用核心 + 板卡菜单 + 宿主覆盖 + 运行时 + 工具路径合成一张属性表。
  *        工具按需：未安装的工具先放占位标记，只安装被实际配方引用到的那几个。
@@ -8,7 +8,7 @@
  */
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
-import { ensurePlatform, ensureTools, locateAnyTools, resolveTools } from '../store/install.mjs';
+import { ensurePlatform, ensureTools, locateAnyTools, locatePlatform, resolveTools } from '../store/install.mjs';
 import { loadPlatformFiles, parseFqbn, formatFqbn } from './platform.mjs';
 import { HOST, PropertyMap, applyHost, boardProperties, menuOptions } from './properties.mjs';
 
@@ -37,11 +37,14 @@ function chooseMenus(boards, board, options, fqbn) {
 }
 
 /** "vendor:name" 形式的引用（build.core / build.variant）解析到被引用平台。 */
-async function referenced(ctx, value, arch, self) {
+async function referenced(ctx, value, arch, self, { install = true } = {}) {
   if (!value?.includes(':')) return { platform: self, name: value };
   const [vendor, name] = value.split(':');
   if (vendor === self.vendor) return { platform: self, name };
-  return { platform: await ensurePlatform(ctx, { vendor, arch }), name };
+  const platform = install
+    ? await ensurePlatform(ctx, { vendor, arch })
+    : await locatePlatform(ctx, { vendor, arch });
+  return { platform, name };
 }
 
 function timeProps(now = new Date()) {
@@ -82,11 +85,14 @@ function toolProps(props, tools) {
 /**
  * @param {object} ctx  {env, cfg, log}
  * @param {string} fqbn
- * @param {{sketch?: object, buildPath?: string, version?: string}} [opts]
+ * @param {{sketch?: object, buildPath?: string, version?: string, install?: boolean}} [opts]
  */
 export async function resolveBoard(ctx, fqbn, opts = {}) {
   const id = parseFqbn(fqbn);
-  const platform = await ensurePlatform(ctx, { vendor: id.vendor, arch: id.arch, version: opts.version });
+  const install = opts.install !== false;
+  const platform = install
+    ? await ensurePlatform(ctx, { vendor: id.vendor, arch: id.arch, version: opts.version })
+    : await locatePlatform(ctx, { vendor: id.vendor, arch: id.arch, version: opts.version });
   const [files, tools] = await Promise.all([
     loadPlatformFiles(platform.dir, { boardId: id.board }),
     resolveTools(ctx, platform),
@@ -99,8 +105,8 @@ export async function resolveBoard(ctx, fqbn, opts = {}) {
   const menus = chooseMenus(files.boards, id.board, id.options, fqbn);
   const boardMap = boardProperties(files.boards, id.board, menus);
   const [core, variant] = await Promise.all([
-    referenced(ctx, boardMap.get('build.core') ?? 'arduino', id.arch, platform),
-    referenced(ctx, boardMap.get('build.variant'), id.arch, platform),
+    referenced(ctx, boardMap.get('build.core') ?? 'arduino', id.arch, platform, { install }),
+    referenced(ctx, boardMap.get('build.variant'), id.arch, platform, { install }),
   ]);
   const [coreFiles, coreTools] = core.platform === platform
     ? [null, null]

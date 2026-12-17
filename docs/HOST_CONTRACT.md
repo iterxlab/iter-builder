@@ -186,7 +186,7 @@ const ctx = await createContext({
 
 ### 3.1 下载、安装与锁
 
-`build` / `upload` / `prepare` / `simulate` / `simCapabilities` 的 `signal` 贯穿到按需安装：索引刷新、归档下载（与 30 分钟超时合并）、解包、等安装锁。
+`build` / `upload` / `prepare` / `simulate` 的 `signal` 贯穿到按需安装：索引刷新、归档下载（与 30 分钟超时合并）、解包、等安装锁。`simCapabilities` 为纯本地只读查询，绝不触发联网索引刷新或平台安装。
 
 - 取消时请求立即中止、半截的 `.part` 删除、锁释放，抛 `IterError` `ABORTED`（`details.reason` = abort 的字符串 reason，非字符串记 `'stopped'`）。
   已经在跑的仿真被取消不是错误（§3 上面的规则）；只有安装阶段被取消才抛 `ABORTED`。
@@ -635,7 +635,7 @@ ESP Arduino `analogRead` / `analogReadMilliVolts` 接管先询问固定 SDK 的�
 | `simPinObservations()` | MCU 引脚可断言状态的纯数据目录（§19）；无须指定板卡或运行引擎 |
 | `simDescriptors()` | 内置描述文件（type → 纯数据副本，§13） |
 | `simDriverBypasses()` | ESP32 族链接审计里绕开固件替身的驱动（纯数据，§19.1）；无须指定板卡或读 ELF |
-| `simCapabilities(ctx, {fqbn, platformVersion?, signal?})` | 不编译、不运行，只解析板卡（平台没装会先装平台本体，不装工具）：`{fqbn, mcu, engine, reason?, clock, circuit: {supported, code?, reason?}, capabilities, deviceTypes, eeprom: {size} \| null, lifecycle, random}`（`lifecycle` 见 §1，`random` 见 §17）；没有仿真器时 `engine: null`、`clock: null`；`capabilities` / `deviceTypes` 与 simulate 建端口用的是同一张表 |
+| `simCapabilities(ctx, {fqbn, platformVersion?, signal?})` | 不编译、不运行、不联网下载，只读本地已安装平台（平台未装报 `PLATFORM_NOT_INSTALLED`）：`{fqbn, mcu, engine, reason?, clock, circuit: {supported, code?, reason?}, capabilities, deviceTypes, eeprom: {size} \| null, lifecycle, random}`（`lifecycle` 见 §1，`random` 见 §17）；没有仿真器时 `engine: null`、`clock: null`；`capabilities` / `deviceTypes` 与 simulate 建端口用的是同一张表 |
 
 错误一律是 `IterError`：`{code, message, fix?, details?, exit}`；`code` 稳定，可据此映射原因码。
 

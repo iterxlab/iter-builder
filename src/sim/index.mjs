@@ -38,7 +38,7 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { inspect } from 'node:util';
-import { withSignal } from '../core/abort.mjs';
+import { throwIfAborted, withSignal } from '../core/abort.mjs';
 import { CLOCKS } from './clocks.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
 import { exists, sha256File, writeFileAtomic } from '../core/fsx.mjs';
@@ -737,14 +737,15 @@ function randomCaps(engine, missing) {
 }
 
 /**
- * 按 FQBN 查仿真能力，不编译、不运行固件：只解析板卡（平台没装会先装平台本体，不装工具）。
+ * 按 FQBN 查仿真能力，不编译、不运行固件：只读本地已安装平台（平台未装直接报 PLATFORM_NOT_INSTALLED，绝不隐式下载或安装归档）。
  * @returns {{schema, fqbn, mcu, engine: string|null, reason?, clock: {controlled, reason?}|null, circuit: {supported, code?, reason?}, capabilities: string[], deviceTypes: string[], eeprom: {size}|null, lifecycle, random}}
  *   capabilities 是电路能用的端口能力（circuit.supported 为 false 时为空），deviceTypes 是需求全部被满足的设备类型；时钟与 simulate 结果的 clock 同源（CLOCKS）。
  *   random：{seed: {supported: true, default, requires: 'circuit', level, via, sources}, reproducible: {sequence, timing, reason?}} | {seed: {supported: false, reason}}（见 randomCaps）。
  */
 export async function simCapabilities(ctx, { fqbn, platformVersion, signal }) {
   ctx = withSignal(ctx, signal);
-  const board = await resolveBoard(ctx, fqbn, { version: platformVersion });
+  throwIfAborted(ctx.signal, 'simCapabilities');
+  const board = await resolveBoard(ctx, fqbn, { version: platformVersion, install: false });
   const mcu = board.props.resolve('build.mcu'); const chip = board.props.resolve('build.chip');
   const native = engineFor(board.id.arch, mcu, chip);
   const renode = native ? null : (await loadRenodeMod()).renodeProfile(board);
