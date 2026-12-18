@@ -30,7 +30,7 @@ import { download } from '../../store/download.mjs';
 import { extractArchive } from '../../store/extract.mjs';
 import { createCpuTrace } from '../esp/cpu-trace.mjs';
 import { elfFunctionsFromFile } from '../esp/link-audit.mjs';
-import { createPadAnalog } from '../esp/pad-analog.mjs';
+import { createEspCosim } from '../esp/cosim.mjs';
 import { createEspPort } from '../esp/port.mjs';
 import { DeepSleep, ESPEMU_NATIVE_LIGHT_WAKE, ESPEMU_NATIVE_WAKE, LIGHT_SLEEP_GAP } from '../esp/sleep.mjs';
 import { PHASE, runPort } from '../world/port.mjs';
@@ -42,7 +42,7 @@ const RELEASE = {
   checksum: 'SHA-256:04c1dd3e394234fd932561dabf78002cfbbfad9bb4a681cb20807be28eff7845', size: 5553285,
   fileName: 'esp-emu-1.3.0-wasm.tar.gz',
 };
-export const ESPEMU_CHIPS = new Set(['esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
+export const ESPEMU_CHIPS = new Set(['esp32', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
 const HEADLESS_BATCH = 20_000;
 /* 主机掌握的时钟（HOST_CONTRACT §4.1 clock；esp-emu 1.1.0 起，docs/guides/BROWSER.md “Host-controlled clock”，espressif/esp-emulator#50）：
  *   run_until(n) 最多走 n 个周期的模拟时间；CPU 在等中断（WAITI / WFI）时快进到唤醒或到 n，先到者为准，到 n 时还在等的核留在等待里，下一次调用接着等。
@@ -237,7 +237,7 @@ async function cpuTraceFor(cpu, elfFile, every) {
 /* 一次 run_until 走过的周期（cycles() 的增量）。越过请求是模拟器没守住边界（SIM_UNSUPPORTED，details.gap 'deadline-overshoot'）；
  * 一个周期都没走、又没有停机或复位请求，是模拟器停在了主机不知道的状态（BROWSER.md 列的其余提前停止原因——断点指令、等待虚拟器件应答——这里都没有用到），
  * 再请求也不会前进：两种情况都如实报错，不重试 */
-function advanced(emu, before, asked, chip, atUs, deadlineUs) {
+function advanced(emu, before, asked, chip, atUs, deadlineUs, cosimWaiting = false) {
   const elapsed = emu.cycles() - before;
   if (elapsed > asked) {
     throw fail('SIM_UNSUPPORTED', `esp-emu ${RELEASE.version} ran ${elapsed} cycles on ${chip} for a run_until bound of ${asked} at ${atUs} µs, past the host deadline at ${deadlineUs} µs`, {
@@ -245,7 +245,7 @@ function advanced(emu, before, asked, chip, atUs, deadlineUs) {
       details: { engine: 'esp-emu', engineVersion: RELEASE.version, chip, gap: 'deadline-overshoot', atUs, deadlineUs, asked, elapsed },
     });
   }
-  if (elapsed === 0 && asked > 0 && !emu.faulted() && !emu.needs_restart()) {
+  if (elapsed === 0 && asked > 0 && !emu.faulted() && !emu.needs_restart() && !cosimWaiting) {
     throw fail('SIM_ENGINE_BROKEN', `esp-emu ${RELEASE.version} did not advance on ${chip} at ${atUs} µs: run_until(${asked}) ran no cycles without a fault or a restart request`, {
       exit: EXIT.ENV, details: { engine: 'esp-emu', engineVersion: RELEASE.version, chip, atUs, asked },
     });
@@ -300,8 +300,8 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
       });
     }
   };
-  /* 模拟输入脚的电压写在模拟器的焊盘上（esp/pad-analog：联合仿真的 AnalogDrive），固件自己的 ADC 驱动去读；联合仿真只在电路真给了电压时才挂上 */
-  const pads = createPadAnalog({ chip, version: RELEASE.version });
+  /* 联合仿真路由器（esp/cosim.mjs）：承载 C3/C5/C6/H2/P4/S3 的模拟焊盘电压以及 S3/P4 的硬件 I2C/DVP 摄像头桥接；经典 ESP32 的 ADC 走替身 A 帧，不占焊盘 */
+  let cosim = null;
   const onWifiFrame = (frame) => wifi?.onFrame?.(frame);
   /* 攒下的固件输出交给主机（行协议、串口） */
   const deliver = () => { const out = pending; pending = ''; if (out) hostlink.feed(out); };
@@ -318,7 +318,8 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
       nativeSleep = false;
       emu.restart(); hostlink.reset(); port.sleep.forgetWake(); port.boot.restart('firmware');
     }
-    pads.drain();
+    cosim?.drain(clockUs);
+    cosim?.tick(clockUs);
     if (wifi) {
       const tx = emu?.wifi_tx_drain();
       if (tx?.length) splitWifiFrames(tx, onWifiFrame);
@@ -330,15 +331,14 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
     /* 观测不截断批次：运行循环只按输入阶段的定时器定这一步的终点，观测由 step 在每批之后补读（McuPort.observeBefore） */
     observeAcross: true,
     input: (pin, level) => emu?.gpio_set_input(Number(pin.slice(4)), Boolean(level)),
-    /* 设备给的电压（伏）：写到焊盘上，固件下一次采样读到；在输入定时器的截止上生效，与引脚电平同一时刻。
-     * 固件的 SDK 读不到这只脚（C3 的 ADC2）、或读数缺了实物上的仲裁（S3 的 ADC2）由 port.adc.wired 静态判断成警告（esp/adc.mjs） */
+    /* 设备给的电压（伏）：C3/C5/C6/H2/P4/S3 写到模拟器焊盘上，经典 ESP32 无 SAR ADC 模型，由替身 A 帧从 port.analogs 读取。 */
     analog: (pin, volts) => {
       port.adc.wired(pin);
-      pads.drive(Number(pin.slice(4)), volts);
+      if (chip !== 'esp32') cosim?.driveAnalog(Number(pin.slice(4)), volts);
     },
-    boot() { baseUs = clockUs; ran = 0; pending = ''; emu = makeEmulator(flash); pads.bind(emu); perUs = emu.cycles_per_us(); applyWifi(); },
+    boot() { baseUs = clockUs; ran = 0; pending = ''; emu = makeEmulator(flash); cosim?.bind(emu); perUs = emu.cycles_per_us(); applyWifi(); },
     /* 整机断电：Flash 留作下次上电（世界层经 transitionPower 已先交出攒下的输出，直接 powerOff 的调用方在这里补交） */
-    halt() { deliver(); flash = emu.flash_state(); emu.free(); emu = null; pads.bind(null); asleep = false; nativeSleep = false; port.sleep.powerLost(); hostlink.reset({ releaseRmtPins: false }); hostlink.releaseHolds(); },
+    halt() { deliver(); flash = emu.flash_state(); emu.free(); emu = null; cosim?.bind(null); asleep = false; nativeSleep = false; port.sleep.powerLost(); hostlink.reset({ releaseRmtPins: false }); hostlink.releaseHolds(); },
     /* 世界层应用整机断电（设备门控、引脚释放、power 事件）之前，先把这一批里固件已经做了的事交给主机：设备在断电之前看到它们 */
     transitionPower(on, apply) { if (!on && emu) deliver(); apply(); },
     idleTo: (us) => { clockUs = Math.max(clockUs, us); },
@@ -351,6 +351,7 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
       if (asleep) { port.observeBefore(targetUs); clockUs = Math.max(clockUs, targetUs); return; }
       /* 模拟器自己睡着（深睡、浅睡的快进窗口里）：一步可能跨很长的睡眠（运行循环不切片），唤醒或离开窗口之后交还运行循环，醒着的部分照常按时间片推进 */
       const sleeping = nativeSleep || lightCoarse() > 0;
+      let zeroCosimPumps = 0;
       while (clockUs < stopUs && emu && !asleep && !port.stopped && !(sleeping && !nativeSleep && lightCoarse() === 0)) {
         /* 只请求截止前能完成的整周期，且不越过下一个网格点（模拟器自己睡着时是 SLEEP_BATCH 的网格，也落在 BATCH 网格上；浅睡另不越过快进窗口的终点）。定时器落在两个 CPU 周期之间时，先交还调度器；
          * ran 保留原相位，下次仍从同一个周期基准、同一个网格继续。 */
@@ -361,9 +362,18 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
         if (batch <= 0) { clockUs = stopUs; break; }
         const before = emu.cycles();
         const out = emu.run_until(batch);
-        ran += advanced(emu, before, batch, chip, clockUs, stopUs);
+        const awaiting = Boolean(emu.cosim_awaiting_device?.());
+        const delta = advanced(emu, before, batch, chip, clockUs, stopUs, awaiting && zeroCosimPumps < 64);
+        ran += delta;
         clockUs = baseUs + ran / perUs;
         if (out) pending += out;
+        if (awaiting) {
+          zeroCosimPumps = delta === 0 ? zeroCosimPumps + 1 : 0;
+          emu.cosim_service?.();
+          cosim?.drain(clockUs);
+        } else {
+          zeroCosimPumps = 0;
+        }
         /* 这一批越过的观测按各自时刻补读：它们看到的是网格点交付之前的世界（与截在那一刻时相同） */
         port.observeBefore(clockUs);
         if (port.stopped) break;
@@ -377,6 +387,7 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
     },
   };
   const { port, hostlink } = createEspPort({ engine: 'esp-emu', chip, aliases, seed, hw, write: (b) => emu?.uart_input(new Uint8Array(b)), onConsole: emit });
+  cosim = createEspCosim({ chip, version: RELEASE.version, port });
   port.sleep = new DeepSleep({
     port, hostlink, nativeWake: ESPEMU_NATIVE_WAKE[chip], nativeLightWake: ESPEMU_NATIVE_LIGHT_WAKE[chip], lightGap: LIGHT_SLEEP_GAP[chip],
     /* 入睡时刻是发出睡眠请求的那一批的网格点（只由固件的周期数决定）：clockUs 在 hostlink.feed 之前已推进到这一刻 */
@@ -398,7 +409,7 @@ export function createEmuPort({ makeEmulator, emit, chip, aliases, seed, trace =
   return {
     port,
     flush: () => { if (emu) deliver(); },
-    free: () => { if (emu) { emu.free(); emu = null; pads.bind(null); asleep = false; nativeSleep = false; } },
+    free: () => { if (emu) { emu.free(); emu = null; cosim?.bind(null); asleep = false; nativeSleep = false; } },
     fault: () => fault,
   };
 }

@@ -209,10 +209,11 @@ async function readMatchingElfSymbols(elfFile, filterRe) {
  *  例如 i2s_channel_init_pdm_tx_mode 会被 ESP_I2S 库无条件带进来，不能作判据
  * ------------------------------------------------------------------ */
 const ESP32_CHIPS = ['esp32', 'esp32s3', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4'];
+/* 摄像头器件在 S3/P4 上由 esp-emu 硬件 I2C/DVP 联合仿真接管，在经典 ESP32 上由 esp_camera_* 替身接管，不受 i2c-idf 规则误杀 */
+const COSIM_CAMERA_CHIPS = new Set(['esp32', 'esp32s3', 'esp32p4']);
+const CAMERA_DEVICE_TYPES = new Set(['ov2640', 'ov5640', 'ov3660', 'gc2145']);
 
 const RULES = [
-  { id: 'wifi', chips: ['esp32'], symbols: ['esp_wifi_init'],
-    stall: 'it uses Wi-Fi, and the Wi-Fi stack aborts and reboots under classic ESP32 QEMU (no radio model)', fix: 'simulate Wi-Fi firmware on ESP32-C3/S3/C5/C6' },
   { id: 'ble', chips: ['esp32c5', 'esp32c6', 'esp32h2'], symbols: ['nimble_port_init'],
     stall: 'it uses BLE, and the NimBLE stack on this chip talks to the controller through memory pools the simulator does not model, so initialisation loops on "NimBLE: Received status 0"', fix: 'simulate BLE firmware on ESP32, ESP32-S3 or ESP32-C3' },
   { id: 'parlio', chips: ESP32_CHIPS, symbols: ['parlio_tx_unit_transmit'], victim: { type: 'ws2812' },
@@ -246,12 +247,12 @@ const RULES = [
     why: 'the IDF I2C driver goes around the Arduino Wire HAL', fix: 'use the Arduino Wire library' },
   { id: 'i2s-legacy', chips: ESP32_CHIPS, symbols: ['i2s_driver_install'], victim: { needs: 'i2s' },
     why: 'the legacy driver/i2s.h API goes around the firmware shim', fix: 'use ESP_I2S or the driver/i2s_std.h API' },
-  /* IDF 的 ADC 驱动（esp_adc/adc_oneshot.h、adc_continuous.h），只在经典 ESP32 上是绕开：它跑在 QEMU 上，没有可写的焊盘，接线电压只经替身接管的 analogRead / analogReadMilliVolts 到达固件；
+  /* IDF 的 ADC 驱动（esp_adc/adc_oneshot.h、adc_continuous.h），只在经典 ESP32 上是绕开：esp-emu 1.3.0 未建模经典 ESP32 SAR ADC，接线电压经替身接管的 analogRead / analogReadMilliVolts 到达固件；
    *  接管后核心的 __analogRead 与它调用的 adc_oneshot_read 被 --gc-sections 去掉，所以 ELF 里有 adc_oneshot_read / adc_continuous_read 就是固件自己调了 IDF 驱动
    *  （2026-11-25 两份真实 S3 ELF 的链接证据：只用 analogRead 的没有，直接用 adc_oneshot 的有；Arduino 的 analogContinuous 也经 adc_continuous_read）。
-   *  esp-emu 芯片上电压写在模拟器的焊盘上（esp/pad-analog.mjs），IDF 驱动与 analogRead 读到同一个值，不在这条规则里。 */
+   *  其他 esp-emu 芯片（C3/S3/C5/C6/H2/P4）上电压写在模拟器的焊盘上（esp/cosim.mjs），IDF 驱动与 analogRead 读到同一个值，不在这条规则里。 */
   { id: 'adc-idf', chips: ['esp32'], symbols: ['adc_oneshot_read', 'adc_continuous_read'], victim: { needs: 'adc' },
-    why: 'on classic ESP32 (QEMU) the wired voltage reaches only the Arduino analogRead HAL; the IDF ADC driver (adc_oneshot / adc_continuous) reads the QEMU ADC instead',
+    why: 'on classic ESP32 the wired voltage reaches only the Arduino analogRead HAL; the IDF ADC driver (adc_oneshot / adc_continuous) reads the unmodelled SAR ADC instead',
     fix: 'read the pin with analogRead() or analogReadMilliVolts()' },
 ];
 
@@ -409,8 +410,12 @@ function missingTakeovers({ mcu, symbols, circuit }) {
 const hitsVictim = (victim, device) => (victim.type ? device.type === victim.type : device.def.needs.includes(victim.needs));
 
 function bypassFinding(rule, found, circuit, mcu) {
-  const victims = circuit.devices.filter((d) => hitsVictim(rule.victim, d));
-  if (!victims.length) return { warning: { driver: rule.id, symbols: found, message: `firmware on ${mcu}: ${rule.why}; nothing in this circuit depends on it, but such a device would receive no data` } };
+  const cameraI2cBridged = rule.id === 'i2c-idf' && COSIM_CAMERA_CHIPS.has(mcu);
+  const victims = circuit.devices.filter((d) => hitsVictim(rule.victim, d) && !(cameraI2cBridged && CAMERA_DEVICE_TYPES.has(d.type)));
+  if (!victims.length) {
+    if (cameraI2cBridged && circuit.devices.some((d) => CAMERA_DEVICE_TYPES.has(d.type))) return {};
+    return { warning: { driver: rule.id, symbols: found, message: `firmware on ${mcu}: ${rule.why}; nothing in this circuit depends on it, but such a device would receive no data` } };
+  }
   const names = victims.map((d) => `${d.id} (${d.type})`).join(', ');
   return {
     error: fail('SIM_DEVICE_UNSUPPORTED', `${names} would receive no data on ${mcu}: ${rule.why}`, {

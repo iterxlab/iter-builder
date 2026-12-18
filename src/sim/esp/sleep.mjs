@@ -355,6 +355,7 @@ export class DeepSleep {
 
 /* 各芯片深睡能用的唤醒源（ESP-IDF 3.3.12 随库 soc_caps.h：SOC_PM_SUPPORT_EXT0_WAKEUP / EXT1_WAKEUP / TOUCH_SENSOR_WAKEUP、SOC_GPIO_SUPPORT_DEEPSLEEP_WAKEUP、SOC_ULP_SUPPORTED） */
 const CHIP_WAKE = {
+  esp32: ['timer', 'ext0', 'ext1', 'touch', 'ulp'],
   esp32c3: ['timer', 'gpio'], esp32c5: ['timer', 'ext1', 'gpio', 'ulp'], esp32c6: ['timer', 'ext1', 'gpio', 'ulp'],
   esp32h2: ['timer', 'ext1'], esp32p4: ['timer', 'ext1', 'gpio', 'touch', 'ulp'], esp32s3: ['timer', 'ext0', 'ext1', 'touch', 'ulp'],
 };
@@ -382,12 +383,14 @@ export function deepSleepCaps(chip) {
 
 /* 浅睡能用的唤醒源（ESP-IDF 3.3.12 随库 esp_sleep.h 与 soc_caps.h：定时、GPIO（esp_sleep_enable_gpio_wakeup）、UART 各芯片都有；Wi-Fi / BT 随射频；ext0 / ext1 / touch / ulp 同深睡） */
 const CHIP_LIGHT_WAKE = {
+  esp32: ['timer', 'ext0', 'ext1', 'gpio', 'uart', 'touch', 'ulp', 'wifi', 'bt'],
   esp32c3: ['timer', 'gpio', 'uart', 'wifi', 'bt'], esp32c5: ['timer', 'ext1', 'gpio', 'uart', 'wifi', 'bt', 'ulp'], esp32c6: ['timer', 'ext1', 'gpio', 'uart', 'wifi', 'bt', 'ulp'],
   esp32h2: ['timer', 'ext1', 'gpio', 'uart', 'bt'], esp32p4: ['timer', 'ext1', 'gpio', 'uart', 'touch', 'ulp'], esp32s3: ['timer', 'ext0', 'ext1', 'gpio', 'uart', 'touch', 'ulp', 'wifi', 'bt'],
 };
 /* 浅睡在 esp-emu 1.2.0 上不返回的芯片：2026-11-26 用同一份小固件实测（esp_sleep_enable_timer_wakeup(2 s) + esp_light_sleep_start()，不接电路，Arduino-ESP32 3.3.12）。
  * 上游发布说明称 C6 的浅睡可由 RTC 定时器与 LP 核唤醒，Arduino 固件实测仍中断看门狗超时 */
 export const LIGHT_SLEEP_GAP = Object.freeze({
+  esp32: 'esp-emu 1.3.0 light sleep is not modeled on classic ESP32; only ESP32-C3 timer light sleep is natively supported',
   esp32s3: 'esp-emu 1.2.0 does not return from esp_light_sleep_start on ESP32-S3: Interrupt wdt timeout on CPU1, then the panic reset loops (probed 2026-11-26)',
   esp32c5: 'esp-emu 1.2.0 does not return from esp_light_sleep_start on ESP32-C5: Interrupt wdt timeout on CPU0, then the panic reset loops (probed 2026-11-26)',
   esp32c6: 'esp-emu 1.2.0 does not return from esp_light_sleep_start on ESP32-C6: Interrupt wdt timeout on CPU0, then the panic reset loops (probed 2026-11-26)',

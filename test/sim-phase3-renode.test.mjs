@@ -336,7 +336,7 @@ test('renodeScript: generates timed RunFor, init register writes, GDB server mod
  *  7. 5 大引擎受控时钟边界与 simCapabilities 离线一致性
  * ================================================================== */
 
-test('clock boundary & simCapabilities: esp-emu covers C3/C5/C6/H2/P4/S3 on controlled clock, classic ESP32 stays wall-clock, new Renode profiles report controlled headless', async (t) => {
+test('clock boundary & simCapabilities: esp-emu covers ESP32/C3/C5/C6/H2/P4/S3 on controlled clock, QEMU stays wall-clock (--gdb), new Renode profiles report controlled headless', async (t) => {
   /* 5 大引擎 CLOCKS 真相核对 */
   for (const engine of ['avr8js', 'rp2040js', 'esp-emu', 'renode']) {
     assert.deepEqual(CLOCKS[engine], { controlled: true }, `${engine} clock`);
@@ -344,9 +344,9 @@ test('clock boundary & simCapabilities: esp-emu covers C3/C5/C6/H2/P4/S3 on cont
   assert.equal(CLOCKS.qemu.controlled, false);
   assert.match(CLOCKS.qemu.reason, /wall clock/);
 
-  /* ESP32 路由边界：C3/C5/C6/H2/P4/S3 走 esp-emu，经典 esp32 不在 ESPEMU_CHIPS 且在 QEMU_CHIPS */
-  assert.deepEqual([...ESPEMU_CHIPS].sort(), ['esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
-  assert.equal(ESPEMU_CHIPS.has('esp32'), false);
+  /* ESP32 路由边界：ESP32/C3/C5/C6/H2/P4/S3 默认走 esp-emu，经典 esp32 在 QEMU_CHIPS 中保留作 --gdb 回退 */
+  assert.deepEqual([...ESPEMU_CHIPS].sort(), ['esp32', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
+  assert.equal(ESPEMU_CHIPS.has('esp32'), true);
   assert.equal(QEMU_CHIPS.esp32, 'xtensa');
 
   /* simCapabilities 离线夹具验证新增 Renode 档案 */

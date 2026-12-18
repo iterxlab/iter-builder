@@ -1181,14 +1181,13 @@ test('ESP32-C3: hardware random numbers follow the run seed (esp_random, esp_fil
 
 test('ESP32-S3: hardware random numbers follow the run seed (esp_random, esp_fill_random, random(), global constructor, timer ISR, both cores, power cycle)', { skip: !enabled }, () => checkSeededRandom('esp32:esp32:esp32s3', [0, 1]));
 
-/* 经典 ESP32 走 QEMU（墙钟）：同一份替身，随机数序列同样由种子决定；时序跟着宿主墙钟，不可复现（clock.controlled false），所以不比 micros 行。
- * QEMU 上这个草图的硬件定时器中断不触发（isr n=0），中断那一行不比 */
-test('ESP32 classic (QEMU): the random sequence follows the run seed although the clock is the wall clock', { skip: !enabled }, async () => {
+/* 经典 ESP32 迁入 esp-emu（受控时钟）：随机数序列由种子决定且时钟可控（clock.controlled === true） */
+test('ESP32 classic (esp-emu): the random sequence follows the run seed on a controlled clock', { skip: !enabled }, async () => {
   const ctx = await createContext({ quiet: true });
   const artifact = await prepareSimulation(ctx, { sketch: sketch('esp_random'), fqbn: 'esp32:esp32:esp32', wired: true });
   const go = (seed) => simulate(ctx, { artifact, duration: '30s', until: 'done', seed, circuit: { devices: [{ id: 'led', type: 'led', pins: { pin: 'GPIO5' } }] } });
   const first = await go(20261111); const again = await go(20261111);
-  assert.deepEqual([first.stoppedBy, first.clock.controlled], ['until', false]);
+  assert.deepEqual([first.stoppedBy, first.clock.controlled], ['until', true]);
   assert.deepEqual(first.random, { level: 'library', via: 'hal-shim', seed: 20261111 });
   const expected = expectedRandomLines(20261111, 1);
   for (const label of ['hw', 'fill', 'arduino', 'seeded-adc']) {

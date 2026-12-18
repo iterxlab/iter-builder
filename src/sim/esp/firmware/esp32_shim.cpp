@@ -2008,14 +2008,8 @@ esp_err_t __wrap_rmt_del_encoder(rmt_encoder_handle_t enc) { return enc->del(enc
 esp_err_t __wrap_rmt_encoder_reset(rmt_encoder_handle_t enc) { return enc->reset(enc); }
 
 /* 一次发送：循环调用户编码器直到 COMPLETE，再发结束帧；按波形时长真实占用时间，固件不会比灯带快；结束回调在调用者任务里触发。
- * 经典 ESP32（QEMU）：主机时间是墙钟，主机在收到结束帧时才开始放这一帧，串口批量到达时比固件晚；固件只按自己的时钟等波形时长，
- * 之后的输出（串口文字、下一帧）可能与这一帧同一批到达主机，主机还没放完灯带就看见了后面的输出（until 停在那里时最后一帧没放完）。
- * 所以结束帧带 RMT_END_ACK，等主机在这一帧放完的时刻回复再返回；esp-emu 的主机按固件时间处理帧，原样按波形时长等 */
-#if CONFIG_IDF_TARGET_ESP32
-static const bool RMT_HOST_PACED = true;
-#else
+ * 经典 ESP32 已迁入受控时钟 esp-emu，与 C3/S3 相同按固件虚拟时间 waitMicros 等待波形放完，不再需要墙钟主机确认（RMT_END_ACK）。 */
 static const bool RMT_HOST_PACED = false;
-#endif
 static const uint8_t RMT_END = 1, RMT_END_ACK = 2;
 esp_err_t __wrap_rmt_transmit(rmt_channel_handle_t handle, rmt_encoder_handle_t enc, const void *payload, size_t size, const rmt_transmit_config_t *cfg) {
   if (cfg->loop_count) return ESP_ERR_NOT_SUPPORTED;
@@ -2701,3 +2695,10 @@ esp_err_t __wrap_esp_wifi_internal_tx_by_ref(wifi_interface_t ifx, void *buffer,
 }
 }  // extern "C"
 #endif
+
+/* 摄像头按需替身单元（esp32_shim_camera.cpp）共用的 v 帧收发入口，复用替身主体的 UART0 帧锁与回复等待 */
+extern "C" size_t iterb_cam_call(const uint8_t *req, size_t reqLen, uint8_t *resp, size_t respCap) {
+  Call call;
+  Frame('v').bytes(req, reqLen);
+  return awaitReply(resp, respCap);
+}

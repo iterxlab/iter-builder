@@ -42,7 +42,7 @@ test('elfSymbols rejects anything that is not a 32-bit little-endian ELF', () =>
 });
 
 test('a firmware that cannot run blocks whatever the circuit holds', () => {
-  const cases = [['esp32', 'esp_wifi_init'], ['esp32c6', 'nimble_port_init'], ['esp32c5', 'nimble_port_init'], ['esp32h2', 'nimble_port_init']];
+  const cases = [['esp32c6', 'nimble_port_init'], ['esp32c5', 'nimble_port_init'], ['esp32h2', 'nimble_port_init']];
   for (const [mcu, symbol] of cases) {
     const { blocker } = judgeSymbols({ mcu, symbols: new Set([symbol]), circuit: circuit(device('led', 'led', ['gpio-out'])) });
     assert.equal(blocker?.code, 'SIM_FIRMWARE_UNSUPPORTED', mcu);
@@ -51,7 +51,7 @@ test('a firmware that cannot run blocks whatever the circuit holds', () => {
 });
 
 test('the same stack on a chip that runs it is not flagged', () => {
-  for (const [mcu, symbol] of [['esp32c3', 'nimble_port_init'], ['esp32s3', 'nimble_port_init'], ['esp32', 'nimble_port_init'], ['esp32c3', 'esp_wifi_init'], ['esp32c6', 'esp_wifi_init']]) {
+  for (const [mcu, symbol] of [['esp32c3', 'nimble_port_init'], ['esp32s3', 'nimble_port_init'], ['esp32', 'nimble_port_init'], ['esp32', 'esp_wifi_init'], ['esp32c3', 'esp_wifi_init'], ['esp32c6', 'esp_wifi_init']]) {
     assert.deepEqual(judgeSymbols({ mcu, symbols: new Set([symbol]), circuit: circuit() }), { blocker: null, stall: null, unsupported: [], warnings: [] }, `${mcu} ${symbol}`);
   }
 });

@@ -24,9 +24,10 @@
  *           （FQBN 不变且没有替身源文件/属性：AVR、RP2040 不接电路、其余架构不接电路且 FQBN 不变），宿主据此决定先等设备构建再采用。
  *           另导出纯数据与纯函数供离线回归：CLOCKS、firmwareOf、overlayFlash、planCircuit、worldBinder、circuitResult、bootResult（AVR 另带 boot.startup：熔丝换算的上电复位时间与 bootloader 未执行的事实）、avrBootloaderFact、sleepResult、randomResult、seedOf、radioResult、verdict、liveControl、acceptEarlyStimuli、mergeProperties、simMenuChoices、idfBootHz、reuseArtifact（不进包入口 index.mjs）。
  * [POS]: sim 的入口；先构建（ESP32 自动切仿真变体：DIO Flash、P4 v3 芯片版本、Serial 走 UART、QEMU 上 CPU 频率取 IDF 启动频率以免运行中换频丢节拍），再按 build.mcu / build.chip / 板卡档案选引擎：
- *        AVR → avr8js，ESP32-C3/C5/C6/H2/P4/S3 → Espressif esp-emu（WASM），经典 ESP32 → Espressif QEMU，
+ *        AVR → avr8js，ESP32 / ESP32-C3/C5/C6/H2/P4/S3 → Espressif esp-emu（WASM；经典 ESP32 仅 --gdb 时回退 QEMU），
+ *        ESP8266 / ESP8285 → esp8266-wasm（受控虚拟时钟 WASM 内核 + MMIO 替身），
  *        RP2040 → rp2040js + 官方 bootrom，
- *        ARM（STM32F1 / STM32F4 / SAMD21 / UNO R4 WiFi / Due / Wio Terminal）→ Renode；其余（含 ESP32-S2、ESP8266）诚实返回 SIM_UNSUPPORTED，编译与烧录不受影响。
+ *        ARM（STM32F1 / STM32F4 / SAMD21 / UNO R4 WiFi / Due / Wio Terminal）→ Renode；其余（含 ESP32-S2）诚实返回 SIM_UNSUPPORTED，编译与烧录不受影响。
  *        串口时间线：给了电路且接上时结果带 serialTimeline {segments: [{us, text}], truncated}，按行切段、带首字符的固件时刻，拼接即 serial（字段含义不变）。
  *        会话层统一：--until 提前结束、--expect 断言（CI）、--gdb 远程调试（QEMU / Renode / rp2040js）、--circuit 外设世界（可接 McuPort 的引擎，ESP 家族在上电前做链接审计）、外部 signal 体面收尾；串口经 onSerial 实时交给调用方。
  *        unsupported='report'（宿主用）：接不了的设备不让整次失败，列入 unsupported[]（code 见 docs/HOST_CONTRACT.md），指向它们的断言 ok:null；固件级阻断照旧抛错。
@@ -60,6 +61,8 @@ import { espCaps } from './esp/port.mjs';
 import { deepSleepCaps, lightSleepCaps } from './esp/sleep.mjs';
 import { DEFAULT_SEED, SEEDED_ENTRIES } from './esp/random.mjs';
 import { espSimVariant } from './esp/variant.mjs';
+import { esp8266Caps } from './esp8266/port.mjs';
+import { esp8266SimVariant } from './esp8266/variant.mjs';
 import { rp2040SimVariant } from './rp2040/variant.mjs';
 import { unprobed, unverifiable } from './world/checks.mjs';
 import { mediaRootsOf } from './world/media.mjs';
@@ -71,6 +74,7 @@ const loadDevicesMod = lazyMod('./devices/index.mjs');
 const loadCircuitMod = lazyMod('./world/circuit.mjs');
 const loadAvrMod = lazyMod('./engines/avr.mjs');
 const loadEspEmuMod = lazyMod('./engines/espemu.mjs');
+const loadEsp8266Mod = lazyMod('./engines/esp8266.mjs');
 const loadQemuMod = lazyMod('./engines/qemu.mjs');
 const loadRenodeMod = lazyMod('./engines/renode.mjs');
 const loadRenodeSessionMod = lazyMod('./engines/renode/session.mjs');
@@ -79,7 +83,8 @@ const loadCmakeMod = lazyMod('../build/cmake/index.mjs');
 
 /* 引擎路由表（仅芯片名集合，免提前加载 5 个仿真引擎与 avr8js/rp2040js；实际能力与运行参数仍唯一来自各引擎模块）。 */
 const AVR_MCU_NAMES = new Set(['atmega328p', 'atmega328', 'atmega168', 'atmega2560', 'atmega1280', 'atmega32u4']);
-const ESPEMU_CHIP_NAMES = new Set(['esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
+const ESPEMU_CHIP_NAMES = new Set(['esp32', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
+const ESP8266_MCU_NAMES = new Set(['esp8266', 'esp8285']);
 const QEMU_CHIP_NAMES = new Set(['esp32', 'esp32s3', 'esp32c3']);
 const RP2040_CHIP_NAMES = new Set(['rp2040']);
 
@@ -100,7 +105,7 @@ const RP2040_CHIP_NAMES = new Set(['rp2040']);
 const SIM_OPTIONS = [
   { menu: 'FlashMode', engines: ['qemu'], pick: (o) => o.id === 'dio' },
   { menu: 'ChipVariant', pick: (o) => o.id === 'postv3' },
-  { menu: 'CDCOnBoot', pick: (o) => /^disabled$/i.test(o.label) },
+  { menu: 'CDCOnBoot', force: true, pick: (o) => /^disabled$/i.test(o.label) },
   { menu: 'CPUFreq', engines: ['qemu'], pick: (o, facts) => facts.bootHz !== null && parseInt(o.prop('build.f_cpu'), 10) === facts.bootHz },
 ];
 
@@ -110,27 +115,31 @@ export const idfBootHz = (sdkconfig) => {
   return mhz ? mhz * 1e6 : null;
 };
 
-/** 纯函数：板卡菜单数据 + 用户已选 + 引擎 + sdkconfig → 仿真要补的菜单选项 {menu: id}（与板卡默认相同的不补）。 */
+/** 纯函数：板卡菜单数据 + 用户已选 + 引擎 + sdkconfig → 仿真要补的菜单选项 {menu: id}（与板卡默认相同的不补；force 项如 CDCOnBoot 即使用户已选 Enabled 也会强制覆盖为 Disabled）。 */
 export function simMenuChoices({ boards, board, chosen = {}, engine, sdkconfig }) {
   const menus = menuOptions(boards, board);
   const facts = { bootHz: idfBootHz(sdkconfig) };
   const extra = {};
-  for (const { menu, engines, pick } of SIM_OPTIONS) {
-    if (chosen[menu] || (engines && !engines.includes(engine))) continue;
+  for (const { menu, engines, force, pick } of SIM_OPTIONS) {
+    if ((!force && chosen[menu]) || (engines && !engines.includes(engine))) continue;
     const opts = menus.get(menu) ?? [];
     const opt = opts.find((o) => pick({ ...o, prop: (k) => boards.get(`${board}.menu.${menu}.${o.id}.${k}`) }, facts));
-    /* 选中的就是板卡默认（菜单第一项）时不写进 FQBN：配方不变，而 FQBN 字符串会进 -DARDUINO_FQBN 与 core 缓存键，
-     * 写了等于让仿真构建与同一板卡的设备构建白白分家 */
-    if (opt && opt !== opts[0]) extra[menu] = opt.id;
+    if (!opt) continue;
+    /* 选中的就是板卡默认（菜单第一项）且用户未显式传入其他值时不写进 FQBN：保持与设备构建相同的 core 缓存键 */
+    if (chosen[menu]) {
+      if (chosen[menu] !== opt.id) extra[menu] = opt.id;
+    } else if (opt !== opts[0]) {
+      extra[menu] = opt.id;
+    }
   }
   return extra;
 }
 
-async function simFqbn(ctx, fqbn, version) {
+async function simTarget(ctx, fqbn, version, { gdb = false } = {}) {
   const id = parseFqbn(fqbn);
-  if (id.arch !== 'esp32') return fqbn;
+  if (id.arch !== 'esp32') return { fqbn, properties: [] };
   const board = await resolveBoard(ctx, fqbn, { version });
-  const engine = engineFor(id.arch, board.props.resolve('build.mcu'), board.props.resolve('build.chip'));
+  const engine = engineFor(id.arch, board.props.resolve('build.mcu'), board.props.resolve('build.chip'), { gdb });
   await ensureReferencedTools(ctx, board, ['compiler.sdk.path']);
   const sdkconfig = await fs.readFile(path.join(board.props.resolve('compiler.sdk.path'), 'sdkconfig'), 'utf8').catch((e) => { if (e.code === 'ENOENT') return ''; throw e; }); // 平台不带 sdkconfig：没有启动频率可依，不猜
   const extra = simMenuChoices({ boards: board.boards, board: id.board, chosen: id.options, engine, sdkconfig });
@@ -138,13 +147,22 @@ async function simFqbn(ctx, fqbn, version) {
   if (engine === 'qemu' && id.options.CPUFreq && bootHz && fCpu !== bootHz) {
     ctx.log.info(`warning: CPUFreq=${id.options.CPUFreq} differs from the ${bootHz / 1e6} MHz the firmware boots at; Espressif QEMU loses FreeRTOS ticks when the CPU clock changes at run time (stalls of up to ~18 s)`);
   }
-  return Object.keys(extra).length ? formatFqbn({ ...id, options: { ...id.options, ...extra } }) : fqbn;
+  const nextFqbn = Object.keys(extra).length ? formatFqbn({ ...id, options: { ...id.options, ...extra } }) : fqbn;
+  /* 部分板卡定义（如 Arduino-ESP32 3.3.11 的 nologo_esp32c3_super_mini）所有 CDCOnBoot 选项均写 build.cdc_on_boot=1，
+   * 菜单层没有 Disabled 可选；仿真必须让 Serial 走 UART0（否则控制台与行协议替身全部失联），以构建属性兜底强制归零 */
+  const cdcAfterMenu = extra.CDCOnBoot
+    ? (board.boards.get(`${id.board}.menu.CDCOnBoot.${extra.CDCOnBoot}.build.cdc_on_boot`) ?? '0')
+    : board.props.resolve('build.cdc_on_boot');
+  const properties = cdcAfterMenu === '1' ? ['build.cdc_on_boot=0'] : [];
+  return { fqbn: nextFqbn, properties };
 }
 
-function engineFor(arch, mcu, chip) {
+function engineFor(arch, mcu, chip, { gdb = false } = {}) {
   if (arch === 'avr' && AVR_MCU_NAMES.has(mcu)) return 'avr8js';
+  if (arch === 'esp32' && gdb && mcu === 'esp32') return 'qemu';
   if (arch === 'esp32' && ESPEMU_CHIP_NAMES.has(mcu)) return 'esp-emu';
   if (arch === 'esp32' && QEMU_CHIP_NAMES.has(mcu)) return 'qemu';
+  if (arch === 'esp8266' && ESP8266_MCU_NAMES.has(mcu)) return 'esp8266-wasm';
   if (arch === 'rp2040' && RP2040_CHIP_NAMES.has(chip)) return 'rp2040js';
   return null;
 }
@@ -238,6 +256,26 @@ async function runEngine(engine, c) {
     return { mcu: renode.id, ...out, pins: [], notes: [`Renode ${renode.id}; serial from ${out.uarts.join(', ') || 'no UART'}`, ...(renode.note ? [renode.note] : [])] };
   }
   if (engine === 'rp2040js') return { mcu: chip, ...(await (await loadRp2040Mod()).runRp2040({ ...io, binFile: file('bin'), fCpu: parseInt(board.props.resolve('build.f_cpu'), 10) || undefined })), notes: ['UART0 and USB CDC are both captured; all GPIO traced'] };
+  if (engine === 'esp8266-wasm') {
+    const flashImage = file('bin');
+    if (!(await exists(flashImage))) throw fail('SIM_IMAGE_MISSING', `${flashImage} not produced by this platform version`, { exit: EXIT.ENV });
+    const { esp8266ProfileFor, runEsp8266, runEsp8266Port } = await loadEsp8266Mod();
+    const prof = esp8266ProfileFor(board);
+    const dataImage = r.data?.image ?? null;
+    const dataOffset = r.data?.partition?.offset ?? r.data?.offset ?? prof.fsOffset;
+    if (c.attach) {
+      return {
+        mcu,
+        ...(await runEsp8266Port({ ...io, flashImage, dataImage, dataOffset, profile: prof.profile, flashSize: prof.flashSize, variant: prof.variant, seed: c.seed })),
+        notes: ['ESP8266 WASM simulator + iterb firmware shim: controlled virtual clock; peripherals and Wi-Fi arrive through the MMIO bridge'],
+      };
+    }
+    return {
+      mcu,
+      ...(await runEsp8266({ ...io, flashImage, dataImage, dataOffset, profile: prof.profile, flashSize: prof.flashSize, seed: c.seed })),
+      notes: ['ESP8266 WASM simulator: controlled virtual clock; GPIO traced from output registers'],
+    };
+  }
   const flashImage = c.flashImage ?? file('merged.bin');
   if (!(await exists(flashImage))) throw fail('SIM_IMAGE_MISSING', `${flashImage} not produced by this platform version`, { exit: EXIT.ENV });
   if (engine === 'esp-emu' && c.attach) return { mcu, ...(await (await loadEspEmuMod()).runEspEmuPort({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, seed: c.seed })), notes: ['Espressif esp-emu + iterb firmware shim: peripherals arrive through the HAL shim'] };
@@ -262,13 +300,13 @@ export function mergeProperties(user, variant) {
 }
 
 /* 只有接了 McuPort 的引擎才能承载外设世界；其余引擎诚实拒绝（'report' 下如实列出），不让设备被静默忽略 */
-const PORT_ENGINES = new Set(['avr8js', 'rp2040js', 'esp-emu', 'qemu']);
+const PORT_ENGINES = new Set(['avr8js', 'rp2040js', 'esp-emu', 'esp8266-wasm', 'qemu']);
 
 /* 时钟：周期 / 虚拟时钟的引擎由仿真自己推进，结果可复现；QEMU 跑在宿主墙钟上 */
 export { CLOCKS };
 
 /* 每个引擎实际装进模拟器的镜像（构建产物扩展名）；Renode 直接加载 ELF，没有单独的镜像 */
-const IMAGES = { avr8js: 'hex', 'esp-emu': 'merged.bin', qemu: 'merged.bin', rp2040js: 'bin', renode: null };
+const IMAGES = { avr8js: 'hex', 'esp-emu': 'merged.bin', 'esp8266-wasm': 'bin', qemu: 'merged.bin', rp2040js: 'bin', renode: null };
 
 const fingerprint = async (file) => ({ path: file, sha256: await sha256File(file) });
 
@@ -296,6 +334,8 @@ export function overlayFlash(flash, image, offset) {
 /* 整片 Flash：合并镜像上叠数据分区（data）与已配网设备的 NVS（provisioned wifi-ap）；都没有时引擎直接用合并镜像。
  * NVS 只叠在装整片 Flash 的引擎上：其他引擎没有 wifi 能力，wifi-ap 本身就会被能力检查报出来 */
 async function composeFlash(engine, r, project, station) {
+  /* ESP8266 没有 ESP-IDF 分区表与 NVS 分区；数据镜像直接传给 runEsp8266* 按 spiffs_start 叠入 SPI0 Flash */
+  if (engine === 'esp8266-wasm') return { flashImage: undefined, stored: null };
   if (r.data && !FLASH_IMAGE_ENGINES.has(engine)) {
     throw fail('SIM_DATA_UNSUPPORTED', `${engine} does not load a whole flash image, so a data filesystem cannot be placed in it`, {
       exit: EXIT.ENV, details: { engine, supported: [...FLASH_IMAGE_ENGINES] }, fix: 'data images simulate on esp-emu (ESP32-C3/C5/C6/H2/P4/S3) and QEMU (classic ESP32)',
@@ -327,12 +367,12 @@ export function seedOf(value) {
   throw fail('USAGE', `seed must be a non-negative safe integer (0 to 2^53 - 1), got ${inspect(value)}`, { exit: EXIT.USAGE, fix: '--seed 42' });
 }
 
-/* 种子只经固件替身起作用：ESP32 族接电路时替身才链进固件；其余引擎没有替身。没起作用时结果与能力声明都如实写明原因，不报一个没用上的种子 */
-const SEEDED_ENGINES = new Set(['esp-emu', 'qemu']);
+/* 种子只经固件替身起作用：ESP32 与 ESP8266 接电路时替身才链进固件；其余引擎没有替身。没起作用时结果与能力声明都如实写明原因，不报一个没用上的种子 */
+const SEEDED_ENGINES = new Set(['esp-emu', 'esp8266-wasm', 'qemu']);
 const SEED_NEEDS_SHIM = 'the firmware ran without the shim that seeds its hardware random numbers; the shim is linked only when the simulation has a circuit';
 const unseeded = (engine) => (engine === 'avr8js'
   ? "AVR has no hardware random number generator; random() is the C library generator and follows the firmware's own randomSeed()"
-  : `${engine} does not seed the firmware's random numbers; a run seed only reaches the ESP32 firmware shim (esp-emu, QEMU)`);
+  : `${engine} does not seed the firmware's random numbers; a run seed only reaches the ESP32 / ESP8266 firmware shims (esp-emu, esp8266-wasm, QEMU)`);
 
 /* 随机数事实：ESP32 族接电路时由替身给出（level library：esp_random / esp_fill_random 被接管，序列由 seed 决定）；
  * 不带替身的运行与其余引擎 seed: null + level 'unverifiable'，并说明原因 */
@@ -450,20 +490,27 @@ export function circuitResult(world, plan) {
  *  产物带 sketch 源文件与镜像的指纹，运行前逐一核对，任何一项变了都报 SIM_ARTIFACT_STALE，不用旧固件冒充新源码。
  * ------------------------------------------------------------------ */
 const ARTIFACT_SCHEMA = 'iterb-sim-artifact/1';
-/* ESP 家族与 RP2040（arduino-pico）接电路才带固件替身；不接电路的构建保持与设备构建相同的配方。调用方的额外库目录与构建属性原样透传，替身属性与之合并 */
-const simVariant = (arch) => (arch === 'rp2040' ? rp2040SimVariant(arch) : espSimVariant(arch));
+/* ESP 家族（ESP32 / ESP8266）与 RP2040（arduino-pico）接电路才带固件替身；不接电路的构建保持与设备构建相同的配方。调用方的额外库目录与构建属性原样透传，替身属性与之合并 */
+const simVariant = (arch) => (arch === 'rp2040' ? rp2040SimVariant(arch) : arch === 'esp8266' ? esp8266SimVariant(arch) : espSimVariant(arch));
 
-/* 仿真版的构建请求（与 build 同形）：设备构建请求 + 接电路时的替身源文件与属性 */
-function simBuildRequest(req, fqbn, wired) {
+/* 仿真版的构建请求（与 build 同形）：设备构建请求 + 接电路时的替身源文件与属性 + 仿真覆盖属性（如 build.cdc_on_boot=0） */
+function overrideProperties(list, overrides) {
+  if (!overrides.length) return list;
+  const keys = new Set(overrides.map((kv) => kv.slice(0, kv.indexOf('=')).trim()));
+  return [...list.filter((kv) => !kv.includes('=') || !keys.has(kv.slice(0, kv.indexOf('=')).trim())), ...overrides];
+}
+
+function simBuildRequest(req, fqbn, wired, simProperties = []) {
   const variant = wired ? simVariant(parseFqbn(fqbn).arch) : {};
+  const properties = overrideProperties(mergeProperties(req.properties ?? [], variant.properties ?? []), simProperties);
   return {
     sketch: req.sketch, fqbn, platformVersion: req.platformVersion, buildDir: req.buildDir, signal: req.signal, libraries: req.libraries, lockedLibraries: req.lockedLibraries, lockedLibraryArchives: req.lockedLibraryArchives,
-    extraSources: variant.extraSources, onDemandSources: variant.onDemandSources, properties: mergeProperties(req.properties ?? [], variant.properties ?? []), data: req.data,
+    extraSources: variant.extraSources, onDemandSources: variant.onDemandSources, properties, data: req.data,
   };
 }
 
-function buildSim(ctx, req, fqbn, wired) {
-  return build(ctx, { ...simBuildRequest(req, fqbn, wired), variant: 'sim' });
+function buildSim(ctx, req, fqbn, wired, simProperties = []) {
+  return build(ctx, { ...simBuildRequest(req, fqbn, wired, simProperties), variant: 'sim' });
 }
 
 /**
@@ -473,10 +520,10 @@ function buildSim(ctx, req, fqbn, wired) {
  */
 export async function simulationBuildPlan(ctx, req) {
   ctx = withSignal(ctx, req.signal);
-  const fqbn = await simFqbn(ctx, req.fqbn, req.platformVersion);
+  const { fqbn, properties: simProperties } = await simTarget(ctx, req.fqbn, req.platformVersion);
   const wired = Boolean(req.wired);
   const variant = wired ? simVariant(parseFqbn(fqbn).arch) : {};
-  return { fqbn, wired, sameAsDevice: fqbn === req.fqbn && !variant.extraSources?.length && !variant.onDemandSources?.length && !variant.properties?.length };
+  return { fqbn, wired, sameAsDevice: fqbn === req.fqbn && !simProperties.length && !variant.extraSources?.length && !variant.onDemandSources?.length && !variant.properties?.length };
 }
 
 /*
@@ -485,10 +532,10 @@ export async function simulationBuildPlan(ctx, req) {
  * sketch 所在位置不进身份：仿真 sketch 可以是同一份源码的另一个暂存目录，采用后运行的就是设备固件本身。
  * 返回 {artifact} 或 {differs: [...]}（哪几项不同），不猜、不放宽。
  */
-async function adoptDeviceBuild(ctx, req, fqbn, wired) {
+async function adoptDeviceBuild(ctx, req, fqbn, wired, simProperties = []) {
   const device = req.deviceBuild;
   if (device?.identity?.schema !== BUILD_IDENTITY_SCHEMA) return { differs: ['identity'] };
-  const request = simBuildRequest(req, fqbn, wired);
+  const request = simBuildRequest(req, fqbn, wired, simProperties);
   const want = await buildIdentity(ctx, request);
   const differs = Object.keys(want.parts).filter((k) => want.parts[k] !== device.identity.parts?.[k]);
   if (want.data !== null && want.data !== device.identity.data) differs.push('data');
@@ -524,12 +571,12 @@ async function adoptDeviceBuild(ctx, req, fqbn, wired) {
  */
 export async function prepareSimulation(ctx, req) {
   ctx = withSignal(ctx, req.signal);
-  const fqbn = await simFqbn(ctx, req.fqbn, req.platformVersion);
+  const { fqbn, properties: simProperties } = await simTarget(ctx, req.fqbn, req.platformVersion);
   const wired = Boolean(req.wired);
-  const adoption = req.deviceBuild ? await adoptDeviceBuild(ctx, req, fqbn, wired) : null;
+  const adoption = req.deviceBuild ? await adoptDeviceBuild(ctx, req, fqbn, wired, simProperties) : null;
   if (adoption?.artifact) return adoption.artifact;
   if (adoption) ctx.log.info(`simulation build: the device build is not reused (${adoption.differs.join(', ')} differ), building`);
-  const r = await buildSim(ctx, req, fqbn, wired);
+  const r = await buildSim(ctx, req, fqbn, wired, simProperties);
   const sources = await sketchSourcesDigest(r.sketch, [r.buildDir]);
   const files = await Promise.all(r.artifacts.map(async (a) => ({ name: a.name, path: a.path, sha256: await sha256File(a.path) })));
   return {
@@ -583,19 +630,21 @@ async function simulateHeld(ctx, req, hold) {
   const durationMs = req.gdb ? Infinity : parseDuration(req.duration, 2000);
   const circuit = req.circuit ? await (await loadCircuitMod()).loadCircuit(req.circuit, { mediaRoots: req.mediaRoots }) : null;
   const live = liveControl(req.control, circuit);
-  const fqbn = req.artifact ? req.artifact.fqbn : await simFqbn(ctx, req.fqbn, req.platformVersion);
-  const buildFor = (wired) => buildSim(ctx, req, fqbn, Boolean(wired));
+  const target = req.artifact ? { fqbn: req.artifact.fqbn, properties: [] } : await simTarget(ctx, req.fqbn, req.platformVersion, { gdb: Boolean(req.gdb) });
+  const fqbn = target.fqbn;
+  const buildFor = (wired) => buildSim(ctx, req, fqbn, Boolean(wired), target.properties);
   if (req.artifact?.buildDir) await hold(req.artifact.buildDir);
   const built = req.artifact ? await reuseArtifact(req.artifact, req, Boolean(circuit)) : await buildFor(circuit);
   if (!req.artifact) await hold(built.buildDir);
   const board = await resolveBoard(ctx, fqbn, { buildPath: built.buildDir, version: built.platform.version });
   const mcu = board.props.resolve('build.mcu'); const arch = board.id.arch;
   const chip = board.props.resolve('build.chip');
-  const renode = engineFor(arch, mcu, chip) ? null : (await loadRenodeMod()).renodeProfile(board);
-  const engine = engineFor(arch, mcu, chip) ?? (renode ? 'renode' : null);
+  const gdbMode = Boolean(req.gdb);
+  const renode = engineFor(arch, mcu, chip, { gdb: gdbMode }) ? null : (await loadRenodeMod()).renodeProfile(board);
+  const engine = engineFor(arch, mcu, chip, { gdb: gdbMode }) ?? (renode ? 'renode' : null);
   if (!engine) {
     throw fail('SIM_UNSUPPORTED', `no simulator for ${mcu} (${board.fqbn}) yet`, {
-      exit: EXIT.ENV, details: { supported: { avr: [...AVR_MCU_NAMES], esp32: [...new Set([...ESPEMU_CHIP_NAMES, ...QEMU_CHIP_NAMES])], rp2040: [...RP2040_CHIP_NAMES], renode: ['STM32F1', 'STM32F4', 'SAMD21 (Serial1)', 'UNO R4 WiFi', 'Due (SAM3X8E)', 'Wio Terminal (Serial1)'] } },
+      exit: EXIT.ENV, details: { supported: { avr: [...AVR_MCU_NAMES], esp32: [...new Set([...ESPEMU_CHIP_NAMES, ...QEMU_CHIP_NAMES])], esp8266: [...ESP8266_MCU_NAMES], rp2040: [...RP2040_CHIP_NAMES], renode: ['STM32F1', 'STM32F4', 'SAMD21 (Serial1)', 'UNO R4 WiFi', 'Due (SAM3X8E)', 'Wio Terminal (Serial1)'] } },
     });
   }
   const plan = planCircuit({ engine, circuit, gdb: req.gdb, renode, policy });
@@ -608,7 +657,7 @@ async function simulateHeld(ctx, req, hold) {
   }
   const r = plan.circuit === circuit ? built : await buildFor(null);
   if (r !== built) await hold(r.buildDir);
-  if (req.cpu && engine !== 'esp-emu') throw fail('SIM_CPU_UNSUPPORTED', `${engine} has no CPU sampling`, { exit: EXIT.USAGE, details: { engine }, fix: 'cpu sampling works on the esp-emu engine (ESP32-C3/C5/C6/H2/P4/S3)' });
+  if (req.cpu && engine !== 'esp-emu') throw fail('SIM_CPU_UNSUPPORTED', `${engine} has no CPU sampling`, { exit: EXIT.USAGE, details: { engine }, fix: 'cpu sampling works on the esp-emu engine (ESP32/C3/C5/C6/H2/P4/S3)' });
   if (req.gdb && !GDB_ENGINES.has(engine)) throw fail('SIM_GDB_UNSUPPORTED', `${engine} has no GDB server`, { exit: EXIT.USAGE, fix: `debugging works on ${[...GDB_ENGINES].join(', ')} engines` });
   const project = path.basename(r.artifacts.find((a) => a.name.endsWith('.elf'))?.name ?? '', '.elf');
   const debug = req.gdb ? await gdbHint(ctx, board, path.join(r.buildDir, `${project}.elf`), req.gdb) : null;
@@ -685,6 +734,7 @@ const ENGINE_CAPS = {
   rp2040js: async () => (await loadRp2040Mod()).RP2040_CAPS,
   renode: async ({ renode }) => (await loadRenodeSessionMod()).stm32Caps(renode.series),
   'esp-emu': ({ mcu }) => espCaps(mcu),
+  'esp8266-wasm': () => esp8266Caps(),
   qemu: ({ mcu }) => espCaps(mcu),
 };
 
@@ -693,15 +743,18 @@ async function lifecycleOf({ engine, mcu, circuit }) {
   const eeprom = engine === 'avr8js' ? { size: (await loadAvrMod()).AVR_MCUS[mcu].eeprom.bytes, preset: true, preservedOnPowerCycle: true } : null;
   const power = circuit.supported ? { supported: true } : { supported: false, reason: circuit.reason ?? 'no simulator or device port for this board' };
   const shim = (engine === 'esp-emu' || engine === 'qemu') && circuit.supported;
-  /* 接电路的 ESP32 系列在同一次运行里跨整机断电保留已提交的 Flash：QEMU 共用一份私有可写镜像，esp-emu 断电时取 flash_state() 再冷启动（engines/espemu.mjs） */
-  const flash = shim;
+  const esp8266Shim = engine === 'esp8266-wasm' && circuit.supported;
+  /* 接电路的 ESP32 与 ESP8266 在同一次运行里跨整机断电保留已提交的 Flash：QEMU 共用一份私有可写镜像，esp-emu 与 esp8266-wasm 断电时保存 Flash 状态再冷启动 */
+  const flash = shim || esp8266Shim;
   return {
     reset: { supported: false, reason: 'the public stimulus API has no independent reset operation' },
     deepSleep: engine === 'esp-emu' && circuit.supported ? deepSleepCaps(mcu) : { supported: false, fastForward: false, reason: deepSleepGap(engine, circuit) },
     lightSleep: engine === 'esp-emu' && circuit.supported ? lightSleepCaps(mcu) : { supported: false, fastForward: false, reason: lightSleepGap(engine, circuit) },
     firmwareRestart: shim
       ? { reported: engine === 'esp-emu', panics: true, requires: 'circuit', level: 'library', via: 'hal-shim', ...(engine === 'qemu' ? { reason: 'QEMU restarts the firmware inside its process; panics are reported, restarts are not seen' } : {}) }
-      : { reported: false, panics: false, reason: 'firmware restarts and panics are reported by the ESP32-family firmware shim only' },
+      : esp8266Shim
+        ? { reported: true, panics: false, requires: 'circuit', level: 'library', via: 'hal-shim', reason: 'ESP8266 WASM reports soft and watchdog resets; panics print to serial without a structured panic frame' }
+        : { reported: false, panics: false, reason: 'firmware restarts and panics are reported by the ESP32 / ESP8266 firmware shims only' },
     powerCycle: { ...power, preservesStorage: flash || Boolean(eeprom?.preservedOnPowerCycle) },
     devicePower: { ...power },
     storage: {
@@ -730,8 +783,9 @@ function lightSleepGap(engine, circuit) {
 function randomCaps(engine, missing) {
   if (!SEEDED_ENGINES.has(engine)) return { seed: { supported: false, reason: engine ? unseeded(engine) : missing } };
   const { controlled, reason } = CLOCKS[engine];
+  const sources = engine === 'esp8266-wasm' ? ['os_random', 'os_get_random'] : [...SEEDED_ENTRIES];
   return {
-    seed: { supported: true, default: DEFAULT_SEED, requires: 'circuit', level: 'library', via: 'hal-shim', sources: [...SEEDED_ENTRIES] },
+    seed: { supported: true, default: DEFAULT_SEED, requires: 'circuit', level: 'library', via: 'hal-shim', sources },
     reproducible: { sequence: true, timing: controlled, ...(reason ? { reason } : {}) },
   };
 }

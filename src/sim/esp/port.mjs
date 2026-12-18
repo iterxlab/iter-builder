@@ -30,7 +30,7 @@ const pinResolver = (aliases) => (name) => {
 /* 各芯片经这条路径实测接通的额外能力；Wi-Fi 只有 esp-emu 有模型，C5/C6/H2 的 BLE 走另一套传输层、尚未接通；timed-read 与 uart 走替身的逻辑层接管 */
 const ESP32_LOGIC = ['timed-read', 'uart'];
 const CHIP_CAPS = {
-  esp32: ['i2s', 'ble', ...ESP32_LOGIC], esp32s3: ['i2s', 'ble', 'wifi', 'wifi-softap-peer', ...ESP32_LOGIC], esp32c3: ['i2s', 'ble', 'wifi', 'wifi-softap-peer', ...ESP32_LOGIC],
+  esp32: ['i2s', 'ble', 'wifi', 'wifi-softap-peer', ...ESP32_LOGIC], esp32s3: ['i2s', 'ble', 'wifi', 'wifi-softap-peer', ...ESP32_LOGIC], esp32c3: ['i2s', 'ble', 'wifi', 'wifi-softap-peer', ...ESP32_LOGIC],
   esp32c5: ['i2s', 'wifi', 'wifi-softap-peer', ...ESP32_LOGIC], esp32c6: ['i2s', 'wifi', 'wifi-softap-peer', ...ESP32_LOGIC], esp32h2: ['i2s', ...ESP32_LOGIC], esp32p4: ['i2s', ...ESP32_LOGIC],
 };
 /* 墙钟引擎（QEMU）定时器有毫秒级延迟：线上的字节按绝对时刻排，迟到时在下一次触发里补上，波特率才对得上；落后太久（超过这个量）不补。
@@ -86,6 +86,17 @@ export function createEspPort({ engine, chip, aliases = new Map(), seed, hw, wri
   const port = new McuPort({ engine, via: 'hal-shim', caps: espCaps(chip), resolve: pinResolver(aliases), hw: { ...hw, adcPin: adc.accepts } });
   port.adc = adc;
   port.i2cBus = i2c;
+  /* 摄像头登记（ov2640 / ov5640 / ov3660 / gc2145 通过 io.answer('camera', 'sda', fn) 自动注册）：
+   * esp-emu 联合仿真（S3/P4 硬件 SCCB + LCD_CAM DVP）与经典 ESP32 替身（esp_camera_*）共用同一套注册表，无需改动 world 层。 */
+  port.cameras = [];
+  const origAnswerRead = port.answerRead.bind(port);
+  port.answerRead = (kind, pin, fn) => {
+    origAnswerRead(kind, pin, fn);
+    if (kind === 'camera') {
+      const info = fn('describe');
+      if (info && typeof info === 'object') port.cameras.push({ pin, info, call: fn });
+    }
+  };
   const watchedI2c = new Set();
   port.watchI2cPins = (sda, scl, bus) => {
     const key = `${sda}|${scl}`;

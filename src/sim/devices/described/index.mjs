@@ -50,6 +50,7 @@ import mt6816Descriptor from './mt6816.mjs';
 import ad7793Descriptor from './ad7793.mjs';
 import nsht30Descriptor from './nsht30.mjs';
 import icm20948Descriptor from './icm20948.mjs';
+import { gc2145 as gc2145Descriptor, ov2640 as ov2640Descriptor, ov3660 as ov3660Descriptor, ov5640 as ov5640Descriptor } from './ov-camera.mjs';
 
 export const DESCRIPTORS = {
   sht3x: sht3xDescriptor, bh1750: bh1750Descriptor, tmp102: tmp102Descriptor,
@@ -87,6 +88,10 @@ export const DESCRIPTORS = {
   ad7793: ad7793Descriptor,
   nsht30: nsht30Descriptor,
   icm20948: icm20948Descriptor,
+  ov2640: ov2640Descriptor,
+  ov5640: ov5640Descriptor,
+  ov3660: ov3660Descriptor,
+  gc2145: gc2145Descriptor,
 };
 export const sht3x = describedDevice(sht3xDescriptor);
 export const bh1750 = describedDevice(bh1750Descriptor);

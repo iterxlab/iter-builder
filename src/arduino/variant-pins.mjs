@@ -10,7 +10,7 @@ import path from 'node:path';
 const PIN_NAME = /^(D\d+|A\d+|SDA|SCL|MOSI|MISO|SCK|SS|TX|RX|LED_BUILTIN)$/;
 const CONSTANT = /static\s+const\s+uint8_t\s+(\w+)\s*=\s*\(?\s*(\w+?)u?\s*\)?\s*;/g;
 const DEFINE = /^\s*#define\s+(\w+)\s+\(?\s*(\w+?)u?\s*\)?\s*$/gm;
-const INCLUDE = /^\s*#include\s+"([^"]+)"/gm;
+const INCLUDE = /^\s*#include\s+(?:"([^"]+)"|<(\.\.?\/[^>]+)>)/gm;
 const MAX_INDIRECTION = 4;
 
 /* 值可以是数字，也可以指向另一个名字（SDA = PIN_WIRE_SDA） */
@@ -37,7 +37,7 @@ async function readWithIncludes(file, seen) {
   if (seen.has(file)) return '';
   seen.add(file);
   const text = await fs.readFile(file, 'utf8').catch(() => '');
-  const nested = await Promise.all([...text.matchAll(INCLUDE)].map((m) => readWithIncludes(path.resolve(path.dirname(file), m[1]), seen)));
+  const nested = await Promise.all([...text.matchAll(INCLUDE)].map((m) => readWithIncludes(path.resolve(path.dirname(file), m[1] ?? m[2]), seen)));
   return [...nested, text].join('\n');
 }
 

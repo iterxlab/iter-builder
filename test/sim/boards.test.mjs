@@ -128,30 +128,47 @@ for (const board of ['esp32-c5', 'esp32-c6', 'esp32-h2', 'esp32-p4', 'xiao-esp32
 
 test('m5stack-core (QEMU): Wire, SPI, LEDC, RMT and ADC through the shim', { skip: !enabled }, () => checkEspFamily('m5stack-core', '10s', 'GPIO32'));
 
-/* ESP32-S2 与 ESP8266 没有模拟器（编译、烧录不受影响）：能力查询不编译就给出答案，simulate 编译后报 SIM_UNSUPPORTED，不静默。
- * ESP8266 各板走同一分支（架构没有引擎），留 NodeMCU 一块 */
-for (const fqbn of ['esp32:esp32:esp32s2', 'esp8266:esp8266:nodemcuv2']) {
-  test(`${fqbn}: simCapabilities says there is no simulator`, { skip: !enabled }, async () => {
-    const ctx = await createContext({ quiet: true });
-    await install(ctx, fqbn);
-    const caps = await simCapabilities(ctx, { fqbn });
-    assert.equal(caps.engine, null);
-    assert.equal(caps.circuit.code, 'SIM_UNSUPPORTED');
-  });
-}
+/* ESP32-S2 没有模拟器（编译、烧录不受影响）：能力查询不编译就给出答案，simulate 编译后报 SIM_UNSUPPORTED，不静默。 */
+test('esp32:esp32:esp32s2: simCapabilities says there is no simulator', { skip: !enabled }, async () => {
+  const ctx = await createContext({ quiet: true });
+  await install(ctx, 'esp32:esp32:esp32s2');
+  const caps = await simCapabilities(ctx, { fqbn: 'esp32:esp32:esp32s2' });
+  assert.equal(caps.engine, null);
+  assert.equal(caps.circuit.code, 'SIM_UNSUPPORTED');
+});
 
-test('ESP32-S2 and NodeMCU: simulate reports SIM_UNSUPPORTED after the build', { skip: !enabled }, async () => {
+test('ESP32-S2: simulate reports SIM_UNSUPPORTED after the build', { skip: !enabled }, async () => {
   await assert.rejects(run('esp_periph', 'esp32-s2', espPeriph('GPIO1'), '1s'), (e) => e.code === 'SIM_UNSUPPORTED');
-  await assert.rejects(run('gpio', 'nodemcu', null, '1s'), (e) => e.code === 'SIM_UNSUPPORTED');
+});
+
+/* ESP8266 走受控虚拟时钟 WASM 引擎（esp8266-wasm）：支持无头与接电路仿真 */
+test('esp8266:esp8266:nodemcuv2: simCapabilities reports esp8266-wasm with controlled clock and circuit support', { skip: !enabled }, async () => {
+  const ctx = await createContext({ quiet: true });
+  await install(ctx, 'esp8266:esp8266:nodemcuv2');
+  const caps = await simCapabilities(ctx, { fqbn: 'esp8266:esp8266:nodemcuv2' });
+  assert.equal(caps.engine, 'esp8266-wasm');
+  assert.deepEqual(caps.clock, { controlled: true });
+  assert.equal(caps.circuit.supported, true);
+  assert.ok(caps.capabilities.includes('wifi') && caps.deviceTypes.includes('wifi-ap'));
+});
+
+test('NodeMCU (esp8266-wasm): simulate runs gpio sketch on controlled clock', { skip: !enabled }, async () => {
+  const r = await run('gpio', 'nodemcu', null, '500ms');
+  assert.equal(r.engine, 'esp8266-wasm');
+  assert.equal(r.clock.controlled, true);
 });
 
 /* C6 上接虚拟手机（ble-central）启动前失败只取决于能力表（C6 的 BLE 栈不走 VHCI，CHIP_CAPS 没有 ble），与固件无关：离线断言在 capabilities.test.mjs */
 
-/* 链接审计：固件自己跑不下去的组合，无论电路接了什么都在启动前失败，不再卡住没有任何输出 */
+/* 经典 ESP32 现跑在 esp-emu 上，完整支持 Wi-Fi STA 连虚拟局域网 */
 const JUST_A_LED = { devices: [{ id: 'led', type: 'led', pins: { pin: 'GPIO5' } }] };
 
-test('ESP32 classic: Wi-Fi firmware fails up front instead of aborting in a reboot loop', { skip: !enabled }, async () => {
-  await assert.rejects(run('esp_wifi', 'esp32:esp32:esp32', JUST_A_LED, '1s'), (e) => e.code === 'SIM_FIRMWARE_UNSUPPORTED' && /Wi-Fi/.test(e.message));
+test('ESP32 classic (esp-emu): Wi-Fi joins the virtual LAN', { skip: !enabled }, async () => {
+  const r = await run('esp_wifi', 'esp32:esp32:esp32', {
+    devices: [{ id: 'net', type: 'wifi-ap', ssid: 'lab-net', password: 'secret-pass', dns: { 'device.lan': '10.0.0.5' }, http: { '/hello': 'world' }, udpEcho: [7777] }],
+  }, '10s');
+  assert.equal(r.engine, 'esp-emu');
+  assert.match(r.serial, /http=world/);
 });
 
 /* ble 阻断规则对 C5/C6/H2 相同（link-audit.mjs 的规则表，逐芯片判定由离线 audit.test.mjs 覆盖）；真实 NimBLE ELF 的证据留 C6 一块 */

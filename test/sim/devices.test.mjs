@@ -55,7 +55,7 @@ test('board names win over the bare number form on ESP ports', () => {
   assert.equal(port.pinName('D1'), 'GPIO5');
   assert.equal(port.pinName('D2'), 'GPIO2');
   assert.equal(port.pinName('14'), 'GPIO14');
-  assert.equal(port.has('wifi'), false, 'classic ESP32 has no radio model');
+  assert.equal(port.has('wifi'), true, 'classic ESP32 now runs on esp-emu with 2.4 GHz Wi-Fi');
 });
 
 /* ---------------- 引脚电气 ---------------- */

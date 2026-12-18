@@ -70,6 +70,8 @@ const ESP32_WRAPPED = [
   'u8g2_ClearBuffer', 'u8g2_FirstPage', 'u8g2_NextPage', 'u8g2_SendBuffer', 'u8g2_UpdateDisplay', 'u8g2_UpdateDisplayArea',
   /* TFT_eSPI：完整对象构造函数 TFT_eSPI(int16_t, int16_t)（C1，sketch 引用；替身原位构造同布局子类接管画字虚函数）与 fillScreen(uint32_t) */
   '_ZN8TFT_eSPIC1Ess', '_ZN8TFT_eSPI10fillScreenEm',
+  /* 摄像头按需替身（esp32_shim_camera.cpp）：经典 ESP32 经 v 帧协同主机 ov-camera 模型；S3 直通真实 esp32-camera + LCD_CAM DVP */
+  'esp_camera_init', 'esp_camera_deinit', 'esp_camera_fb_get', 'esp_camera_fb_return', 'esp_camera_sensor_get', 'esp_camera_return_all', 'esp_camera_available_frames',
   'spiTransferByte', 'spiTransferByteNL', 'spiTransferWord', 'spiTransferShortNL', 'spiTransferLong', 'spiTransferLongNL', 'spiTransferBytes', 'spiTransferBytesNL', 'spiTransferBits', 'spiTransferBitsNL',
 ];
 
@@ -78,7 +80,10 @@ export function espSimVariant(arch) {
   if (arch !== 'esp32') return {};
   return {
     extraSources: [fileURLToPath(new URL('./firmware/esp32_shim.cpp', import.meta.url))],
-    onDemandSources: [fileURLToPath(new URL('./firmware/esp32_shim_i2s.cpp', import.meta.url))],
+    onDemandSources: [
+      fileURLToPath(new URL('./firmware/esp32_shim_i2s.cpp', import.meta.url)),
+      fileURLToPath(new URL('./firmware/esp32_shim_camera.cpp', import.meta.url)),
+    ],
     properties: [`compiler.c.elf.extra_flags=${ESP32_WRAPPED.map((name) => `-Wl,--wrap=${name}`).join(' ')}`],
   };
 }

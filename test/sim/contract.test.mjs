@@ -266,7 +266,7 @@ test('the audit lists every victim device with a stable code, and only a stall i
   assert.deepEqual(j.unsupported.map((u) => [u.device, u.type, u.code]), [['strip', 'ws2812', 'DEVICE_DRIVER_BYPASSED'], ['tft', 'st7789', 'DEVICE_DRIVER_BYPASSED'], ['sonar', 'hcsr04', 'DEVICE_TAKEOVER_MISSING']]);
   assert.match(j.unsupported[2].reason, /^sonar \(hcsr04\) cannot be simulated on esp32c3/);
   assert.equal(j.unsupported[2].fix, 'read the echo with pulseIn() or pulseInLong()');
-  const stalled = judgeSymbols({ mcu: 'esp32', symbols: new Set(['esp_wifi_init', 'rmt_driver_install']), circuit });
+  const stalled = judgeSymbols({ mcu: 'esp32c6', symbols: new Set(['nimble_port_init', 'rmt_driver_install']), circuit });
   assert.equal(stalled.stall.code, 'SIM_FIRMWARE_UNSUPPORTED');
   assert.equal(stalled.blocker, stalled.stall);
 });
@@ -281,8 +281,8 @@ test('auditFirmware.enforce: fail throws any blocker, report only the firmware s
     assert.throws(() => a.enforce('fail'), (e) => e.code === 'SIM_DEVICE_UNSUPPORTED');
     assert.doesNotThrow(() => a.enforce('report'));
     assert.deepEqual(a.unsupported.map((u) => u.code), ['DEVICE_TAKEOVER_MISSING']);
-    await fs.writeFile(elf, fakeElf(['esp_wifi_init']));
-    const b = await auditFirmware({ mcu: 'esp32', elfFile: elf, circuit });
+    await fs.writeFile(elf, fakeElf(['nimble_port_init']));
+    const b = await auditFirmware({ mcu: 'esp32c6', elfFile: elf, circuit });
     assert.throws(() => b.enforce('report'), (e) => e.code === 'SIM_FIRMWARE_UNSUPPORTED');
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });

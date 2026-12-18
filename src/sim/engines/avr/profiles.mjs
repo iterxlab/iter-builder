@@ -44,9 +44,19 @@ const LEONARDO_TIMERS = (avr) => [
 export const timersFor = (avr, profile) => profile.timers(avr);
 
 /* ---------------- 外设引脚与中断向量 ---------------- */
+/* ATmega2560/1280 ADC 多路选择器（Atmel 2549 Table 26-4）：MUX5（ADCSRB bit 3）选中 A8..A15，avr8js 将其映射到通道键 0x20..0x27；
+ * 基准电压表（Table 26-3）：REFS1:0 = 00 AREF、01 AVCC、10 Internal 1.1V、11 Internal 2.56V（avr8js ADCReference 枚举值为 1, 0, 2, 3） */
+const MEGA_ADC_CHANNELS = {
+  ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [i, { type: 0, channel: i }])),
+  ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [0x20 + i, { type: 0, channel: 8 + i }])),
+  0x1e: { type: 2, voltage: 1.1 },
+  0x1f: { type: 2, voltage: 0 },
+};
+
 const MEGA_VECTORS = {
   usart0: { rxCompleteInterrupt: 0x32, dataRegisterEmptyInterrupt: 0x34, txCompleteInterrupt: 0x36 },
-  spi: { spiInterrupt: 0x30 }, twi: { twiInterrupt: 0x4e }, adc: { adcInterrupt: 0x3a },
+  spi: { spiInterrupt: 0x30 }, twi: { twiInterrupt: 0x4e },
+  adc: { adcInterrupt: 0x3a, numChannels: 16, muxInputMask: 0x3f, muxChannels: MEGA_ADC_CHANNELS, adcReferences: [1, 0, 2, 3] },
 };
 const LEONARDO_VECTORS = { spi: { spiInterrupt: 0x30 }, twi: { twiInterrupt: 0x48 }, adc: { adcInterrupt: 0x3a } };
 
@@ -59,7 +69,7 @@ const UNO_BUSES = {
 const MEGA_BUSES = {
   twi: { sda: 'D20', scl: 'D21' },
   spi: { mosi: 'D51', miso: 'D50', sck: 'D52' },
-  adc: ['A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7'],
+  adc: ['A0', 'A1', 'A2', 'A3', 'A4', 'A5', 'A6', 'A7', 'A8', 'A9', 'A10', 'A11', 'A12', 'A13', 'A14', 'A15'],
   usart: [
     { tx: 'D1', rx: 'D0' },
     { tx: 'D18', rx: 'D19', regs: usartRegs(0xc8, 0x48) },

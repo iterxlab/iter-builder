@@ -13,9 +13,9 @@ const F4_BUSES = {
     { name: 'i2c3', sda: ['PC9', 'PB4', 'PB8'], scl: ['PA8'] },
   ],
   spi: [
-    { name: 'spi1', mosi: ['PA7', 'PB5'], sck: ['PA5', 'PB3'] },
-    { name: 'spi2', mosi: ['PB15', 'PC3'], sck: ['PB13', 'PB10', 'PD3'] },
-    { name: 'spi3', mosi: ['PC12', 'PB5'], sck: ['PC10', 'PB3'] },
+    { name: 'spi1', base: 0x40013000, mosi: ['PA7', 'PB5'], sck: ['PA5', 'PB3'] },
+    { name: 'spi2', base: 0x40003800, mosi: ['PB15', 'PC3'], sck: ['PB13', 'PB10', 'PD3'] },
+    { name: 'spi3', base: 0x40003c00, mosi: ['PC12', 'PB5'], sck: ['PC10', 'PB3'] },
   ],
   uart: [
     { name: 'usart1', base: 0x40011000, tx: ['PA9', 'PB6'], rx: ['PA10', 'PB7'] },
@@ -81,13 +81,16 @@ const F1_BUSES = {
     { name: 'i2c2', sda: ['PB11'], scl: ['PB10'] },
   ],
   spi: [
-    { name: 'spi1', mosi: ['PA7', 'PB5'], sck: ['PA5', 'PB3'] },
-    { name: 'spi2', mosi: ['PB15'], sck: ['PB13'] },
+    { name: 'spi1', base: 0x40013000, mosi: ['PA7', 'PB5'], sck: ['PA5', 'PB3'] },
+    { name: 'spi2', base: 0x40003800, mosi: ['PB15'], sck: ['PB13'] },
+    { name: 'spi3', base: 0x40003c00, mosi: ['PB5'], sck: ['PB3'] },
   ],
   uart: [
     { name: 'usart1', base: 0x40013800, tx: ['PA9', 'PB6'], rx: ['PA10', 'PB7'] },
     { name: 'usart2', base: 0x40004400, tx: ['PA2', 'PD5'], rx: ['PA3', 'PD6'] },
     { name: 'usart3', base: 0x40004800, tx: ['PB10', 'PC10', 'PD8'], rx: ['PB11', 'PC11', 'PD9'] },
+    { name: 'usart4', base: 0x40004c00, tx: ['PC10'], rx: ['PC11'] },
+    { name: 'usart5', base: 0x40005000, tx: ['PC12'], rx: ['PD2'] },
   ],
 };
 
@@ -108,6 +111,10 @@ spi2: SPI.STM32SPI @ sysbus 0x40003800
     series: STM32Series.F4
     IRQ -> nvic@36
 
+spi3: SPI.STM32SPI @ sysbus 0x40003C00
+    series: STM32Series.F4
+    IRQ -> nvic@51
+
 adc1: Miscellaneous.IterbF1Adc @ sysbus 0x40012400
 `;
 
@@ -126,7 +133,7 @@ export const STM32_SERIES = {
     dma: 'dma1=40026000,dma2=40026400',
   },
   f1: {
-    id: 'stm32f103', repl: 'platforms/cpus/stm32f103.repl', ports: 'ABCDE', gpioBase: 0x40010800, gpioStep: 0x400, cfgr: 0x40021004,
+    id: 'stm32f103', repl: 'platforms/cpus/stm32f103.repl', ports: 'ABCDEFG', gpioBase: 0x40010800, gpioStep: 0x400, cfgr: 0x40021004,
     /* PPRE1/PPRE2 在 RCC_CFGR 的位置（RM0008 §7.3.2） */
     ppre: { apb1: 8, apb2: 11 },
     apb2Timers: new Set([1, 8, 9, 10, 11]),
@@ -189,8 +196,10 @@ export function renderPlatform(stockText, series, clocks) {
   return `${rewriteClocks(dropStockInit(stockText, series), series, clocks).replace(I2C_CONTROLLER, 'Miscellaneous.IterbStm32I2c')}\n${series.extra}\n`;
 }
 
-/** 这组引脚属于第几个外设实例；不在复用表里返回 -1。 */
-/* a 不接（只用一个方向的 UART 外设）时只按 b 归属 */
+/** 这组引脚属于第几个外设实例；优先匹配主引脚（第 0 项，如 F103 PC10/PC11 优先归 usart4、PB3/PB5 优先归 spi3），其次匹配重映射；不在复用表里返回 -1。 */
+/* a 不接（只用一个方向的 UART / 无 MOSI 的 SPI 外设）时只按 b 归属 */
 export function busIndex(table, a, keyA, b, keyB) {
+  const primary = table.findIndex((bus) => (a === undefined || bus[keyA][0] === a) && bus[keyB][0] === b);
+  if (primary >= 0) return primary;
   return table.findIndex((bus) => (a === undefined || bus[keyA].includes(a)) && bus[keyB].includes(b));
 }

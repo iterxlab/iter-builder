@@ -7,6 +7,6 @@
 const WALL_CLOCK = 'QEMU runs on the host wall clock: simulated time, stimulus and check times follow real time and shift with host load';
 
 export const CLOCKS = {
-  avr8js: { controlled: true }, 'esp-emu': { controlled: true }, rp2040js: { controlled: true }, renode: { controlled: true },
+  avr8js: { controlled: true }, 'esp-emu': { controlled: true }, 'esp8266-wasm': { controlled: true }, rp2040js: { controlled: true }, renode: { controlled: true },
   qemu: { controlled: false, reason: WALL_CLOCK },
 };

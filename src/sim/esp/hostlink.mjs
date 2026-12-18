@@ -30,6 +30,7 @@ for (let i = 0; i < 256; i++) {
 const HEX_VAL = new Int8Array(128).fill(-1);
 for (let i = 0; i < 10; i++) HEX_VAL[48 + i] = i;
 for (let i = 0; i < 6; i++) { HEX_VAL[65 + i] = 10 + i; HEX_VAL[97 + i] = 10 + i; }
+const CAM_PIXFORMATS = ['rgb565', 'yuv422', 'yuv420', 'grayscale', 'jpeg', 'rgb888', 'raw', 'rgb444', 'rgb555', 'raw8'];
 const EMPTY_BUF = Buffer.alloc(0);
 const DEFAULT_MODE = Object.freeze({ output: false, pull: null });
 
@@ -156,6 +157,7 @@ export function hostInput(write, window = Infinity) {
 export function createHostlink({ port, write, onConsole, window }) {
   const i2cPins = new Map(); let spiPins = null; let spiBusCached = null; let spiWriteOpts = null; let spiDuplexOpts = null;
   let partial = ''; const rmtPending = []; const hciIn = []; const apIn = [];
+  const camSession = { entry: null, pendingFrame: null };
   const rxScratch = Buffer.allocUnsafe(4096);
   const i2cOutScratch = new Uint8Array(256);
   const spiOutScratch = Buffer.allocUnsafe(256);
@@ -370,6 +372,75 @@ export function createHostlink({ port, write, onConsole, window }) {
     j: (p) => reply(port.sleep?.chunk(p) ?? []),
     /* 硬件随机数：替身紧接着 Z 帧取本次启动的种子（64 位小端），之后固件的 esp_random / esp_fill_random 由它决定 */
     r: () => reply(port.random.bootSeedBytes()),
+    /* 经典 ESP32 摄像头替身（esp32_shim_camera.cpp）v 帧：0=init、1=grab、2=chunk、3=deinit、4=configure、5=sccbRead、6=sccbWrite */
+    v: (p) => {
+      if (!p.length) return reply(REPLY_0);
+      const sub = p[0];
+      if (sub === 0 && p.length >= 8) {
+        const sda = signed(p[1]); const scl = signed(p[2]);
+        const format = CAM_PIXFORMATS[p[3]] ?? 'jpeg';
+        const width = p.readUInt16LE(4); const height = p.readUInt16LE(6);
+        const list = port.cameras ?? [];
+        const entry = (sda >= 0 && scl >= 0)
+          ? list.find((c) => c.info.pins?.sda === gpioName(sda) && c.info.pins?.scl === gpioName(scl))
+          : list[0];
+        if (!entry || entry.call('awake') !== true) { camSession.entry = null; camSession.pendingFrame = null; return reply(REPLY_0); }
+        const cfg = entry.call('configure', { width, height, format, streaming: true });
+        if (!cfg?.ok) { camSession.entry = null; camSession.pendingFrame = null; return reply(REPLY_0); }
+        camSession.entry = entry; camSession.pendingFrame = null;
+        const info = entry.info;
+        const out = Buffer.allocUnsafe(12);
+        out[0] = 1;
+        out[1] = info.modelEnum & 0xff;
+        out.writeUInt16LE(info.pid & 0xffff, 2);
+        out[4] = info.ver & 0xff;
+        out[5] = info.midh & 0xff;
+        out[6] = info.midl & 0xff;
+        out[7] = info.address & 0xff;
+        out.writeUInt16LE(cfg.width & 0xffff, 8);
+        out.writeUInt16LE(cfg.height & 0xffff, 10);
+        return reply(out);
+      }
+      if (sub === 1 && p.length >= 6) {
+        if (!camSession.entry) return reply(REPLY_0);
+        const format = CAM_PIXFORMATS[p[1]] ?? 'jpeg';
+        const width = p.readUInt16LE(2); const height = p.readUInt16LE(4);
+        const frame = camSession.entry.call('grab', { format, width, height });
+        if (!frame?.data?.length) { camSession.pendingFrame = null; return reply(REPLY_0); }
+        camSession.pendingFrame = frame.data;
+        const out = Buffer.allocUnsafe(9);
+        out[0] = 1;
+        out.writeUInt16LE(frame.width & 0xffff, 1);
+        out.writeUInt16LE(frame.height & 0xffff, 3);
+        out.writeUInt32LE(frame.data.length >>> 0, 5);
+        return reply(out);
+      }
+      if (sub === 2 && p.length >= 7) {
+        if (!camSession.pendingFrame) return reply(EMPTY_BUF);
+        const off = p.readUInt32LE(1); const want = p.readUInt16LE(5);
+        return reply(camSession.pendingFrame.subarray(off, off + want));
+      }
+      if (sub === 3) {
+        camSession.entry?.call('configure', { streaming: false });
+        camSession.entry = null; camSession.pendingFrame = null;
+        return reply(REPLY_1);
+      }
+      if (sub === 4 && p.length >= 6) {
+        const format = CAM_PIXFORMATS[p[1]] ?? 'jpeg';
+        const width = p.readUInt16LE(2); const height = p.readUInt16LE(4);
+        camSession.entry?.call('configure', { format, width, height });
+        return reply(REPLY_1);
+      }
+      if (sub === 5 && p.length >= 3) {
+        const val = camSession.entry?.call('sccbRead', { reg: p.readUInt16LE(1) });
+        return reply(val === null || val === undefined ? [0, 0] : [1, val & 0xff]);
+      }
+      if (sub === 6 && p.length >= 4) {
+        const ok = camSession.entry?.call('sccbWrite', { reg: p.readUInt16LE(1), value: p[3] });
+        return reply(ok ? REPLY_1 : REPLY_0);
+      }
+      return reply(REPLY_0);
+    },
     /* 固件读完了一段限流的回复（hostInput）：写下一段 */
     '+': () => input.credit(),
   };
@@ -476,6 +547,7 @@ export function createHostlink({ port, write, onConsole, window }) {
     reset({ releaseRmtPins = true } = {}) {
       input.reset();
       partial = ''; rmtPending.length = 0; apIn.length = 0; port.softAp?.reset(); dropRmtAcks();
+      camSession.entry = null; camSession.pendingFrame = null;
       levelsArr.fill(0); modesArr.fill(undefined); levelsExtra.clear(); modesExtra.clear();
       heldStopPwm.clear();
       i2cPins.clear(); spiPins = null; spiBusCached = null; spiWriteOpts = null; spiDuplexOpts = null;

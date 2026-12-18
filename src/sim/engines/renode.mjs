@@ -1,6 +1,7 @@
 /**
  * [INPUT]: 依赖 Renode 官方便携发行包（MIT，1.17.0，按宿主固定 sha256，运行时下载），store/download、store/extract、store/hosts，core/config、core/errors、core/fsx、core/proc，./renode/stm32 的 STM32_SERIES。
- * [OUTPUT]: 对外提供 RENODE_PROFILES（全部档案清单）、renodeProfile(board) → profile|null、ensureRenode(ctx) → {dir, exe}、
+ * [OUTPUT]: 对外提供 RENODE_PROFILES（全部档案清单）、renodeProfile(board) → profile|null、renodePackageFor(host?) → pkg|null、ensureRenode(ctx) → {dir, exe}、
+ *           renodePath(p) → '@...'（正斜杠 + 转义空白/分隔符，兼容 Windows 含空格路径）、
  *           uartsOf(root, rel) → string[]（递归解析平台描述及 using 引用的 UART 外设）、renodeScript({repl, init?, elf, uarts?, work, durationMs?, gdb?}) → .resc 脚本文本、
  *           runRenode({ctx, profile, elf, durationMs, onSerial, signal, gdb}) → {serial, simulatedMs, uarts}。
  * [POS]: sim/engines 的 ARM 引擎；按板卡档案加载 Renode 1.17.0 自带平台描述或生成描述，把描述里（含 using 引用）的全部 UART 挂到文件，按虚拟仿真时间 RunFor。
@@ -30,6 +31,12 @@ const PACKAGES = {
   'darwin-arm64': pkg('renode-1.17.0.osx-arm64-portable.dmg', '63b1fb691207f503cea937e4ec8fad3e068a517d0abac3c24c0206c62f6c4d12', 75720019),
   'win32-x64': pkg('renode-1.17.0.windows-portable.zip', '18bcf145422039e8702c3e5f9864c7787561bfd5deb7a3ee6e168ecf19e2b9db', 106735414),
 };
+/* Windows ARM64 经 WoW64/Prism 直接运行 win32-x64 便携包；上游 1.17.0 无 darwin-x64 便携包，Intel Mac 诚实报不支持 */
+const HOST_ALIASES = { 'win32-arm64': 'win32-x64' };
+
+export function renodePackageFor(host = hostId()) {
+  return PACKAGES[host] ?? PACKAGES[HOST_ALIASES[host]] ?? null;
+}
 
 /* ------------------------------------------------------------------ *
  *  生成的平台描述：地址是芯片内存映射，外设模型是 Renode 的公开类；来源记录见 docs/CLEANROOM.md
@@ -212,8 +219,9 @@ async function extractDmg(archive, dest) {
 }
 
 export async function ensureRenode(ctx) {
-  const item = PACKAGES[hostId()];
-  if (!item) throw fail('HOST_UNSUPPORTED', `Renode ${VERSION} has no portable build for ${hostId()}`, { exit: EXIT.ENV, details: { hosts: Object.keys(PACKAGES) } });
+  const host = hostId();
+  const item = renodePackageFor(host);
+  if (!item) throw fail('HOST_UNSUPPORTED', `Renode ${VERSION} has no portable build for ${host}`, { exit: EXIT.ENV, details: { hosts: [...Object.keys(PACKAGES), ...Object.keys(HOST_ALIASES)] } });
   const dir = path.join(dirs(ctx.env).packages, 'renode', 'tools', 'renode', VERSION);
   const exe = path.join(dir, process.platform === 'win32' ? 'renode.exe' : 'renode');
   if (await exists(exe)) return { dir, exe };
@@ -253,7 +261,9 @@ export async function uartsOf(root, rel, seen = new Set(), fromFile = null) {
   return [...new Set([...nested, ...own])];
 }
 
-const at = (p) => `@${p.replace(/\\/g, '/')}`;
+/** Renode monitor `@path` 字面量：统一正斜杠并反斜杠转义空白与分隔符（防止 Windows 含空格路径被词法器截断）。 */
+export const renodePath = (p) => `@${String(p).replace(/\\/g, '/').replace(/([ \t;#])/g, '\\$1')}`;
+const at = renodePath;
 
 /** 生成无头 Renode 运行脚本（.resc）；供 runRenode 与离线单测共用。 */
 export function renodeScript({ repl, init = [], elf, uarts = [], work, durationMs = 2000, gdb }) {
@@ -276,10 +286,22 @@ export async function runRenode({ ctx, profile, elf, durationMs, onSerial, signa
     let repl = profile.repl;
     if (profile.render) { repl = path.join(work, `${profile.id}.repl`); await fs.writeFile(repl, await profile.render(work)); }
     const uarts = await uartsOf(dir, repl);
+    let elfPath = elf;
+    if (elf) {
+      try {
+        const stagedElf = path.join(work, 'firmware.elf');
+        await fs.copyFile(elf, stagedElf);
+        elfPath = stagedElf;
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e;
+      }
+    }
     const script = path.join(work, 'run.resc');
-    await fs.writeFile(script, renodeScript({ repl, init: profile.init, elf, uarts, work, durationMs, gdb }));
-    ctx.log.verbose(`${exe} --disable-gui --plain -e "include ${at(script)}"`);
-    const r = await run(exe, ['--disable-gui', '--plain', '-e', `include ${at(script)}`], { cwd: dir, signal, timeoutMs: gdb ? undefined : 60_000 + durationMs * 120 });
+    const config = path.join(work, 'renode.config');
+    await fs.writeFile(script, renodeScript({ repl, init: profile.init, elf: elfPath, uarts, work, durationMs, gdb }));
+    /* --port -1 关掉默认 1234 telnet 端口，--config 隔离每实例配置文件，避免 Windows 并发启动 Renode 时共享 config 锁冲突（0xE0434352） */
+    ctx.log.verbose(`${exe} --disable-gui --plain --port -1 --config "${config}" -e "include ${at(script)}"`);
+    const r = await run(exe, ['--disable-gui', '--plain', '--port', '-1', '--config', config, '-e', `include ${at(script)}`], { cwd: dir, signal, timeoutMs: gdb ? undefined : 60_000 + durationMs * 120 });
     if (r.timedOut) throw fail('SIM_TIMEOUT', 'Renode did not finish in time', { exit: EXIT.ENV, details: { stderr: r.stderr.slice(-2000) } });
     const texts = await Promise.all(uarts.map((u) => fs.readFile(path.join(work, `${u}.txt`), 'latin1').catch(() => '')));
     let serial = ''; const active = [];

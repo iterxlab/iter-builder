@@ -41,13 +41,13 @@ test('AVR lifecycle reports public power control and modeled EEPROM retention, w
   assert.equal(c.lifecycle.storage.flash.preservedOnPowerCycle, false);
 });
 
-/* 随机数种子：只有带固件替身的 ESP32 族受种子控制，且只在接电路时（替身才链进固件）；周期时钟的 esp-emu 连时序也可复现，QEMU 跑在墙钟上，只有序列可复现 */
-test('random: ESP32 boards take a run seed through the shim, QEMU without reproducible timing; other engines say the seed does not apply', async (t) => {
+/* 随机数种子：只有带固件替身的 ESP32 族受种子控制，且只在接电路时（替身才链进固件）；ESP32/C3/S3 均跑在受控时钟 esp-emu 上，序列与时序皆可复现 */
+test('random: ESP32 boards take a run seed through the shim with reproducible timing on esp-emu; other engines say the seed does not apply', async (t) => {
   const seed = { supported: true, default: 0, requires: 'circuit', level: 'library', via: 'hal-shim', sources: ['esp_random', 'esp_fill_random', 'hal_random'] };
   const s3 = await board(t, 'esp32', 'esp32s3', 'test.build.chip=esp32s3\n');
   assert.deepEqual(s3.random, { seed, reproducible: { sequence: true, timing: true } });
   const classic = await board(t, 'esp32', 'esp32', 'test.build.chip=esp32\n');
-  assert.deepEqual(classic.random, { seed, reproducible: { sequence: true, timing: false, reason: CLOCKS.qemu.reason } });
+  assert.deepEqual(classic.random, { seed, reproducible: { sequence: true, timing: true } });
   for (const [arch, mcu, extra, reason] of [
     ['avr', 'atmega328p', '', /^AVR has no hardware random number generator/],
     ['rp2040', 'cortex-m0plus', 'test.build.chip=rp2040\n', /^rp2040js does not seed/],
@@ -69,7 +69,7 @@ test('the ESP32 family (esp-emu and QEMU) preserves Flash across public power cy
     ['esp32', 'esp32s3', 'test.build.chip=esp32s3\n', 'esp-emu'],
     ['rp2040', 'cortex-m0plus', 'test.build.chip=rp2040\n', 'rp2040js'],
     ['stm32', 'cortex-m4', 'test.build.series=STM32F4\n', 'renode'],
-    ['esp32', 'esp32', 'test.build.chip=esp32\n', 'qemu'],
+    ['esp32', 'esp32', 'test.build.chip=esp32\n', 'esp-emu'],
   ]) {
     const c = await board(t, arch, mcu, extra);
     assert.equal(c.schema, 'iterb.sim-capabilities/1');
@@ -125,10 +125,10 @@ test('deep sleep and firmware restarts are declared per engine and chip, never g
   assert.deepEqual(s3.lifecycle.firmwareRestart, { reported: true, panics: true, requires: 'circuit', level: 'library', via: 'hal-shim' });
   assert.deepEqual(s3.lifecycle.lightSleep.supported, false);
   const classic = await board(t, 'esp32', 'esp32', 'test.build.chip=esp32\n');
-  assert.equal(classic.engine, 'qemu');
-  assert.deepEqual([classic.lifecycle.deepSleep.supported, classic.lifecycle.deepSleep.fastForward], [false, false]);
-  assert.match(classic.lifecycle.deepSleep.reason, /wall clock/);
-  assert.deepEqual([classic.lifecycle.firmwareRestart.reported, classic.lifecycle.firmwareRestart.panics], [false, true]);
+  assert.equal(classic.engine, 'esp-emu');
+  assert.deepEqual([classic.lifecycle.deepSleep.supported, classic.lifecycle.deepSleep.fastForward], [true, true]);
+  assert.deepEqual([classic.lifecycle.deepSleep.wakeSources, classic.lifecycle.deepSleep.inertSources, classic.lifecycle.deepSleep.unmodelledSources], [['timer', 'ext0', 'ext1'], ['touch'], ['ulp']]);
+  assert.deepEqual([classic.lifecycle.firmwareRestart.reported, classic.lifecycle.firmwareRestart.panics], [true, true]);
   for (const [arch, mcu] of [['avr', 'atmega328p'], ['rp2040', 'cortex-m0plus']]) {
     const c = await board(t, arch, mcu, arch === 'rp2040' ? 'test.build.chip=rp2040\n' : '');
     assert.equal(c.lifecycle.deepSleep.supported, false);
@@ -151,7 +151,7 @@ test('light sleep is declared per chip: native with the timer wake on C3, unsupp
   }
   const classic = await board(t, 'esp32', 'esp32', 'test.build.chip=esp32\n');
   assert.equal(classic.lifecycle.lightSleep.supported, false);
-  assert.match(classic.lifecycle.lightSleep.reason, /QEMU .*neither recorded nor fast-forwarded/);
+  assert.match(classic.lifecycle.lightSleep.reason, /esp-emu 1\.3\.0 light sleep is not modeled on classic ESP32/);
   const uno = await board(t, 'avr', 'atmega328p', '');
   assert.equal(uno.lifecycle.lightSleep.supported, false);
   assert.ok(uno.lifecycle.lightSleep.reason);
@@ -160,14 +160,14 @@ test('light sleep is declared per chip: native with the timer wake on C3, unsupp
 /* 能力缺口与固件内容无关：simulate 在引擎建好端口时先装配世界（能力缺口，SIM_DEVICE_UNSUPPORTED），再执行链接审计（src/sim/index.mjs 的 worldBinder），
  * 两步都在固件上电之前。芯片的能力只来自 esp/port.mjs 的 CHIP_CAPS（simCapabilities 与端口共用 espCaps），这里用同一端口工厂与世界装配离线断言，不编译固件；
  * 原先的固件用例（boards / firmware / softap-client）为得到同一结论要先编译一次固件 */
-test('ESP32 capability gaps fail before the firmware runs: BLE phone on C6, Wi-Fi AP and soft-AP phone on classic ESP32; chips that have the capability assemble', async (t) => {
+test('ESP32 capability gaps fail before the firmware runs: BLE phone on C6, Wi-Fi AP and soft-AP phone on H2; chips that have the capability (including classic ESP32 on esp-emu) assemble', async (t) => {
   const hw = { nowUs: () => 0, input: () => {}, analog: () => {}, boot: () => {}, halt: () => {}, idleTo: () => {} };
   const assemble = (engine, chip, circuit) => () => createWorld({ circuit, port: createEspPort({ engine, chip, hw, write: () => {}, onConsole: () => {} }).port });
   const phone = { id: 'phone', type: 'wifi-client', ssid: 'iterb-device', password: 'device-pass' };
   for (const [mcu, engine, device, needs, hostedOn] of [
     ['esp32c6', 'esp-emu', { id: 'phone', type: 'ble-central' }, 'ble', 'esp32c3'],
-    ['esp32', 'qemu', { id: 'net', type: 'wifi-ap' }, 'wifi', 'esp32c3'],
-    ['esp32', 'qemu', phone, 'wifi-softap-peer', 'esp32s3'],
+    ['esp32h2', 'esp-emu', { id: 'net', type: 'wifi-ap' }, 'wifi', 'esp32'],
+    ['esp32h2', 'esp-emu', phone, 'wifi-softap-peer', 'esp32'],
   ]) {
     const c = await board(t, 'esp32', mcu, `test.build.chip=${mcu}
 `);
@@ -238,4 +238,25 @@ test('simCapabilities fails fast with PLATFORM_NOT_INSTALLED when platform or re
     (e) => e.code === 'ABORTED' && e.details?.reason === 'caller-timeout',
   );
   assert.equal(fetched, 0);
+});
+
+test('ESP8266 capabilities declare esp8266-wasm with controlled clock, Wi-Fi/peripherals, flash retention, and seeded RNG', async (t) => {
+  const c = await board(t, 'esp8266', 'esp8266', 'test.build.variant=nodemcu\n');
+  assert.equal(c.schema, 'iterb.sim-capabilities/1');
+  assert.equal(c.engine, 'esp8266-wasm');
+  assert.deepEqual(c.clock, { controlled: true });
+  assert.equal(c.circuit.supported, true);
+  for (const cap of ['gpio-out', 'gpio-in', 'pulses', 'adc', 'i2c', 'spi', 'uart', 'wifi', 'wifi-softap-peer']) {
+    assert.ok(c.capabilities.includes(cap), `missing cap ${cap}`);
+  }
+  for (const dev of ['led', 'button', 'analog', 'bmp280', 'w25qxx', 'wifi-ap', 'wifi-client']) {
+    assert.ok(c.deviceTypes.includes(dev), `missing deviceType ${dev}`);
+  }
+  assert.deepEqual(c.lifecycle.powerCycle, { supported: true, preservesStorage: true });
+  assert.deepEqual(c.lifecycle.storage.flash, { preservedOnPowerCycle: true });
+  assert.equal(c.lifecycle.firmwareRestart.reported, true);
+  assert.deepEqual(c.random, {
+    seed: { supported: true, default: 0, requires: 'circuit', level: 'library', via: 'hal-shim', sources: ['os_random', 'os_get_random'] },
+    reproducible: { sequence: true, timing: true },
+  });
 });

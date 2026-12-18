@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 src/sim/engines/renode/stm32 的系列数据与平台生成、renode/session 的 i2cSession 与 createPort，src/sim/world 的 loadCircuit/createWorld，src/arduino/variant-pins 的 STM32duino 解析。
- * [OUTPUT]: STM32 纯数据层的离线回归：时钟换算、寄存器解码、平台描述改写（含 I2C 控制器换成 IterbStm32I2c）、主机侧 I2C 逐字节应答、引脚名表、芯片没有的引脚在装配电路时 SIM_PIN_UNKNOWN（端口来自系列表），不需要 Renode。
+ * [INPUT]: 依赖 src/sim/engines/renode/stm32 的系列数据与平台生成、renode/session 的 i2cSession/spiSession 与 createPort、renode 的 renodePath/renodePackageFor，src/sim/world 的 loadCircuit/createWorld，src/arduino/variant-pins 的 STM32duino 解析。
+ * [OUTPUT]: STM32 纯数据层的离线回归：时钟换算、寄存器解码、平台描述改写（含 I2C 控制器换成 IterbStm32I2c、F103 SPI3）、主机侧 I2C 逐字节应答与双向 SPI MISO 传输、引脚名表、F103 全系端口（A-G）与总线（usart4/5, spi3）映射、Windows 路径转义与 win32-arm64 映射、非法引脚在装配电路时 SIM_PIN_UNKNOWN，不需要 Renode。
  * [POS]: test/sim 的离线单测，npm test 就跑；真实固件的证据在 stm32.test.mjs。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -41,6 +41,7 @@ test('the platform uses the firmware clocks and never downloads anything at boot
   const f1 = renderPlatform(stock, STM32_SERIES.f1, CLOCKS);
   assert.doesNotMatch(f1, /ApplySVD|"RCC_CR"|^sysbus:/m);
   assert.match(f1, /rcc: Miscellaneous\.IterbF1Rcc/);
+  assert.match(f1, /spi3: SPI\.STM32SPI @ sysbus 0x40003C00\n\s+series: STM32Series\.F4\n\s+IRQ -> nvic@51/);
 });
 
 test('F4 GPIO: MODER says who drives, PUPDR says the pull', () => {
@@ -85,6 +86,11 @@ test('peripheral instance comes from the pin pair, on either series', () => {
   assert.equal(busIndex(STM32_SERIES.f4.buses.i2c, 'PB7', 'sda', 'PB6', 'scl'), 0);
   assert.equal(busIndex(STM32_SERIES.f1.buses.i2c, 'PB11', 'sda', 'PB10', 'scl'), 1);
   assert.equal(busIndex(STM32_SERIES.f1.buses.spi, 'PA7', 'mosi', 'PA5', 'sck'), 0);
+  assert.equal(busIndex(STM32_SERIES.f1.buses.spi, 'PB15', 'mosi', 'PB13', 'sck'), 1);
+  assert.equal(busIndex(STM32_SERIES.f1.buses.spi, 'PB5', 'mosi', 'PB3', 'sck'), 2, 'PB3/PB5 prefers SPI3 primary');
+  assert.equal(busIndex(STM32_SERIES.f1.buses.uart, 'PB10', 'tx', 'PB11', 'rx'), 2, 'USART3 primary');
+  assert.equal(busIndex(STM32_SERIES.f1.buses.uart, 'PC10', 'tx', 'PC11', 'rx'), 3, 'PC10/PC11 prefers UART4 primary');
+  assert.equal(busIndex(STM32_SERIES.f1.buses.uart, 'PC12', 'tx', 'PD2', 'rx'), 4, 'UART5');
   assert.equal(busIndex(STM32_SERIES.f1.buses.uart, 'PA0', 'tx', 'PA1', 'rx'), -1);
 });
 
@@ -146,7 +152,7 @@ test('the host answers the address header and each written byte with the device 
 });
 
 /* 芯片没有的引脚在固件运行前失败（stm32.test.mjs 原先要先编译、启动 Renode 读时钟才报出来）：引脚存在性只取决于系列表的端口，
- * 会话的端口（createPort）在世界装配时解析引脚名，F103 没有 PZ3 也没有 PF 口，F4 有 PF 口 */
+ * 会话的端口（createPort）在世界装配时解析引脚名，F103 覆盖 144 脚 ZET6（A..G 口，没有 PH/PZ），F4 有 A..I 口 */
 test('a pin the chip does not have fails up front with SIM_PIN_UNKNOWN; the ports come from the series table', async () => {
   const { createPort } = await import('../../src/sim/engines/renode/session.mjs');
   const { loadCircuit } = await import('../../src/sim/world/circuit.mjs');
@@ -156,8 +162,41 @@ test('a pin the chip does not have fails up front with SIM_PIN_UNKNOWN; the port
   const unknown = (pin) => (e) => e.code === 'SIM_PIN_UNKNOWN' && e.message.includes(pin);
   const circuit = await led('PZ3');
   assert.throws(() => createWorld({ circuit, port: port(STM32_SERIES.f1) }), unknown('PZ3'));
-  for (const pin of ['PZ3', 'PF3', 'PA16']) assert.throws(() => port(STM32_SERIES.f1).pinName(pin), unknown(pin));
-  assert.equal(port(STM32_SERIES.f1).pinName('PC13'), 'PC13');
-  assert.equal(port(STM32_SERIES.f4).pinName('PF3'), 'PF3');
+  for (const pin of ['PZ3', 'PH3', 'PA16']) assert.throws(() => port(STM32_SERIES.f1).pinName(pin), unknown(pin));
+  for (const pin of ['PC13', 'PE5', 'PF3', 'PG15']) assert.equal(port(STM32_SERIES.f1).pinName(pin), pin);
+  assert.equal(port(STM32_SERIES.f4).pinName('PH3'), 'PH3');
   assert.throws(() => port(STM32_SERIES.f4).pinName('PZ3'), unknown('PZ3'));
+});
+
+test('spiSession returns real MISO bytes in duplex mode and passes SPI mode in both duplex and batch modes', async () => {
+  const { spiSession } = await import('../../src/sim/engines/renode/session.mjs');
+  const seen = [];
+  const replies = [0xef, 0x40, 0x15];
+  const bus = {
+    transfer(byte, opts) {
+      seen.push({ byte, opts });
+      return replies.shift() ?? 0xff;
+    },
+  };
+  const spi = spiSession({ spi: [bus] });
+  assert.equal(spi.duplex(0, '9f', '0'), 'ef');
+  assert.equal(spi.duplex(0, '00', '3'), '40');
+  assert.equal(spi.duplex(0, '00'), '15');
+  spi.batch(0, 'a1b2', '2');
+  assert.deepEqual(seen, [
+    { byte: 0x9f, opts: { duplex: true, mode: 0 } },
+    { byte: 0x00, opts: { duplex: true, mode: 3 } },
+    { byte: 0x00, opts: { duplex: true, mode: null } },
+    { byte: 0xa1, opts: { mode: 2 } },
+    { byte: 0xb2, opts: { mode: 2 } },
+  ]);
+});
+
+test('renodePath escapes spaces/delimiters for Windows paths and renodePackageFor maps win32-arm64 to win32-x64', async () => {
+  const { renodePath, renodePackageFor } = await import('../../src/sim/engines/renode.mjs');
+  assert.equal(renodePath('C:\\build\\firmware.elf'), '@C:/build/firmware.elf');
+  assert.equal(renodePath('C:\\Program Files (x86)\\IterxAI\\bridge.cs'), '@C:/Program\\ Files\\ (x86)/IterxAI/bridge.cs');
+  assert.equal(renodePath('/tmp/a;b #c/f.resc'), '@/tmp/a\\;b\\ \\#c/f.resc');
+  assert.deepEqual(renodePackageFor('win32-arm64'), renodePackageFor('win32-x64'));
+  assert.equal(renodePackageFor('darwin-x64'), null);
 });

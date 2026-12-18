@@ -191,11 +191,24 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
 
         public void I2cFinish(int bus, int address) => Call("I " + Now() + " " + bus + " " + address + " F -");
 
-        // SPI 写入合并成批：显示刷屏时逐字节同步太慢；任何其他消息之前先冲掉，顺序不变
-        public void SpiByte(int bus, byte value)
+        // SPI 传输：接了 MISO 的总线（syncSpi 位为 1）走同步 S 帧回传真实 MISO；纯只写总线（如 SPI 屏）合并成批 s 帧，避免刷屏逐字节同步
+        public byte SpiTransfer(int bus, byte value, int mode = -1)
         {
-            if(spiBus != bus) FlushSpi();
+            if((syncSpi >> bus & 1) != 0)
+            {
+                var suffix = mode >= 0 ? " " + mode : "";
+                var reply = Call("S " + Now() + " " + bus + " " + value.ToString("x2") + suffix);
+                return string.IsNullOrEmpty(reply) ? (byte)0xFF : Convert.ToByte(reply, 16);
+            }
+            SpiByte(bus, value, mode);
+            return 0xFF;
+        }
+
+        public void SpiByte(int bus, byte value, int mode = -1)
+        {
+            if(spiBus != bus || spiMode != mode) FlushSpi();
             spiBus = bus;
+            spiMode = mode;
             spiBytes.Append(value.ToString("x2"));
             if(spiBytes.Length >= SpiBatchChars) FlushSpi();
         }
@@ -203,7 +216,8 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private void FlushSpi()
         {
             if(spiBytes.Length == 0) return;
-            var line = "s " + Now() + " " + spiBus + " " + spiBytes;
+            var suffix = spiMode >= 0 ? " " + spiMode : "";
+            var line = "s " + Now() + " " + spiBus + " " + spiBytes + suffix;
             spiBytes.Clear();
             Write(line);
         }
@@ -262,6 +276,7 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
                 case "G": ports[int.Parse(p[1])].OnGPIO(int.Parse(p[2]), p[3] == "1"); break;
                 case "M": watched[int.Parse(p[1])] = Convert.ToUInt32(p[2], 16); break;
                 case "Y": syncUarts = Convert.ToUInt32(p[1], 16); break;
+                case "X": syncSpi = Convert.ToUInt32(p[1], 16); break;
                 case "W": foreach(var b in FromHex(p[2])) uarts[int.Parse(p[1])].WriteChar(b); break;
                 case "A": Arm(ulong.Parse(p[1])); break;
                 case "C": adcs[int.Parse(p[1])](uint.Parse(p[2]), uint.Parse(p[3])); break;
@@ -313,7 +328,9 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly Dictionary<ulong, uint> filters = new Dictionary<ulong, uint>();
         private readonly StringBuilder spiBytes = new StringBuilder();
         private int spiBus;
+        private int spiMode = -1;
         private uint syncUarts;
+        private uint syncSpi;
         private ulong alarmGeneration;
         private bool applying;
     }
@@ -340,14 +357,40 @@ namespace Antmicro.Renode.Peripherals.Miscellaneous
         private readonly int address;
     }
 
-    // 现有设备模型都只收不发，MISO 按空闲总线回 0xFF
+    // 双向 SPI 桥：读取 SPI_CR1 的 CPOL/CPHA/LSBFIRST（STM32 v1 偏移 0x00），把字节交给主机的 SpiBus 并回传真实 MISO（纯只写总线走异步批量）
     public class IterbSpi : ISPIPeripheral
     {
-        public IterbSpi(int bus) { this.bus = bus; }
-        public byte Transmit(byte data) { IterbLink.Instance.SpiByte(bus, data); return 0xFF; }
+        public IterbSpi(IMachine machine, int bus, ulong cr1Base = 0)
+        {
+            this.machine = machine;
+            this.bus = bus;
+            this.cr1Base = cr1Base;
+        }
+        public byte Transmit(byte data)
+        {
+            var mode = -1;
+            var lsbFirst = false;
+            if(cr1Base != 0)
+            {
+                var cr1 = machine.SystemBus.ReadDoubleWord(cr1Base);
+                mode = (int)(cr1 & 0x3);
+                lsbFirst = (cr1 & 0x80) != 0;
+            }
+            var onWire = lsbFirst ? ReverseBits(data) : data;
+            var miso = IterbLink.Instance.SpiTransfer(bus, onWire, mode);
+            return lsbFirst ? ReverseBits(miso) : miso;
+        }
         public void FinishTransmission() {}
         public void Reset() {}
+        private static byte ReverseBits(byte b)
+        {
+            byte r = 0;
+            for(var i = 0; i < 8; i++) { r = (byte)((r << 1) | (b & 1)); b >>= 1; }
+            return r;
+        }
+        private readonly IMachine machine;
         private readonly int bus;
+        private readonly ulong cr1Base;
     }
 
     // Renode 的 STM32 平台没有 DWT，而 STM32duino 的 delayMicroseconds 靠它计数；读数来自虚拟时间，与核心频率一致
