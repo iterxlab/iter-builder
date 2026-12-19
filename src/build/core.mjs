@@ -3,7 +3,7 @@
  * [OUTPUT]: 对外提供 buildCore({board, buildDir, env, log, jobs, slots?, signal, objectCache?, progress}) → {archive, variantObjects, cacheHit, compiled, restored, shared, commands, key}、archive(props, archivePath, objects, opts, label?)（按 recipe.ar.pattern 重建归档）。
  *           progress：./progress 的 buildProgress；core 要编译（缓存未命中）时报 'core' 阶段的单元进度，命中时不报。
  * [POS]: build 的 core 层；core 源码编译 + 归档成 core.a，variant 目标单独链接（Arduino 语义）。
- *        全局 core 缓存以“规范化后的全部 core 编译命令（构建目录、sketch 目录换成占位符）+ @参数文件内容 + sketch 头文件内容”为键，跨项目、跨构建目录深度复用：新项目冷编译只编 sketch。
+ *        全局 core 缓存以“规范化后的全部 core 编译命令（构建目录、sketch 目录按完整路径记号换成占位符，不误换以它为前缀的别的路径）+ @参数文件内容 + sketch 头文件内容”为键，跨项目、跨构建目录深度复用：新项目冷编译只编 sketch。
  *        条目发布后不再替换（暂存名带随机后缀），并行构建不会删掉对方正在复制的条目；core 缓存未命中时各单元仍经全局目标文件缓存。
  *        另导出 cacheKey 供单测、archive 供 build 归档按需链接的额外编译单元。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -52,6 +52,31 @@ async function sketchHeaderDigest(dir) {
   return sha256(parts.join('\n'));
 }
 
+/* 构建目录换占位符：只换完整的目录记号（后面紧跟路径分隔符、引号、空白、`=`、`,`、`;` 或行尾）。
+ * 构建目录可以恰好是别的路径的前缀（构建目录 /b 与 TMPDIR /var/tmp/x/builder-tmp 下的 sketch 路径），
+ * 不带边界的 split 会把 /builder-tmp 也换成 <BUILD>uilder-tmp，同一 core 在不同构建目录下得到不同的键 */
+const DIR_END = new Set([47, 92, 34, 39, 61, 44, 59]); // / \ " ' = , ;
+function replaceDir(line, dir, token) {
+  if (!dir) return line;
+  const dlen = dir.length;
+  let pos = line.indexOf(dir);
+  if (pos < 0) return line;
+  let out = '';
+  let last = 0;
+  while (pos >= 0) {
+    const after = pos + dlen;
+    const c = line.charCodeAt(after);
+    if (after >= line.length || c <= 32 || DIR_END.has(c)) {
+      out += line.slice(last, pos) + token;
+      last = after;
+      pos = line.indexOf(dir, after);
+    } else {
+      pos = line.indexOf(dir, pos + 1);
+    }
+  }
+  return out + line.slice(last);
+}
+
 /* 只替换完整的路径记号（后面紧跟引号、空白或行尾），不误伤以它为前缀的其他路径（indexOf 单遍扫描免 split/regex） */
 function replacePath(line, target, token) {
   if (!target) return line;
@@ -81,7 +106,7 @@ export async function cacheKey(commands, buildDir, { sketchForms = [], sketchDir
   const lines = commands.map((c) => c.line);
   const forms = [...new Set(sketchForms.filter((f) => f && f !== '.'))].sort((a, b) => b.length - a.length);
   const normalize = (l) => {
-    let s = l.includes(buildDir) ? l.split(buildDir).join('<BUILD>') : l;
+    let s = replaceDir(l, buildDir, '<BUILD>');
     for (let i = 0; i < forms.length; i++) s = replacePath(s, forms[i], '<SKETCH>');
     return s;
   };
@@ -90,7 +115,7 @@ export async function cacheKey(commands, buildDir, { sketchForms = [], sketchDir
     responseFileDigests(lines, commands[0]?.cwd),
     sketchHeaderDigest(sketchDir),
   ]);
-  const contents = rspDigests.map(([file, digest]) => `${file.split(buildDir).join('<BUILD>')}=${digest}`);
+  const contents = rspDigests.map(([file, digest]) => `${replaceDir(file, buildDir, '<BUILD>')}=${digest}`);
   /* v3：编译的工作目录入键——GCC -g 把它写进每个目标文件的 DW_AT_comp_dir（构建目录作 cwd 时换占位符，与命令同样处理） */
   const at = path.resolve(commands[0]?.cwd ?? process.cwd());
   const cwd = at === path.resolve(buildDir) ? '<BUILD>' : at;

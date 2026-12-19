@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 src/sim/esp/link-audit 的 elfFunctions、src/sim/esp/cpu-trace 的 functionAt / createCpuTrace；ELF 夹具与模拟器替身现场生成。
  * [OUTPUT]: CPU 采样诊断的离线回归：函数符号表（只收已定义、STT_FUNC、有长度的符号，按地址排序）、PC 归属（函数之间为 null）、
- *           环形缓冲只留最近 depth 次、各核最后 PC、热点占比与最近 PC。
+ *           环形缓冲只留最近 depth 次、各核最后 PC、热点占比与最近 PC；第一次采样时只有核 0 在运行、之后双核固件放出核 1 时，核 1 的采样照样记下（核数不因第一次采样定死）。
  * [POS]: test/sim 的 cpu-trace 语义；真实固件上的证据（ESP32-S3 上 Adafruit GFX + ESP32Servo 卡在 attach）在 firmware.test.mjs。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -84,4 +84,21 @@ test('createCpuTrace names unknown code by its PC and reports nothing before the
   assert.deepEqual(trace.report(), { level: 'sampled', every: 20000, samples: 0, total: 0, harts: [], hot: [], recent: [] });
   const emu = fakeEmu([[0x40000400]]); emu.next(); trace.sample(emu);
   assert.deepEqual(trace.report().hot, [{ hart: 0, function: '0x40000400', share: 1 }]);
+});
+
+/* esp-emu 1.3.0 的 num_harts() 是此刻在运行的核数：双核固件启动时只有核 0，放出 APP_CPU 之后才是 2。
+ * 第一次采样就把核数定死时，核 1 整次运行都没有采样（ESP32-S3 空闲不变量用例报 “hart 1 spends its time waiting: []”） */
+test('createCpuTrace picks up a second core that starts after the first sample, without inventing samples for it', () => {
+  const functions = [{ addr: 0x1000, size: 0x100, name: 'boot' }, { addr: 0x2000, size: 0x100, name: 'idle' }];
+  const frames = [[0x1004], [0x1008], [0x2004, 0x2008], [0x2004, 0x200c], [0x2004, 0x2010]];
+  const emu = fakeEmu(frames);
+  const trace = createCpuTrace({ functions, every: 4000, depth: 8 });
+  for (const _ of frames) { emu.next(); trace.sample(emu); }
+  const r = trace.report();
+  assert.equal(r.samples, 5);
+  assert.equal(r.total, 5);
+  assert.deepEqual(r.harts, [{ hart: 0, pc: '0x00002004', function: 'idle' }, { hart: 1, pc: '0x00002010', function: 'idle' }]);
+  assert.deepEqual(r.hot.filter((h) => h.hart === 0), [{ hart: 0, function: 'idle', share: 0.6 }, { hart: 0, function: 'boot', share: 0.4 }]);
+  assert.deepEqual(r.hot.filter((h) => h.hart === 1), [{ hart: 1, function: 'idle', share: 1 }], 'core 1 counts only the samples it was running for');
+  assert.deepEqual(r.recent[1], { hart: 1, pcs: ['0x00002008', '0x0000200c', '0x00002010'] });
 });
