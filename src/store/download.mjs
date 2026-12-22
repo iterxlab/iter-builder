@@ -111,7 +111,7 @@ export async function download(item, { env = process.env, log, fetch: fetchImpl 
     throw fail(mismatch ? 'CHECKSUM_MISMATCH' : 'DOWNLOAD_FAILED', `${item.fileName}: ${errors.join('; ')}`, {
       exit: mismatch ? EXIT.VERIFY : EXIT.ENV, fix: mismatch ? 'the upstream index and file disagree; try again later or report upstream' : 'check the network (proxy: HTTPS_PROXY; mirror: ITERB_MIRROR=cn|off), then retry — downloads resume',
     });
-  }, { signal });
+  }, { signal, log });
 }
 
 async function fetchWithRetry(fetchImpl, item, url, part, algo, log, signal, env) {

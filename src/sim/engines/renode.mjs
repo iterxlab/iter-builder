@@ -233,7 +233,7 @@ export async function ensureRenode(ctx) {
     if (archive.endsWith('.dmg')) await extractDmg(archive, staging); else await extractArchive(archive, staging, { signal: ctx.signal });
     await rmrf(dir); await renameRetry(staging, dir);
     await writeJsonAtomic(path.join(dir, 'iterb.json'), { kind: 'tool', name: 'renode', version: VERSION, checksum: item.checksum });
-  }, { signal: ctx.signal });
+  }, { signal: ctx.signal, log: ctx.log });
   return { dir, exe };
 }
 

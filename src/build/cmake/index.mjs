@@ -22,7 +22,6 @@ const ASSETS = JSON.parse(readFileSync(new URL('./assets.json', import.meta.url)
 const ARM_TOOLCHAIN = 'xpack-arm-none-eabi-gcc';
 const ARM_PREFIX = 'arm-none-eabi-';
 const TOOLCHAIN_CANDIDATES = ['cmake/gcc-arm-none-eabi.cmake', 'gcc-arm-none-eabi.cmake', 'cmake/arm-none-eabi.cmake', 'arm-none-eabi.cmake', 'cmake/toolchain.cmake', 'toolchain.cmake'];
-const BUILD_TIMEOUT_MS = 20 * 60_000;
 const WIN = process.platform === 'win32';
 
 /** 有 CMakeLists.txt 而根目录没有 .ino 才算 CMake 工程：Arduino sketch 永远走 Arduino 配方。 */
@@ -53,7 +52,7 @@ async function ensureAsset(ctx, name) {
     ctx.log.step(`install ${name} ${spec.version}`);
     await extractArchive(archive, dir, { signal: ctx.signal });
     await writeJsonAtomic(path.join(dir, 'iterb.json'), { kind: 'tool', name, version: spec.version, sha256: host.sha256 });
-  }, { signal: ctx.signal });
+  }, { signal: ctx.signal, log: ctx.log });
   if (!(await exists(exe))) throw fail('TOOL_BROKEN', `${name} installed but ${exe} is missing`, { exit: EXIT.ENV });
   if (!WIN) await chmod(exe, 0o755);
   return exe;
@@ -76,11 +75,14 @@ async function findToolchainFile(root, requested) {
   });
 }
 
-/* 配置和构建都可能失败：把工具原话交给调用方，不解释 */
+/* 配置和构建都可能失败：把工具原话完整交给调用方，不解释。没有时限，要停由调用方的 signal 停 */
 async function step(label, exe, args, opts) {
   opts.log.verbose(`${exe} ${args.join(' ')}`);
-  const r = await run(exe, args, { env: opts.env, signal: opts.signal, timeoutMs: BUILD_TIMEOUT_MS });
-  if (r.code !== 0) throw fail('COMMAND_FAILED', `${label} failed (exit ${r.code})`, { details: { command: `${exe} ${args.join(' ')}`, stdout: r.stdout.slice(-8000), stderr: r.stderr.slice(-8000) } });
+  const r = await run(exe, args, { env: opts.env, signal: opts.signal });
+  if (r.code !== 0) {
+    const details = toolDetails(`${exe} ${args.join(' ')}`, r);
+    throw fail('COMMAND_FAILED', withFirstError(`${label} failed (${toolReason(r, exe)})`, details), { details });
+  }
   return r;
 }
 
@@ -150,7 +152,7 @@ export async function buildCmake(ctx, req) {
     }
     await touch(buildDir);
     return collected;
-  }, { signal: req.signal, waitMs: 60 * 60_000, fix: `another iterb is building the same CMake project into ${buildDir}; wait for it, or stop it and retry` });
+  }, { signal: req.signal, log: ctx.log });
   return {
     kind: 'cmake', sketch: root, buildType, chip: await readProjectChip(root), buildDir, artifacts, size,
     tools: [`${ARM_TOOLCHAIN}@${gcc.version}`, `cmake@${ASSETS.cmake.version}`, `ninja@${ASSETS.ninja.version}`],

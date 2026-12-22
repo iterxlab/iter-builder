@@ -48,7 +48,7 @@ export async function ensureQemu(ctx, arch) {
     ctx.log.step(`install QEMU ${arch} ${ASSETS.version}`);
     await extractArchive(archive, dir);
     await writeJsonAtomic(path.join(dir, 'iterb.json'), { kind: 'tool', name: `qemu-${arch}`, version: ASSETS.version, sha256: asset.sha256 });
-  });
+  }, { signal: ctx.signal, log: ctx.log });
   if (!(await exists(exe))) throw fail('SIM_ENGINE_BROKEN', `QEMU installed but ${exe} is missing`, { exit: EXIT.ENV });
   return exe;
 }

@@ -99,7 +99,7 @@ async function installArchive(ctx, item, dest, meta) {
     await writeJsonAtomic(path.join(dest, META), meta);
     /* 省空间：展开且登记后归档就没用了（校验和已记入 iterb.json）；需要离线重装可设 ITERB_KEEP_DOWNLOADS=1 */
     if (ctx.env.ITERB_KEEP_DOWNLOADS !== '1') await rmrf(path.dirname(archive));
-  }, { signal: ctx.signal });
+  }, { signal: ctx.signal, log: ctx.log });
 }
 
 /** 安装（或复用）一个工具；返回 {name, version, packager, dir}。 */

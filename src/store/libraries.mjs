@@ -341,7 +341,7 @@ async function publishVersion(ctx, entry, dir) {
     const archive = await download(entry, ctx);
     ctx.log?.step?.(`install ${path.relative(dirs(ctx.env).libraries, dir)}`);
     await extractArchive(archive, dir, { signal: ctx.signal });
-  }, { signal: ctx.signal });
+  }, { signal: ctx.signal, log: ctx.log });
 }
 
 function archiveFileName(name, version, archive) {

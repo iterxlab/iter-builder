@@ -191,7 +191,8 @@ const ctx = await createContext({
 - 取消时请求立即中止、半截的 `.part` 删除、锁释放，抛 `IterError` `ABORTED`（`details.reason` = abort 的字符串 reason，非字符串记 `'stopped'`）。
   已经在跑的仿真被取消不是错误（§3 上面的规则）；只有安装阶段被取消才抛 `ABORTED`。
 - 安装锁是目录 `<目标>.lock`，里面记持有者 `{pid, host}`。同一主机上持有进程已不存在（宿主整树终止留下的锁）时立即回收，
-  并清掉那个进程留下的解包暂存 `<目标>.extract-<pid>`；持有者还活着时最多等 10 分钟，然后抛 `STORE_LOCK_BUSY`（`details: {path, pid, host}`）。
+  并清掉那个进程留下的解包暂存 `<目标>.extract-<pid>`；持有者还活着就一直等（安装锁与构建目录锁相同，0.3.1 起；之前等 10 / 60 分钟后抛 `STORE_LOCK_BUSY`），开始等和之后每分钟发一条 `info` 说明在等哪个进程；
+  要放弃就 abort `signal`（抛 `ABORTED`）。`STORE_LOCK_BUSY`（`details: {path, pid, host}`）只剩取共享 ASCII 目录（§2）等满 10 分钟这一处。
   记不到持有者（旧版本留下的锁、别的主机上的持有者）按 30 分钟年龄回收。
 
 ## 4. 仿真：`simulate(ctx, req)`
@@ -638,6 +639,15 @@ ESP Arduino `analogRead` / `analogReadMilliVolts` 接管先询问固定 SDK 的�
 | `simCapabilities(ctx, {fqbn, platformVersion?, signal?})` | 不编译、不运行、不联网下载，只读本地已安装平台（平台未装报 `PLATFORM_NOT_INSTALLED`）：`{fqbn, mcu, engine, reason?, clock, circuit: {supported, code?, reason?}, capabilities, deviceTypes, eeprom: {size} \| null, lifecycle, random}`（`lifecycle` 见 §1，`random` 见 §17）；没有仿真器时 `engine: null`、`clock: null`；`capabilities` / `deviceTypes` 与 simulate 建端口用的是同一张表 |
 
 错误一律是 `IterError`：`{code, message, fix?, details?, exit}`；`code` 稳定，可据此映射原因码。
+
+外部工具（编译器、链接器、CMake、镜像工具、OpenOCD、QEMU、Renode、tar）失败时（0.3.1 起）：
+
+- `message` 末尾是工具输出里的第一条报错，同一句在 `details.firstError`。根因通常在最前面，后面多是连带错误。
+- `details.stdout` / `details.stderr`（OpenOCD 与 Renode 会话是 `details.log`）是完整输出，不再截成最后 8000 字；宿主要缩短显示时从 `firstError` 开始，不要只取末尾。
+- `details.logPath` 是同一份完整输出的文件（`<ITERB_HOME>/logs/`，保留 7 天）；写不进去时没有 `logPath`，原因在 `details.logError`。
+- 单个工具输出超过 16 MiB 时，之后的部分不保留，`details.droppedBytes` 是少了多少字节。
+
+编译、链接、CMake 与数据镜像没有时限，要停就 abort `signal`；烧录工具保留 15 分钟时限。
 
 板卡索引：平台 / 工具在已取到的索引里查不到、而有配置的索引从未取到（本机没有缓存）时，同一次调用里只补取这些索引一次再查。仍查不到且仍有索引没取到 → `INDEX_UNAVAILABLE`（`details: {subject, failed: [{url, error}]}`，是网络 / 代理问题，不是板卡不存在）；索引齐全仍查不到才是 `PLATFORM_UNKNOWN` / `TOOL_UNKNOWN`。宿主的下一次调用会再补取，网络恢复后自愈。
 

@@ -647,7 +647,7 @@ export async function reuseArtifact(artifact, req, wired) {
 export async function simulate(ctx, req) {
   /* 运行期间占用用到的构建目录（缺省位置的受容量淘汰管理）：核对产物到引擎读完镜像之间不会被淘汰或 gc 移走 */
   const held = [];
-  const hold = async (dir) => { held.push(await useBuildDir(ctx.env, dir)); };
+  const hold = async (dir) => { held.push(await useBuildDir(ctx.env, dir, { signal: req.signal, log: ctx.log })); };
   try { return await simulateHeld(ctx, req, hold); } finally { await Promise.all(held.map((release) => release())); }
 }
 

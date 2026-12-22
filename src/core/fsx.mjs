@@ -215,6 +215,9 @@ async function reclaim(lockPath, holder) {
   } finally { await rmrf(mutex); }
 }
 
+const LOCK_NOTE_MS = 60_000;
+const holderName = (holder) => (holder ? `process ${holder.pid} on ${holder.host}` : 'another process');
+
 const sleep = (ms, signal) => new Promise((resolve) => {
   const t = setTimeout(done, ms);
   function done() { clearTimeout(t); signal?.removeEventListener('abort', done); resolve(); }
@@ -224,21 +227,27 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 /**
  * @param {string} lockPath  约定为 <受保护目标>.lock
  * @param {() => Promise<T>} fn
- * @param {{staleMs?: number, waitMs?: number, signal?: AbortSignal, fix?: string}} [o]  signal：等锁期间取消即抛 ABORTED；fix：等锁超时（STORE_LOCK_BUSY）给用户的处理建议
+ * @param {{staleMs?: number, waitMs?: number, signal?: AbortSignal, log?: object}} [o]
+ *   持有者活着就一直等：它在干活（大工具链慢网下载、冷编译都可能超过任何猜的时长），进程没了锁当场回收；signal：等锁期间取消即抛 ABORTED。
+ *   log：开始等和之后每分钟报一次在等谁，不干等。waitMs：只给“拿不到就跳过”的调用（gc 传 0），超过即抛 STORE_LOCK_BUSY
  */
-export async function withLock(lockPath, fn, { staleMs = 30 * 60_000, waitMs = 10 * 60_000, signal, fix = 'another iterb is installing the same component; wait for it, or stop it and retry' } = {}) {
+export async function withLock(lockPath, fn, { staleMs = 30 * 60_000, waitMs = Infinity, signal, log } = {}) {
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
-  const started = Date.now();
+  const started = Date.now(); let nextNote = started;
   for (;;) {
     throwIfAborted(signal, `waiting for ${lockPath}`);
     try { await fs.mkdir(lockPath); break; } catch (e) { if (e.code !== 'EEXIST') throw e; }
     const holder = await lockHolder(lockPath);
     if (await holderGone(lockPath, holder, staleMs)) { await reclaim(lockPath, holder); continue; }
     if (Date.now() - started > waitMs) {
-      throw fail('STORE_LOCK_BUSY', `${lockPath} is held by ${holder ? `process ${holder.pid} on ${holder.host}` : 'another process'}`, {
+      throw fail('STORE_LOCK_BUSY', `${lockPath} is held by ${holderName(holder)}`, {
         exit: EXIT.ENV, details: { path: lockPath, pid: holder?.pid ?? null, host: holder?.host ?? null },
-        fix,
+        fix: `wait for ${holderName(holder)} to finish, or stop it and retry`,
       });
+    }
+    if (Date.now() >= nextNote) {
+      log?.info?.(`waiting for ${holderName(holder)} to finish with ${lockPath.replace(/\.lock$/, '')} (${Math.round((Date.now() - started) / 1000)} s)`);
+      nextNote = Date.now() + LOCK_NOTE_MS;
     }
     await sleep(POLL_MS, signal);
   }

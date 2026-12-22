@@ -543,7 +543,7 @@ async function buildResolved(ctx, req, inputs, variant, t0) {
     await touch(buildDir);
     progress.phase('done');
     return result;
-  }, { signal: req.signal, waitMs: BUILD_LOCK_WAIT_MS, fix: `another iterb is building the same sketch for the same board into ${buildDir}; wait for it, or stop it and retry` });
+  }, { signal: req.signal, log: ctx.log });
 }
 
 async function exportArtifacts(artifacts, outDir) {

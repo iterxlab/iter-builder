@@ -377,7 +377,7 @@ async function evictBuild({ dir, used }, { anyAge = false } = {}) {
  * 开始与结束各 touch 一次（最近使用 = 结束时刻，之后 USE_GRACE_MS 内也不淘汰）。
  * @returns {Promise<() => Promise<void>>} 结束占用
  */
-export async function useBuildDir(env, dir, { signal } = {}) {
+export async function useBuildDir(env, dir, { signal, log } = {}) {
   const root = path.join(dirs(env).cache, BUILDS);
   const abs = path.resolve(dir);
   if (path.dirname(abs) !== path.resolve(root)) return async () => {};
@@ -385,7 +385,7 @@ export async function useBuildDir(env, dir, { signal } = {}) {
   await withLock(buildDirLock(abs), async () => {
     await fs.writeFile(marker, '');
     await touch(abs);
-  }, { signal, waitMs: 60 * 60_000, fix: `another iterb is building into ${abs}; wait for it, or stop it and retry` });
+  }, { signal, log });
   return async () => { await touch(abs); await rmrf(marker); };
 }
 

@@ -234,7 +234,7 @@ export async function acquireSharedAlias({ env = process.env, target, identity, 
     }
     return null;
   };
-  const link = slots.length ? await (lockPath ? withLock(lockPath, publishAll) : publishAll()) : null;
+  const link = slots.length ? await (lockPath ? withLock(lockPath, publishAll, { waitMs: 10 * 60_000 }) : publishAll()) : null;
   if (link) return link;
   throw fail('HOME_ALIAS_UNAVAILABLE', `cannot give ITERB_HOME ${target} an ASCII path for the native toolchain on Windows: ${failures.join('; ') || 'no candidate root (TEMP/TMP and PUBLIC are unset)'}`, {
     exit: EXIT.ENV, details: { home: target, failures: [...failures] },

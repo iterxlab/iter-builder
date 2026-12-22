@@ -28,6 +28,9 @@ import { builtinToolDep, ensureBuiltinTool } from './pluggable.mjs';
 import { compareFlash, startVirtualAvr, VIRTUAL_PROTOCOLS } from './virtual.mjs';
 import { runAvr } from '../sim/engines/avr.mjs';
 
+/* 烧录工具会卡在没有回应的板子上，只有它需要时限；编译没有（build/recipe） */
+const UPLOAD_TIMEOUT_MS = 15 * 60_000;
+
 /** 以 1200 波特率打开再关闭串口：Arduino 约定的“进入 bootloader”信号。 */
 export async function touch1200(port) {
   if (process.platform === 'win32') {
@@ -229,7 +232,7 @@ function dataCommand(props, data) {
 
 async function runUpload(ctx, req, cmd, tool, port, what) {
   ctx.log.step(`upload ${what} → ${port} (${tool.name})`);
-  try { await runCommand(cmd, { log: ctx.log, label: `upload (${tool.name})`, stream: !ctx.quiet, signal: req.signal }); }
+  try { await runCommand(cmd, { log: ctx.log, label: `upload (${tool.name})`, stream: !ctx.quiet, signal: req.signal, timeoutMs: UPLOAD_TIMEOUT_MS }); }
   catch (e) {
     throw fail(req.signal?.aborted ? 'UPLOAD_ABORTED' : 'UPLOAD_FAILED', `${tool.name} could not flash ${port}${req.signal?.aborted ? ' (aborted)' : ''}`, {
       exit: e.exit, details: { ...e.details, port, tool: tool.name },

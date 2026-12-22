@@ -28,7 +28,7 @@ import { fail } from '../core/errors.mjs';
 import { exists, readJson, sha256, touch, writeFileAtomic } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
 import { librarySources } from '../arduino/libraries.mjs';
-import { buildRecipeContext, COMMAND_TIMEOUT_MS, commandError, quoteList, recipeCommand } from './recipe.mjs';
+import { buildRecipeContext, commandError, quoteList, recipeCommand } from './recipe.mjs';
 import { commandKeyer } from './objcache.mjs';
 import { runSearched, searchScope } from './search.mjs';
 import { preprocessorSkeleton } from './directives.mjs';
@@ -185,7 +185,7 @@ async function preprocMissing(cmd, file, signal, limit) {
   }
   let r;
   try {
-    r = await runSearched(cmd, (argv) => run(argv[0], [...argv.slice(1), ...(traced ? ['-H'] : [])], { cwd: cmd.cwd, timeoutMs: COMMAND_TIMEOUT_MS, signal }), { signal });
+    r = await runSearched(cmd, (argv) => run(argv[0], [...argv.slice(1), ...(traced ? ['-H'] : [])], { cwd: cmd.cwd, signal }), { signal });
   } finally {
     release?.();
   }

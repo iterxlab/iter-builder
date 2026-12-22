@@ -72,7 +72,7 @@ await simCapabilities(ctx, { fqbn: 'arduino:avr:uno' }); // 不编译不运行�
 await monitor(ctx, { port: 'COM5', signal: ac.signal, onData: (chunk) => {}, input: someReadable });
 ```
 
-取消 `build` / `upload` / `prepare` / `simulate` 同样停下按需安装：下载中止、`.part` 删除、锁释放（`ABORTED`）；网络失败的下载保留 `.part`，下次调用接着续；持有进程已不存在的安装锁立即回收，活进程持有的锁等满 10 分钟报 `STORE_LOCK_BUSY`（`details: {path, pid, host}`）。
+取消 `build` / `upload` / `prepare` / `simulate` 同样停下按需安装：下载中止、`.part` 删除、锁释放（`ABORTED`）；网络失败的下载保留 `.part`，下次调用接着续；持有进程已不存在的安装锁立即回收，活进程持有的锁一直等（每分钟提示在等谁），取消才停。
 
 完整宿主合同（时间窗断言、引脚目标、探针、level/via、unsupported 原因码、事件形状）见 [HOST_CONTRACT.md](HOST_CONTRACT.md)。CLI 对应 `iterb sim --unsupported report`。
 

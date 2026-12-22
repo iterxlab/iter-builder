@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 arduino/properties 的 splitQuoted/recipeKeys，core/proc 的 run，native 的 builtin（内置 mergehex 等），./search 的 runSearched。
- * [OUTPUT]: 对外提供 recipeCommand(props, key, vars)（带 useNativeTools 的 iterb.native.* 标记）、runCommand(cmd, opts)（opts.slots 给了就在子进程运行期间占一个并发槽；带 cmd.search 的编译命令按缩短的 include 搜索链执行，结果与原命令相同；先问 native 的 builtin：mergehex，Windows 构建的 esptool、cmd /c 钩子与 gen_esp32part 记忆）、commandError(cmd, r, label)、COMMAND_TIMEOUT_MS、runRecipe、runHooks、quoteList、pool、responseFileDigests(lines, cwd)、buildRecipeContext（Windows 非 ASCII 构建目录：工具以构建目录为 cwd、file 映射输入输出路径、relative: true；否则在 RECIPE_CWD 属性给的固定工作目录执行）、RECIPE_CWD、recipeCwd(cacheDir)。
- * [POS]: build 的执行原语。普通配方直传参数。Windows 的 ESP32 预链接批处理仅由固定解释器入口执行。钩子按字典序执行，失败带完整 stderr 与可执行 fix。
+ * [INPUT]: 依赖 arduino/properties 的 splitQuoted/recipeKeys，core/proc 的 run，core/tool-output 的 toolDetails/toolReason/withFirstError，native 的 builtin（内置 mergehex 等），./search 的 runSearched。
+ * [OUTPUT]: 对外提供 recipeCommand(props, key, vars)（带 useNativeTools 的 iterb.native.* 标记）、runCommand(cmd, opts)（编译不限时，靠 opts.signal 取消；只有烧录给 opts.timeoutMs；opts.slots 给了就在子进程运行期间占一个并发槽；带 cmd.search 的编译命令按缩短的 include 搜索链执行，结果与原命令相同；先问 native 的 builtin：mergehex，Windows 构建的 esptool、cmd /c 钩子与 gen_esp32part 记忆）、commandError(cmd, r, label)、runRecipe、runHooks、quoteList、pool、responseFileDigests(lines, cwd)、buildRecipeContext（Windows 非 ASCII 构建目录：工具以构建目录为 cwd、file 映射输入输出路径、relative: true；否则在 RECIPE_CWD 属性给的固定工作目录执行）、RECIPE_CWD、recipeCwd(cacheDir)。
+ * [POS]: build 的执行原语。普通配方直传参数。Windows 的 ESP32 预链接批处理仅由固定解释器入口执行。钩子按字典序执行，失败的消息先给首条报错，details 带完整 stdout / stderr 与可执行 fix。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import fs from 'node:fs/promises';
@@ -12,9 +12,6 @@ import { run } from '../core/proc.mjs';
 import { recipeKeys, splitQuoted } from '../arduino/properties.mjs';
 import { builtin } from '../native/index.mjs';
 import { runSearched } from './search.mjs';
-
-/** 单条配方命令（编译、发现阶段预处理、链接…）的超时。 */
-export const COMMAND_TIMEOUT_MS = 15 * 60_000;
 
 /* ------------------------------------------------------------------ *
  *  配方子进程的固定工作目录（属性 RECIPE_CWD，build 设为 recipeCwd(env) = <ITERB_HOME>/cache/cwd）。
@@ -134,8 +131,9 @@ function runTool(key, argv, opts) {
 }
 
 /* slots：子进程并发上限（build 传进程唯一的 processJobLimit）；只在真正起子进程时占一个槽，进程结束（含超时、取消被杀）即归还。
- * 进程内执行的 builtin 不占槽。烧录等不传 slots 的调用不受限。 */
-export async function runCommand(cmd, { log, signal, cwd, label, stream, slots } = {}) {
+ * 进程内执行的 builtin 不占槽。烧录等不传 slots 的调用不受限。
+ * 编译、链接没有时限：大工程、慢机器跑多久都是在干活，要停由调用方的 signal 停；timeoutMs 只给会卡在硬件上的烧录工具用。 */
+export async function runCommand(cmd, { log, signal, cwd, label, stream, slots, timeoutMs } = {}) {
   cwd ??= cmd.cwd;
   log?.verbose(cmd.line);
   const done = await builtin(cmd, { cwd });
@@ -145,7 +143,7 @@ export async function runCommand(cmd, { log, signal, cwd, label, stream, slots }
   let r;
   try {
     /* cmd.search（编译单元）：按缩短的 include 搜索链执行，结果与原命令逐字节相同（./search） */
-    r = await runSearched(cmd, (argv) => runTool(cmd.key, argv, { signal, cwd, timeoutMs: COMMAND_TIMEOUT_MS, onStdout: tee, onStderr: tee }), { signal });
+    r = await runSearched(cmd, (argv) => runTool(cmd.key, argv, { signal, cwd, timeoutMs, onStdout: tee, onStderr: tee }), { signal });
   } finally {
     release?.();
   }

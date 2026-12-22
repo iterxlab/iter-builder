@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 node:child_process。
- * [OUTPUT]: 对外提供 run(cmd, args, opts) → {code, stdout, stderr, signal, timedOut}（opts.binary 时 stdout/stderr 是原始字节 Buffer）、killTree。
+ * [OUTPUT]: 对外提供 run(cmd, args, opts) → {code, stdout, stderr, signal, timedOut, timeoutMs?, droppedBytes?}（droppedBytes：输出超过 maxBuffer 后没留下的字节数，不静默丢）（opts.binary 时 stdout/stderr 是原始字节 Buffer）、killTree。
  * [POS]: core 的唯一子进程入口；不经 shell、超时/中止杀整棵进程树（run 内部在 Windows 上异步发出 taskkill，不卡事件循环；导出的 killTree 同步），编译、烧录、仿真全部经由它。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -67,7 +67,7 @@ export function run(cmd, args, opts = {}) {
     child.on('close', (code, signal) => {
       if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
-      resolve({ code: code ?? -1, signal, timedOut, stdout: opts.binary ? Buffer.concat(out) : out.join(''), stderr: opts.binary ? Buffer.concat(err) : err.join('') });
+      resolve({ code: code ?? -1, signal, timedOut, ...(timedOut ? { timeoutMs: opts.timeoutMs } : {}), ...(dropped ? { droppedBytes: dropped } : {}), stdout: opts.binary ? Buffer.concat(out) : out.join(''), stderr: opts.binary ? Buffer.concat(err) : err.join('') });
     });
   });
 }

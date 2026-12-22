@@ -103,7 +103,7 @@ export async function ensureEspEmu(ctx) {
     ctx.log.step(`install esp-emu ${RELEASE.version} (WASM)`);
     await extractArchive(archive, dir, { signal: ctx.signal });
     await writeJsonAtomic(path.join(dir, 'iterb.json'), { kind: 'tool', name: 'esp-emu-wasm', version: RELEASE.version, checksum: RELEASE.checksum });
-  }, { signal: ctx.signal });
+  }, { signal: ctx.signal, log: ctx.log });
   if (!(await exists(files.wasm))) throw fail('SIM_ENGINE_BROKEN', `esp-emu installed but ${files.wasm} is missing`, { exit: EXIT.ENV });
   return files;
 }

@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ./compile 的 unitCommand/cmdUpToDate/unitUpToDate/parseDepfile/CPP_SOURCE，./recipe 的 runCommand/pool/responseFileDigests/COMMAND_TIMEOUT_MS，./search 的 runSearched，core/proc 的 run，
+ * [INPUT]: 依赖 ./compile 的 unitCommand/cmdUpToDate/unitUpToDate/parseDepfile/CPP_SOURCE，./recipe 的 runCommand/pool/responseFileDigests，./search 的 runSearched，core/proc 的 run，
  *          arduino/properties 的 recipeKeys，arduino/libraries 的 libraryIncludeCandidates，core/abort 的 anySignal；
  *          keyer 为 ./objcache 的 commandKeyer（appendInvariant），objectCache() 为新建的全局目标文件缓存。
  * [OUTPUT]: 对外提供 createEarlySketch({props, units, libs, keyer, objectCache, opts, onFailure, owner}) → {start({includes, previous}), cancel(), settled(), failure, adopt(u, cmd), isUpToDate(u, fingerprint)}；
@@ -37,7 +37,7 @@ import { run } from '../core/proc.mjs';
 import { recipeKeys } from '../arduino/properties.mjs';
 import { libraryIncludeCandidates } from '../arduino/libraries.mjs';
 import { cmdUpToDate, CPP_SOURCE, parseDepfile, unitCommand, unitUpToDate } from './compile.mjs';
-import { COMMAND_TIMEOUT_MS, pool, responseFileDigests, runCommand } from './recipe.mjs';
+import { pool, responseFileDigests, runCommand } from './recipe.mjs';
 import { runSearched } from './search.mjs';
 
 const samePrefix = (prefix, list) => prefix.length <= list.length && prefix.every((d, i) => d === list[i]);
@@ -276,7 +276,7 @@ export function createEarlyLibraries({ props, keyer, objectCache, objectOf, log,
           /* 原样运行最终会用的编译命令，不加任何选项：GCC 的 -grecord-gcc-switches（-g 时缺省开启）把选项写进 DW_AT_producer，
            * 多一个 -H 目标文件就不同。打开过的文件取自 -MD 的 .d（列出全部打开过的文件，含系统头文件） */
           /* 与库阶段的 runCommand 同一条执行路径：cmd.search 在时按缩短的 include 搜索链执行（./search，.d 与目标文件逐字节相同） */
-          r = await runSearched(cmd, (argv) => run(argv[0], argv.slice(1), { cwd: cmd.cwd, timeoutMs: COMMAND_TIMEOUT_MS, signal }), { signal });
+          r = await runSearched(cmd, (argv) => run(argv[0], argv.slice(1), { cwd: cmd.cwd, signal }), { signal });
         } finally {
           release?.();
         }
