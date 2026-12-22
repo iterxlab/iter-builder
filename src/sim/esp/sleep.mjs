@@ -2,7 +2,7 @@
  * [INPUT]: 依赖 ../world/port 的 McuPort（引脚电平、驱动事实、定时器、onAnyPin、stop、lifecycle 出口）与 ./hostlink 的引脚保持（holds）。
  * [OUTPUT]: 对外提供 WAKE_KINDS（替身 z 帧里唤醒源种类的顺序）、ESPEMU_NATIVE_WAKE（esp-emu 自己按硅片语义睡眠、唤醒的芯片与唤醒源）、ESPEMU_NATIVE_LIGHT_WAKE（浅睡的）、LIGHT_SLEEP_GAP（不能浅睡的芯片与实测事实）、
  *           parseSleepFrame(payload)、parseLightSleepFrame(payload)、DeepSleep（port.sleep，深睡与浅睡）：
- *           upload(y 帧)、enter(z 帧) → 给固件的回复或 null、wakeReply()（b 帧的回复）、chunk(j 帧) → RTC 段的一块、nativeRestart()（原生睡眠中模拟器请求复位）、asleep、native、
+ *           upload(y 帧)、enter(z 帧) → 给固件的回复或 null、wakeReply(caps?)（b 帧的回复，末尾附宿主能力位图 u8）、chunk(j 帧) → RTC 段的一块、nativeRestart()（原生睡眠中模拟器请求复位）、asleep、native、
  *           lightEnter(l 帧) → [0] 或 null、lightExit(e 帧)、lightCoarseUntilUs（原生浅睡的快进窗口终点）、powerLost()、report()；deepSleepCaps(chip)、lightSleepCaps(chip)。
  * [POS]: sim/esp 的深度睡眠：固件替身接管 esp_deep_sleep_start（见 firmware/esp32_shim.cpp 的“生命周期”段），这里决定 CPU 什么时候醒、睡着时世界怎么继续。
  *        睡着时 CPU 一条指令也不执行（引擎停住，hw.halted() 为真），虚拟时钟只按事件推进：运行循环（world/port 的 runPort）不再按 3 ms 时间片切，
@@ -312,14 +312,15 @@ export class DeepSleep {
     this.port.boot.restart('deep-sleep', wake);
   }
 
-  /** b 帧的回复：[是否深睡唤醒 u8, 唤醒原因 u8（固件的 esp_sleep_source_t）, ext1 唤醒状态 u64, gpio 唤醒状态 u64]；只交给唤醒后的那一次启动 */
-  wakeReply() {
+  /** b 帧的回复：冷启动 [0, caps]；深睡唤醒 [1, 唤醒原因 u8, ext1 唤醒状态 u64, gpio 唤醒状态 u64, caps u8]；唤醒事实只交给唤醒后的那一次启动 */
+  wakeReply(caps = 0) {
     const w = this.waking; this.waking = null;
-    if (!w) return Buffer.from([0]);
-    const out = Buffer.alloc(18);
+    if (!w) return Buffer.from([0, caps & 0xff]);
+    const out = Buffer.alloc(19);
     out[0] = 1; out[1] = w.code;
     out.writeBigUInt64LE(w.kind === 'ext1' ? w.mask : 0n, 2);
     out.writeBigUInt64LE(w.kind === 'gpio' ? w.mask : 0n, 10);
+    out[18] = caps & 0xff;
     return out;
   }
 

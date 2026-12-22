@@ -18,11 +18,12 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import test from 'node:test';
 import { auditFirmware, judgeSymbols, takeoverReach } from '../../src/sim/esp/link-audit.mjs';
-import { createEmuPort, parseFaultReport } from '../../src/sim/engines/espemu.mjs';
+import { createEmuPort, enrichFaultReport, parseFaultReport } from '../../src/sim/engines/espemu.mjs';
 import { runQemuPort } from '../../src/sim/engines/qemu.mjs';
 import { createEspPort } from '../../src/sim/esp/port.mjs';
+import { attachWifiProbe } from '../../src/sim/esp/radio.mjs';
 import { DEFAULT_SEED } from '../../src/sim/esp/random.mjs';
-import { CLOCKS, acceptEarlyStimuli, bootResult, circuitResult, firmwareOf, idfBootHz, liveControl, planCircuit, randomResult, seedOf, simMenuChoices, simulate, simulateCmake, verdict } from '../../src/sim/index.mjs';
+import { CLOCKS, acceptEarlyStimuli, bootResult, circuitResult, firmwareOf, idfBootHz, liveControl, planCircuit, randomResult, resolveClockProfile, seedOf, simMenuChoices, simulate, simulateCmake, verdict, wifiProbeOf } from '../../src/sim/index.mjs';
 import { loadCircuit } from '../../src/sim/world/circuit.mjs';
 import { McuPort, PHASE, runPort } from '../../src/sim/world/port.mjs';
 import { createWorld } from '../../src/sim/world/world.mjs';
@@ -838,7 +839,7 @@ test('esp-emu cannot present controlled evidence when run_until goes past its bo
   try {
     await assert.rejects(runPort({ port, durationUs: 20, step: (deadline) => port.hw.step(deadline) }), {
       code: 'SIM_UNSUPPORTED', message: /ran 3201 cycles on esp32c3 for a run_until bound of 3200 at 0 µs, past the host deadline at 20 µs/,
-      details: { engine: 'esp-emu', engineVersion: '1.3.0', chip: 'esp32c3', gap: 'deadline-overshoot', atUs: 0, deadlineUs: 20, asked: 3200, elapsed: 3201 },
+      details: { engine: 'esp-emu', engineVersion: '1.6.0', chip: 'esp32c3', gap: 'deadline-overshoot', atUs: 0, deadlineUs: 20, asked: 3200, elapsed: 3201 },
     });
     assert.equal(observed, false);
   } finally { free(); }
@@ -975,4 +976,174 @@ test('random: every start of one run fetches its own seed (power-on, firmware re
   const other = await run(7);
   assert.equal(other.replies.filter((seed) => a.replies.includes(seed)).length, 0, 'another run seed shares no boot seed');
   assert.deepEqual((await run(undefined)).random, { level: 'library', via: 'hal-shim', seed: DEFAULT_SEED });
+});
+
+/* ---------------- 动态频率时钟、零开销 cosim 守卫、故障回溯补齐、clockProfile 与 wifiProbe ---------------- */
+test('esp-emu dynamic CPU frequency: emulated_us() tracks 160 -> 80 MHz and 160 -> 240 MHz changes accurately without deadline-overshoot or grid drift', async () => {
+  for (const [targetPerUs, switchAtCycle] of [[80, 16_000], [240, 16_000]]) {
+    let cycles = 0; let perUs = 160; let accUs = 0; const requests = [];
+    const emu = {
+      ...fakeEsp(),
+      cycles_per_us: () => perUs,
+      cycles: () => cycles,
+      emulated_us: () => Math.floor(accUs),
+      run_until: (n) => {
+        requests.push(n);
+        if (cycles < switchAtCycle && cycles + n >= switchAtCycle) {
+          const first = switchAtCycle - cycles;
+          const rest = n - first;
+          accUs += first / perUs;
+          perUs = targetPerUs;
+          accUs += rest / perUs;
+        } else {
+          accUs += n / perUs;
+        }
+        cycles += n;
+        return '';
+      },
+      restart: () => { cycles = 0; perUs = 160; accUs = 0; },
+    };
+    const { port, free } = createEmuPort({ makeEmulator: () => emu, emit: () => {}, chip: 'esp32s3', aliases: new Map() });
+    const seen = [];
+    port.at(200, () => seen.push(port.nowUs()), PHASE.input);
+    port.powerOn();
+    try {
+      await runPort({ port, durationUs: 500, step: (deadline) => port.hw.step(deadline) });
+      assert.equal(seen.length, 1);
+      assert.ok(Math.abs(seen[0] - 200) < 1e-6, `input deadline at 200 us landed at ${seen[0]}`);
+      assert.ok(Math.abs(port.nowUs() - 500) < 1e-6, `ended at ${port.nowUs()} us`);
+      /* 100 us at 160 MHz (16 000 cycles) + 400 us at targetPerUs */
+      const wantCycles = 16_000 + 400 * targetPerUs;
+      assert.equal(cycles, wantCycles, `ran ${cycles} cycles for 100 us @ 160 MHz + 400 us @ ${targetPerUs} MHz`);
+    } finally { free(); }
+  }
+});
+
+test('esp-emu zero-overhead cosim guard: skips all cosim WASM calls when no analog or camera device is attached', async () => {
+  let cosimCalls = 0;
+  const emu = {
+    ...fakeEsp(),
+    cosim_awaiting_device: () => { cosimCalls++; return false; },
+    cosim_service: () => { cosimCalls++; },
+    cosim_take_outbound: () => { cosimCalls++; return new Uint8Array(0); },
+  };
+  const { port, free } = createEmuPort({ makeEmulator: () => emu, emit: () => {}, chip: 'esp32s3', aliases: new Map() });
+  port.powerOn();
+  try {
+    await runPort({ port, durationUs: 1000, step: (deadline) => port.hw.step(deadline) });
+    assert.equal(cosimCalls, 0, 'no cosim methods called while cosim is not attached');
+  } finally { free(); }
+});
+
+test('enrichFaultReport resolves <unknown> and bare-PC backtrace frames from ELF functions while keeping existing symbols', () => {
+  const raw = [
+    'CPU fault at PC=0x42000104 after 5000 cycles',
+    'Backtrace:',
+    '  #0  0x42000104 in <unknown> ()',
+    '  #1  0x42000220',
+    '  #2  0x40058900 in memset ()',
+    '  #3  0x3fc80000 in <unknown> ()',
+  ].join('\n');
+  const parsed = parseFaultReport(raw, 2500);
+  const funcs = [
+    { addr: 0x42000100, size: 0x40, name: '_Z4loopv' },
+    { addr: 0x42000200, size: 0x80, name: 'app_main' },
+  ];
+  const enriched = enrichFaultReport(parsed, funcs);
+  assert.deepEqual(enriched.backtrace.map((f) => [f.pc, f.function]), [
+    ['0x42000104', '_Z4loopv'],
+    ['0x42000220', 'app_main'],
+    ['0x40058900', 'memset'],
+    ['0x3fc80000', null],
+  ]);
+});
+
+test('resolveClockProfile & wifiProbeOf: default rules and upfront validation', () => {
+  assert.equal(resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32s3', fqbn: 'esp32:esp32:esp32s3' }), 'fast-80');
+  assert.equal(resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32c3', fqbn: 'esp32:esp32:esp32c3' }), 'fast-80');
+  assert.equal(resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32', fqbn: 'esp32:esp32:esp32' }), 'fast-80');
+  assert.equal(resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32s3', fqbn: 'esp32:esp32:esp32s3:CPUFreq=240' }), 'native');
+  assert.equal(resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32s3', fqbn: 'esp32:esp32:esp32s3', clockProfile: 'native' }), 'native');
+  assert.equal(resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32s3', fqbn: 'esp32:esp32:esp32s3:CPUFreq=240', clockProfile: 'fast-80' }), 'fast-80');
+  assert.equal(resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32c6', fqbn: 'esp32:esp32:esp32c6' }), 'native');
+  assert.equal(resolveClockProfile({ engine: 'qemu', mcu: 'esp32', fqbn: 'esp32:esp32:esp32' }), 'native');
+  assert.throws(() => resolveClockProfile({ engine: 'esp-emu', mcu: 'esp32s3', clockProfile: 'turbo' }), (e) => e.code === 'USAGE');
+
+  assert.equal(wifiProbeOf(undefined), null);
+  assert.equal(wifiProbeOf(false), null);
+  assert.deepEqual(wifiProbeOf(true), { settleMs: 150 });
+  assert.deepEqual(wifiProbeOf({}), { settleMs: 150 });
+  assert.deepEqual(wifiProbeOf({ settleMs: 80 }), { settleMs: 80 });
+  assert.throws(() => wifiProbeOf({ settleMs: -1 }), (e) => e.code === 'USAGE');
+  assert.throws(() => wifiProbeOf('yes'), (e) => e.code === 'USAGE');
+});
+
+test('wifiProbe early-stop: immediate on match or STA_CONNECTED, settle window with single reset on mismatch, full duration if silent', async () => {
+  const credFrame = (ssid, pass, auth = 3) => `\x1eV${Buffer.from([0, 0, auth, ssid.length, ...Buffer.from(ssid), pass.length, ...Buffer.from(pass), 0]).toString('hex')}\n`;
+  const connFrame = (ssid) => `\x1eV${Buffer.from([2, 1, 3, ssid.length, ...Buffer.from(ssid)]).toString('hex')}\n`;
+  const makeProbeRun = async (events, aps = [{ id: 'ap', type: 'wifi-ap', params: { ssid: 'LabAP', password: 'password123', auth: 'wpa2-psk' } }], settleMs = 150) => {
+    let t = 0;
+    const hw = { nowUs: () => t, input: () => {}, analog: () => {}, boot: () => {}, halt: () => {}, idleTo: () => {} };
+    const { port, hostlink } = createEspPort({ engine: 'esp-emu', chip: 'esp32s3', hw, write: () => {}, onConsole: () => {} });
+    port.powered = true;
+    attachWifiProbe({ port, circuit: { devices: aps }, settleMs });
+    for (const [atUs, text] of events) port.at(atUs, () => hostlink.feed(text));
+    const endUs = 3_000_000;
+    while (!port.stopped && t < endUs) {
+      const next = Math.min(port.nextDueUs(), endUs);
+      t = next;
+      port.fireDue();
+    }
+    return { stopped: port.stopped, creds: port.radio.report().credentials };
+  };
+
+  /* 1. Empty SSID ignored; matching STA credentials stop immediately */
+  const matched = await makeProbeRun([[100_000, credFrame('', '')], [300_000, credFrame('LabAP', 'password123')]]);
+  assert.deepEqual(matched.stopped, { stoppedBy: 'wifi-probe', stoppedAtUs: 300_000 });
+
+  /* 2. STA_CONNECTED stops immediately even without matching credential frame */
+  const connected = await makeProbeRun([[250_000, connFrame('LabAP')]]);
+  assert.deepEqual(connected.stopped, { stoppedBy: 'wifi-probe', stoppedAtUs: 250_000 });
+
+  /* 3. Mismatch schedules settleMs window and stops when it expires */
+  const mismatch = await makeProbeRun([[200_000, credFrame('WrongAP', 'password123')]]);
+  assert.deepEqual(mismatch.stopped, { stoppedBy: 'wifi-probe', stoppedAtUs: 350_000 });
+
+  /* 4. Multi-SSID fallback resets settle window ONCE (3rd mismatch does not extend again) */
+  const multi = await makeProbeRun([
+    [200_000, credFrame('FirstAP', 'password123')],
+    [280_000, credFrame('SecondAP', 'password123')],
+    [360_000, credFrame('ThirdAP', 'password123')],
+  ]);
+  assert.deepEqual(multi.stopped, { stoppedBy: 'wifi-probe', stoppedAtUs: 430_000 });
+  assert.deepEqual(multi.creds.map((c) => c.ssid), ['FirstAP', 'SecondAP', 'ThirdAP']);
+
+  /* 5. No STA credentials -> runs until duration */
+  const silent = await makeProbeRun([]);
+  assert.equal(silent.stopped, undefined);
+});
+
+test('esp-emu clears all 64 GPIO input bits to false on boot and firmware restart before replaying wired inputs', async () => {
+  const levels = new Array(64).fill(true);
+  let restartAt = Infinity;
+  const makeEmulator = () => {
+    const emu = fakeEsp(); const base = emu.run_until;
+    return {
+      ...emu,
+      gpio_set_input: (pin, high) => { levels[pin] = Boolean(high); },
+      run_until: (n) => base(n),
+      needs_restart: () => emu.cycles() >= restartAt,
+      restart: () => { restartAt = Infinity; levels.fill(true); },
+    };
+  };
+  const { port, free } = createEmuPort({ makeEmulator, emit: () => {}, chip: 'esp32s3', aliases: new Map() });
+  port.drive('GPIO4', 1);
+  port.powerOn();
+  assert.equal(levels[4], true, 'wired high pin replayed after boot clear');
+  assert.equal(levels[5], false, 'unwired pin cleared to low at boot instead of staying stuck high');
+  restartAt = 4000;
+  port.hw.step(50);
+  free();
+  assert.equal(levels[4], true, 'wired high pin replayed after firmware restart');
+  assert.equal(levels[5], false, 'unwired pin cleared to low after firmware restart');
 });

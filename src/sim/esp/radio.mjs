@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 无依赖；原因码与认证方式取自 ESP-IDF 公开头文件 esp_wifi_types_generic.h（wifi_err_reason_t、wifi_auth_mode_t，Apache-2.0）。
- * [OUTPUT]: 对外提供 RadioFacts（port.radio，onSoftAp：AP 凭据 / 启动 / 停止 / 站点握手完成与离开同时交给 port.softAp）：fact(payload) 收下替身的 V 帧，report() → {credentials（含 unchanged：与驱动当前配置相同）, station, softAp（started / active 与固件配的热点名）}；wifiReasonName(code)、wifiAuthName(mode)、apParamsFor(credential)。
+ * [OUTPUT]: 对外提供 RadioFacts（port.radio，onSoftAp：AP 凭据 / 启动 / 停止 / 站点握手完成与离开同时交给 port.softAp；onSta：STA 凭据与关联事件订阅）：fact(payload) 收下替身的 V 帧，report() → {credentials（含 unchanged：与驱动当前配置相同）, station, softAp（started / active 与固件配的热点名）}；wifiReasonName(code)、wifiAuthName(mode)、apParamsFor(credential)、credentialMatchesAp(credential, ap)、attachWifiProbe({port, circuit, settleMs?})（Wi-Fi 凭据对齐探测提前结束，stoppedBy 'wifi-probe'）。
  * [POS]: sim/esp 的射频事实；固件真正交给 Wi-Fi 驱动的凭据、驱动发出的关联 / 断开 / 拿到 IP 事件，按发生顺序整理成结果里的 radio.wifi。
  *        事实来自固件自己的驱动调用与事件，不是从主机侧猜：SSID 不匹配、口令错、没开 Wi-Fi，结果里看得到原因码（NO_AP_FOUND、AUTH_FAIL……）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -39,6 +39,11 @@ export function apParamsFor({ ssid, password, auth }) {
   return apAuth ? { ssid, password, auth: apAuth } : null;
 }
 
+/** STA 凭据与虚拟 wifi-ap 配置是否匹配（SSID 相同；open 热点要求无口令，其余要求口令相同）。 */
+export function credentialMatchesAp(cred, ap) {
+  return Boolean(cred && ap && ap.ssid === cred.ssid && (ap.auth === 'open' ? !cred.password : ap.password === cred.password));
+}
+
 const KIND = { CREDENTIALS: 0, STA_START: 1, STA_CONNECTED: 2, STA_DISCONNECTED: 3, GOT_IP: 4, AP_START: 5, AP_STATION: 6, AP_STOP: 7, AP_STATION_LEFT: 8 };
 const HEX_BYTE = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const utf8Slice = (buf, start, end) => (Buffer.isBuffer(buf) ? buf.toString('utf8', start, end) : Buffer.from(buf.subarray(start, end)).toString('utf8'));
@@ -47,9 +52,11 @@ const macAt = (buf, off) => `${HEX_BYTE[buf[off]]}:${HEX_BYTE[buf[off + 1]]}:${H
 export class RadioFacts {
   /* onSoftAp：与固件软 AP 有关的事实同时交给 ./softap-peer（虚拟手机据此判断能不能用这条链路） */
   constructor({ nowUs, onSoftAp = () => {} }) {
-    this.nowUs = nowUs; this.onSoftAp = onSoftAp;
+    this.nowUs = nowUs; this.onSoftAp = onSoftAp; this.staListeners = [];
     this.credentials = []; this.attempts = []; this.staStarted = false; this.ip = null; this.apStarted = false; this.apActive = false; this.apStations = [];
   }
+
+  onSta(listener) { this.staListeners.push(listener); }
 
   /* 同样的结果连续出现（驱动的重连循环）合成一条，带次数与首末时刻 */
   outcome(entry) {
@@ -69,14 +76,25 @@ export class RadioFacts {
     if (iface === 'ap') this.onSoftAp({ kind: 'config', ssid, password, auth });
     const last = this.credentials.at(-1);
     if (last && last.interface === iface && last.ssid === ssid && last.password === password && last.auth === auth) return;
-    this.credentials.push({ interface: iface, ssid, password, auth, unchanged, us: Math.round(this.nowUs()), ...(iface === 'sta' ? { wifiAp: apParamsFor({ ssid, password, auth }) } : {}) });
+    const entry = { interface: iface, ssid, password, auth, unchanged, us: Math.round(this.nowUs()), ...(iface === 'sta' ? { wifiAp: apParamsFor({ ssid, password, auth }) } : {}) };
+    this.credentials.push(entry);
+    if (iface === 'sta' && this.staListeners.length) {
+      for (const listener of this.staListeners) listener({ kind: 'credentials', credential: entry });
+    }
   }
 
   fact(p) {
     switch (p[0]) {
       case KIND.CREDENTIALS: return this.credential(p, 1);
       case KIND.STA_START: this.staStarted = true; return undefined;
-      case KIND.STA_CONNECTED: return this.outcome({ ssid: utf8Slice(p, 4, 4 + p[3]), ok: true, channel: p[1], auth: wifiAuthName(p[2]) });
+      case KIND.STA_CONNECTED: {
+        const entry = { ssid: utf8Slice(p, 4, 4 + p[3]), ok: true, channel: p[1], auth: wifiAuthName(p[2]) };
+        this.outcome(entry);
+        if (this.staListeners.length) {
+          for (const listener of this.staListeners) listener({ kind: 'sta-connected', ...entry });
+        }
+        return undefined;
+      }
       case KIND.STA_DISCONNECTED: {
         this.ip = null;
         const reasonCode = p[1] | (p[2] << 8);
@@ -103,4 +121,35 @@ export class RadioFacts {
       softAp: { started: this.apStarted, active: this.apActive, ssid: this.credentials.filter((c) => c.interface === 'ap' && c.ssid).at(-1)?.ssid ?? null, stations: this.apStations },
     };
   }
+}
+
+/* Wi-Fi 对齐探测提前结束（simulate 的 wifiProbe 选项）：
+ * - STA 凭据匹配任一电路 wifi-ap，或驱动报告 STA_CONNECTED → 立即 port.stop('wifi-probe')；
+ * - STA 凭据不匹配（或电路无 wifi-ap）→ 排 settleMs 虚拟定时器；窗口内收到更新的 STA 凭据时至多重置一次（覆盖多 SSID 回退），到期即停；
+ * - 空 SSID（驱动清空配置）不触发；全程无 STA 凭据时照常跑满 duration。 */
+export function attachWifiProbe({ port, circuit, settleMs = 150 }) {
+  if (!port?.radio) return;
+  const aps = (circuit?.devices ?? []).filter((d) => d.type === 'wifi-ap').map((d) => d.params);
+  const settleUs = Math.round(settleMs * 1000);
+  let cancelTimer = null;
+  let resetUsed = false;
+  const stopNow = () => {
+    cancelTimer?.();
+    cancelTimer = null;
+    port.stop('wifi-probe');
+  };
+  port.radio.onSta((ev) => {
+    if (port.stopped) return;
+    if (ev.kind === 'sta-connected') { stopNow(); return; }
+    if (ev.kind !== 'credentials' || !ev.credential.ssid) return;
+    if (aps.some((ap) => credentialMatchesAp(ev.credential, ap))) { stopNow(); return; }
+    if (settleUs <= 0) { stopNow(); return; }
+    if (!cancelTimer) {
+      cancelTimer = port.after(settleUs, () => { cancelTimer = null; port.stop('wifi-probe'); });
+    } else if (!resetUsed) {
+      resetUsed = true;
+      cancelTimer();
+      cancelTimer = port.after(settleUs, () => { cancelTimer = null; port.stop('wifi-probe'); });
+    }
+  });
 }

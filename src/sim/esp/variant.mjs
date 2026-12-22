@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 node:url 定位随包的固件替身。GPIO 唤醒区分 IDF 5 和 6 的公共入口。
  * [OUTPUT]: 对外提供 espSimVariant(arch) → {extraSources, onDemandSources, properties}。
- * [POS]: sim/esp 的构建变体；ESP32 族唯一的 --wrap 清单（含射频事实的 esp_wifi_set_config、esp_event_loop_create_default，只观察不改调用；含硬件随机数的 esp_random、esp_fill_random、hal_random，换成由运行种子决定的序列；含生命周期：深睡与浅睡的入口、唤醒源配置（含浅睡专用的 GPIO / UART / Wi-Fi / BT / USB）、唤醒原因与复位原因、引脚保持、Arduino 核心的 panic 钩子，见 sleep.mjs 与 boot.mjs；含 UART0 中断源的分配 esp_intr_alloc / esp_intr_free，等回复时由 FIFO 满中断唤醒）。替身是独立翻译单元，经 build 的 extraSources 编入，属性进入构建目录身份，因此与普通构建互不干扰；
+ * [POS]: sim/esp 的构建变体；ESP32 族唯一的 --wrap 清单（含射频事实的 esp_wifi_set_config、esp_event_loop_create_default，只观察不改调用；含硬件随机数的 esp_random、esp_fill_random、hal_random，换成由运行种子决定的序列；含时钟配置的 setCpuFrequencyMhz，支持快速 80 MHz 仿真档位；含生命周期：深睡与浅睡的入口、唤醒源配置（含浅睡专用的 GPIO / UART / Wi-Fi / BT / USB）、唤醒原因与复位原因、引脚保持、Arduino 核心的 panic 钩子，见 sleep.mjs 与 boot.mjs；含 UART0 中断源的分配 esp_intr_alloc / esp_intr_free，等回复时由 FIFO 满中断唤醒）。替身是独立翻译单元，经 build 的 extraSources 编入，属性进入构建目录身份，因此与普通构建互不干扰；
  *        新版 I2S 驱动的接管入口另成一个按需链接单元（onDemandSources → esp32_shim_i2s.cpp），只在固件引用了新版 I2S 驱动时链进来。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 const ESP32_WRAPPED = [
   /* 启动事实：sketch 的 setup()（C++ 修饰名 _Z5setupv，由核心 main.cpp 的 loopTask 跨翻译单元调用，--wrap 换得到） */
   '_Z5setupv',
+  /* 运行时时钟档位（b 帧 CAP_FAST_CLOCK_80MHZ）：仅拦截 Arduino app_main() 在 setup() 之前的默认升频调用，sketch 在 setup()/loop() 内显式调用原样穿透 */
+  'setCpuFrequencyMhz',
   /* 硬件随机数换成由运行种子决定的序列：esp_fill_random 在 IDF 里与 esp_random 同一翻译单元（内部调用换不到），两个入口都接管；
    * hal_random 是 Wi-Fi MAC 库（libpp 的 hal_mac.o）里直接读随机数寄存器的函数，调用者（lmac.o、if_hwctrl.o 的 ic_get_random）都在别的目标文件里，换得到 */
   'esp_random', 'esp_fill_random', 'hal_random',

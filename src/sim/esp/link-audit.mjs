@@ -4,6 +4,7 @@
  *           driverBypasses() → [{driver, library, chips, victim, why, fix}]（RULES 里绕开替身的条目，library 是能归到的 Arduino 库名或 null）、
  *           takeoverReach(mcu, type) → {level, via}|null、textReach(symbols, family = 'esp32' | 'rp2040') → {observable, libraries, blind, reason?}、
  *           radioReach(symbols) → [{use, symbols}]、linkedRadios({mcu, elfFile}) → {uses: [{use, symbols}], wifiObserved}|null（ESP32 族固件链进了哪些射频 / 网络用途：wifi、wifi-softap、esp-now、ble、bt-classic、bt-hci、sntp、tls），
+ *           elfNeedsAppElf(symbols) / needsAppElf(elfFile) → boolean（按需判断是否须调用 esp-emu load_app_elf：仅链进 Wi-Fi / BLE / BT / ESP-NOW / 802.15.4 / Thread / Zigbee 时为真，出错时保守返回 true），
  *           classicBluetoothWarning(uses, refused?) → warnings 条目 | null（经典蓝牙没有建模的诚实缺口），
  *           auditFirmware({mcu, engine, elfFile, circuit}) → {enforce(policy), unsupported, warnings, reach(type), text}（engine 为 rp2040js 时只判文字可观测）。
  * [POS]: sim/esp 的链接审计；ESP 外设靠 --wrap 替身接到主机，固件若链进接不上的东西就会卡死或让设备收不到数据。这里在固件启动前按符号判定，把静默变成明确的结果。
@@ -359,6 +360,45 @@ export async function linkedRadios({ mcu, elfFile }) {
   if (!familyAudited(mcu)) return null;
   const symbols = await readMatchingElfSymbols(elfFile, RADIO_FILTER);
   return { uses: radioReach(symbols), wifiObserved: symbols.has(WIFI_OBSERVER) };
+}
+
+/* esp-emu load_app_elf 仅在无线协议栈（Wi-Fi / BLE / BT / ESP-NOW / IEEE 802.15.4 / OpenThread / Zigbee）符号补丁时需要；
+ * 显式避开所有 Arduino-ESP32 固件都会链进的 esp_bt_mem_release / esp_bt_controller_rom_mem_release，避免误判非射频固件。 */
+const APP_ELF_EXACT = [
+  'esp_wifi_init', 'esp_wifi_init_internal', 'esp_wifi_start', 'esp_wifi_set_mode', 'esp_wifi_connect', WIFI_OBSERVER,
+  'esp_now_init',
+  'nimble_port_init', 'esp_bluedroid_init', 'esp_bluedroid_init_with_cfg',
+  'esp_ble_gap_register_callback', 'esp_ble_gatts_register_callback', 'esp_ble_gattc_register_callback',
+  'esp_bt_gap_register_callback', 'esp_spp_init', 'esp_spp_enhanced_init',
+  'esp_a2d_sink_init', 'esp_a2d_source_init', 'esp_avrc_ct_init', 'esp_avrc_tg_init',
+  'esp_hf_client_init', 'esp_hf_ag_init', 'esp_bt_hid_device_init', 'esp_bt_hid_host_init', 'esp_bt_l2cap_init',
+  'esp_bt_controller_init', '__wrap_esp_bt_controller_init', 'esp_bt_controller_enable', '__wrap_esp_bt_controller_enable',
+  'esp_ieee802154_enable', 'ieee802154_init', 'esp_openthread_init', 'otInstanceInitSingle', 'esp_zb_init',
+];
+const APP_ELF_PREFIXES = ['_ZN11WiFiAPClass6softAP', 'esp_ieee802154_', 'esp_openthread_', 'esp_zb_'];
+const APP_ELF_EXACT_SET = new Set(APP_ELF_EXACT);
+const APP_ELF_FILTER = compileSymbolFilter(APP_ELF_EXACT, APP_ELF_PREFIXES);
+
+/** 纯判定：给定已定义符号集合是否需要 esp-emu 的 load_app_elf（无线控制器符号补丁）。 */
+export function elfNeedsAppElf(symbols) {
+  for (const s of symbols) {
+    if (APP_ELF_EXACT_SET.has(s)) return true;
+    for (let i = 0; i < APP_ELF_PREFIXES.length; i++) {
+      if (s.startsWith(APP_ELF_PREFIXES[i])) return true;
+    }
+  }
+  return false;
+}
+
+/** 按需只读 ELF 的 .symtab/.strtab 判断是否须调用 esp-emu load_app_elf；读取或解析失败时保守返回 true。 */
+export async function needsAppElf(elfFile) {
+  if (!elfFile) return false;
+  try {
+    const symbols = await readMatchingElfSymbols(elfFile, APP_ELF_FILTER);
+    return symbols.size > 0;
+  } catch {
+    return true;
+  }
 }
 
 /* RP2040 替身只接管 Adafruit GFX / SSD1306 与 U8g2（sim/rp2040/variant）；TFT_eSPI 的画字在那里看不见 */

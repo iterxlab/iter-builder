@@ -1,12 +1,15 @@
 /**
- * [INPUT]: 依赖 src/sim/esp/link-audit 的 elfSymbols、judgeSymbols、driverBypasses 与 src/index 的 simDriverBypasses；ELF 夹具现场生成。
- * [OUTPUT]: 链接审计的离线回归：符号表解析（未定义引用不算）、卡死规则、绕开替身时报错与警告的分界、芯片之间互不串扰、Arduino_GFX HWSPI 的精确符号与 HAL transport 放行、IDF ADC 驱动绕开 analogRead 替身、射频用途（radioReach）、对外公布的绕开替身驱动表（simDriverBypasses / driverBypasses）。
+ * [INPUT]: 依赖 src/sim/esp/link-audit 的 elfSymbols、judgeSymbols、driverBypasses、elfNeedsAppElf、needsAppElf 与 src/index 的 simDriverBypasses；ELF 夹具现场生成。
+ * [OUTPUT]: 链接审计的离线回归：符号表解析（未定义引用不算）、卡死规则、绕开替身时报错与警告的分界、芯片之间互不串扰、Arduino_GFX HWSPI 的精确符号与 HAL transport 放行、IDF ADC 驱动绕开 analogRead 替身、射频用途（radioReach）、按需 load_app_elf 判定（elfNeedsAppElf / needsAppElf）、对外公布的绕开替身驱动表（simDriverBypasses / driverBypasses）。
  * [POS]: test/sim 的审计语义；符号来自真实固件的端到端证据在 boards.test.mjs，这里验证判定逻辑本身。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
-import { driverBypasses, elfSymbols, judgeSymbols, radioReach } from '../../src/sim/esp/link-audit.mjs';
+import { driverBypasses, elfNeedsAppElf, elfSymbols, judgeSymbols, needsAppElf, radioReach } from '../../src/sim/esp/link-audit.mjs';
 import { simDriverBypasses } from '../../src/index.mjs';
 
 /* 最小 ELF32：节 0 空、节 1 symtab、节 2 strtab；entries 为 [名字, 是否已定义] */
@@ -206,4 +209,31 @@ test('BLE is detected for both host stacks, including when the shim has taken ov
   assert.deepEqual(radioReach(bluedroid), [{ use: 'ble', symbols: ['esp_ble_gap_register_callback', 'esp_ble_gatts_register_callback'] }]);
   assert.deepEqual(radioReach(new Set(['esp_bt_controller_init'])), [{ use: 'bt-hci', symbols: ['esp_bt_controller_init'] }], 'device build: the real controller init, no host stack');
   assert.deepEqual(radioReach(new Set(['esp_bt_mem_release', 'esp_bt_controller_rom_mem_release'])), []);
+});
+
+test('needsAppElf skips non-radio ELFs (including stock esp_bt_mem_release) and detects Wi-Fi / BLE / BT / ESP-NOW / 802.15.4 conservatively', async (t) => {
+  assert.equal(elfNeedsAppElf(new Set(['setup', 'loop', 'esp_bt_mem_release', 'esp_bt_controller_rom_mem_release'])), false);
+  for (const sym of [
+    'esp_wifi_init', '__wrap_esp_wifi_set_config', '_ZN11WiFiAPClass6softAPEPKc',
+    'esp_now_init', 'nimble_port_init', 'esp_ble_gap_register_callback', 'esp_spp_enhanced_init',
+    '__wrap_esp_bt_controller_init', 'esp_ieee802154_enable', 'esp_openthread_init', 'esp_zb_init',
+  ]) {
+    assert.equal(elfNeedsAppElf(new Set(['setup', sym])), true, sym);
+  }
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'iterb-app-elf-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const blink = path.join(dir, 'blink.elf');
+  await fs.writeFile(blink, fakeElf([['setup', true], ['loop', true], ['esp_bt_mem_release', true], ['esp_wifi_init', false]]));
+  assert.equal(await needsAppElf(blink), false);
+  const wifi = path.join(dir, 'wifi.elf');
+  await fs.writeFile(wifi, fakeElf([['setup', true], ['esp_wifi_init', true]]));
+  assert.equal(await needsAppElf(wifi), true);
+  const thread = path.join(dir, 'thread.elf');
+  await fs.writeFile(thread, fakeElf([['setup', true], ['esp_openthread_start', true]]));
+  assert.equal(await needsAppElf(thread), true);
+  assert.equal(await needsAppElf(path.join(dir, 'missing.elf')), true, 'unreadable ELF conservatively loads app ELF');
+  const bad = path.join(dir, 'corrupt.elf');
+  await fs.writeFile(bad, Buffer.from('not-an-elf'));
+  assert.equal(await needsAppElf(bad), true, 'corrupt ELF conservatively loads app ELF');
+  assert.equal(await needsAppElf(null), false);
 });

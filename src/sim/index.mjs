@@ -1,8 +1,8 @@
 /**
  * [INPUT]: 依赖 node:util 的 inspect，./esp/random 的 DEFAULT_SEED/SEEDED_ENTRIES，core/abort 的 withSignal，build/index 的 build/buildIdentity（采用设备构建时核对构建身份），build/progress 的 buildProgress，arduino/sketch 的 loadSketch/sketchSourcesDigest，arduino/context 的 resolveBoard/ensureReferencedTools（读平台随库 sdkconfig），devices/index 的 DEVICE_TYPES（simCapabilities），arduino/platform 的 FQBN 工具，core/fsx 的 sha256File，store/gc 的 useBuildDir（运行期间占用用到的构建目录，不被容量淘汰），./engines/*（avr、espemu、qemu、rp2040、renode）、./simtime 的 simClock、./world/*（电路合同、设备世界、断言）、./esp/link-audit、device/monitor 的 parseDuration。
  * [OUTPUT]: 对外提供 simulateCmake(ctx, {sketch, chip?, buildType?, defines?, toolchainFile?, ...同 simulate})、
- *           simulate(ctx, {sketch, fqbn, duration, platformVersion, buildDir, libraries, lockedLibraries, lockedLibraryArchives, properties, signal, onSerial, until, expect, gdb, cpu, circuit, onDeviceEvent, control, realtime, unsupported, eeprom, data, seed, mediaRoots})
- *           → {engine, fqbn, simulatedMs, serial, pins, notes, stoppedBy, stoppedAtUs?, clock, firmware, random, fault?, expectations?, gdb?, cpu?, devices?, checks?, probes?, unsupported?, text?, boot?, warnings?, eeprom?, data?, radio?}；circuit.stopOnFailure 时确定失败按检查点返回 check-failed 与实际固件微秒时刻。
+ *           simulate(ctx, {sketch, fqbn, duration, platformVersion, buildDir, libraries, lockedLibraries, lockedLibraryArchives, properties, signal, onSerial, until, expect, gdb, cpu, circuit, onDeviceEvent, control, realtime, unsupported, eeprom, data, seed, mediaRoots, clockProfile?, wifiProbe?})
+ *           → {engine, fqbn, simulatedMs, serial, pins, notes, stoppedBy, stoppedAtUs?, clock, firmware, random, fault?, expectations?, gdb?, cpu?, devices?, checks?, probes?, unsupported?, text?, boot?, warnings?, eeprom?, data?, radio?}；circuit.stopOnFailure 时确定失败按检查点返回 check-failed 与实际固件微秒时刻；wifiProbe 命中 STA 凭据对齐 / 稳定窗口时返回 stoppedBy 'wifi-probe'。
  *           mediaRoots：允许场景文件参数（vc0706 frame 的 file）读取的目录（绝对路径，world/media 按真实路径判定），不给即一律拒绝；不合法在构建前报 USAGE。
  *           seed：运行种子（非负安全整数，不给为固定默认值 DEFAULT_SEED，不合法报 USAGE）。random（总有）：ESP32 族接电路时 {level: 'library', via: 'hal-shim', seed}——固件的硬件随机数
  *           （esp_random / esp_fill_random）由替身换成只由种子决定的序列，每次启动的种子按启动序号派生（esp/random.mjs）；不带替身的运行与其余引擎 {level: 'unverifiable', seed: null, reason}。
@@ -22,7 +22,7 @@
  *           任何一项不同就照常构建，产物如实记 deviceBuild {adopted: false, differs}。
  *           simulationBuildPlan(ctx, {fqbn, wired, platformVersion?}) → {fqbn（仿真 FQBN）, wired, sameAsDevice}：不构建；sameAsDevice = 仿真构建请求与同参数的设备构建请求相同
  *           （FQBN 不变且没有替身源文件/属性：AVR、RP2040 不接电路、其余架构不接电路且 FQBN 不变），宿主据此决定先等设备构建再采用。
- *           另导出纯数据与纯函数供离线回归：CLOCKS、firmwareOf、overlayFlash、planCircuit、worldBinder、circuitResult、bootResult（AVR 另带 boot.startup：熔丝换算的上电复位时间与 bootloader 未执行的事实）、avrBootloaderFact、sleepResult、randomResult、seedOf、radioResult、verdict、liveControl、acceptEarlyStimuli、mergeProperties、simMenuChoices、idfBootHz、reuseArtifact（不进包入口 index.mjs）。
+ *           另导出纯数据与纯函数供离线回归：CLOCKS、firmwareOf、overlayFlash、planCircuit、worldBinder、circuitResult、bootResult（AVR 另带 boot.startup：熔丝换算的上电复位时间与 bootloader 未执行的事实）、avrBootloaderFact、sleepResult、randomResult、seedOf、radioResult、verdict、liveControl、acceptEarlyStimuli、mergeProperties、simMenuChoices、idfBootHz、reuseArtifact、resolveClockProfile、wifiProbeOf（不进包入口 index.mjs）。
  * [POS]: sim 的入口；先构建（ESP32 自动切仿真变体：DIO Flash、P4 v3 芯片版本、Serial 走 UART、QEMU 上 CPU 频率取 IDF 启动频率以免运行中换频丢节拍），再按 build.mcu / build.chip / 板卡档案选引擎：
  *        AVR → avr8js，ESP32 / ESP32-C3/C5/C6/H2/P4/S3 → Espressif esp-emu（WASM；经典 ESP32 仅 --gdb 时回退 QEMU），
  *        ESP8266 / ESP8285 → esp8266-wasm（受控虚拟时钟 WASM 内核 + MMIO 替身），
@@ -58,6 +58,7 @@ import { seriesOf } from './engines/renode/stm32.mjs';
 import { auditFirmware, classicBluetoothWarning, linkedRadios } from './esp/link-audit.mjs';
 import { provisionedStation, seedNvs } from './esp/provision.mjs';
 import { espCaps } from './esp/port.mjs';
+import { attachWifiProbe, credentialMatchesAp } from './esp/radio.mjs';
 import { deepSleepCaps, lightSleepCaps } from './esp/sleep.mjs';
 import { DEFAULT_SEED, SEEDED_ENTRIES } from './esp/random.mjs';
 import { espSimVariant } from './esp/variant.mjs';
@@ -84,6 +85,9 @@ const loadCmakeMod = lazyMod('../build/cmake/index.mjs');
 /* 引擎路由表（仅芯片名集合，免提前加载 5 个仿真引擎与 avr8js/rp2040js；实际能力与运行参数仍唯一来自各引擎模块）。 */
 const AVR_MCU_NAMES = new Set(['atmega328p', 'atmega328', 'atmega168', 'atmega2560', 'atmega1280', 'atmega32u4']);
 const ESPEMU_CHIP_NAMES = new Set(['esp32', 'esp32c3', 'esp32c5', 'esp32c6', 'esp32h2', 'esp32p4', 'esp32s3']);
+const FAST_CLOCK_80_CHIPS = new Set(['esp32', 'esp32s3', 'esp32c3']);
+const CLOCK_PROFILES = ['fast-80', 'native'];
+const DEFAULT_WIFI_PROBE_SETTLE_MS = 150;
 const ESP8266_MCU_NAMES = new Set(['esp8266', 'esp8285']);
 const QEMU_CHIP_NAMES = new Set(['esp32', 'esp32s3', 'esp32c3']);
 const RP2040_CHIP_NAMES = new Set(['rp2040']);
@@ -278,8 +282,8 @@ async function runEngine(engine, c) {
   }
   const flashImage = c.flashImage ?? file('merged.bin');
   if (!(await exists(flashImage))) throw fail('SIM_IMAGE_MISSING', `${flashImage} not produced by this platform version`, { exit: EXIT.ENV });
-  if (engine === 'esp-emu' && c.attach) return { mcu, ...(await (await loadEspEmuMod()).runEspEmuPort({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, seed: c.seed })), notes: ['Espressif esp-emu + iterb firmware shim: peripherals arrive through the HAL shim'] };
-  if (engine === 'esp-emu') return { mcu, ...(await (await loadEspEmuMod()).runEspEmu({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu })), notes: ['Espressif esp-emu: simulated time from CPU cycles; GPIO traced from output registers'] };
+  if (engine === 'esp-emu' && c.attach) return { mcu, ...(await (await loadEspEmuMod()).runEspEmuPort({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, seed: c.seed, clockProfile: c.clockProfile })), notes: ['Espressif esp-emu + iterb firmware shim: peripherals arrive through the HAL shim'] };
+  if (engine === 'esp-emu') return { mcu, ...(await (await loadEspEmuMod()).runEspEmu({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, clockProfile: c.clockProfile })), notes: ['Espressif esp-emu: simulated time from CPU cycles; GPIO traced from output registers'] };
   if (c.attach) return { mcu, ...(await (await loadQemuMod()).runClassicQemuPort({ ...io, chip: mcu, flashImage, seed: c.seed })), notes: ['Espressif QEMU + iterb firmware shim: wall-clock time'] };
   return { mcu, simulatedMs: durationMs, ...(await (await loadQemuMod()).runQemu({ ...io, chip: mcu, flashImage })), pins: [], notes: ['wall-clock duration; GPIO is not traced under QEMU'] };
 }
@@ -358,6 +362,31 @@ const POLICIES = ['fail', 'report'];
 function policyOf(value = 'fail') {
   if (!POLICIES.includes(value)) throw fail('USAGE', `unsupported must be ${POLICIES.join(' or ')}, got ${JSON.stringify(value)}`, { exit: EXIT.USAGE, fix: '--unsupported report' });
   return value;
+}
+
+/** 运行时时钟档位：esp-emu 上 esp32/esp32s3/esp32c3 默认 'fast-80'（除非 FQBN 显式指定 CPUFreq 或调用方显式指定 'native'）；其余一律 'native'。 */
+export function resolveClockProfile({ engine, mcu, fqbn, clockProfile } = {}) {
+  if (clockProfile !== undefined && !CLOCK_PROFILES.includes(clockProfile)) {
+    throw fail('USAGE', `clockProfile must be ${CLOCK_PROFILES.join(' or ')}, got ${JSON.stringify(clockProfile)}`, { exit: EXIT.USAGE });
+  }
+  if (engine !== 'esp-emu' || !FAST_CLOCK_80_CHIPS.has(mcu)) return 'native';
+  if (clockProfile) return clockProfile;
+  const explicitCpuFreq = fqbn ? Boolean(parseFqbn(fqbn).options.CPUFreq) : false;
+  return explicitCpuFreq ? 'native' : 'fast-80';
+}
+
+/** Wi-Fi 对齐探测提前结束选项校验与归一化。 */
+export function wifiProbeOf(value) {
+  if (value === undefined || value === false) return null;
+  if (value === true) return { settleMs: DEFAULT_WIFI_PROBE_SETTLE_MS };
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const settleMs = value.settleMs === undefined ? DEFAULT_WIFI_PROBE_SETTLE_MS : value.settleMs;
+    if (typeof settleMs !== 'number' || !Number.isFinite(settleMs) || settleMs < 0) {
+      throw fail('USAGE', `wifiProbe.settleMs must be a non-negative finite number, got ${inspect(settleMs)}`, { exit: EXIT.USAGE });
+    }
+    return { settleMs };
+  }
+  throw fail('USAGE', `wifiProbe must be a boolean or { settleMs?: number }, got ${inspect(value)}`, { exit: EXIT.USAGE });
 }
 
 /* 运行种子：决定固件拿到的硬件随机数（目前只有带替身的 ESP32 族，见 esp/random）。不给 = 固定默认值，所以可复现是默认行为；给了就必须是非负安全整数 */
@@ -441,7 +470,7 @@ export function liveControl(control, circuit) {
 }
 
 /* 世界在引擎建好 McuPort 时才能创建：能力缺口先报，再执行链接审计的阻断，都发生在固件上电之前；同时把运行中注入接到 control */
-export function worldBinder(ctx, circuit, req, audit, policy, live, onStop) {
+export function worldBinder(ctx, circuit, req, audit, policy, live, onStop, wifiProbe = null) {
   const holder = { world: null };
   if (!circuit) live.close('no device of this circuit can run on this engine');
   holder.attach = !circuit ? undefined : (port) => {
@@ -450,6 +479,7 @@ export function worldBinder(ctx, circuit, req, audit, policy, live, onStop) {
     holder.world = createWorld({ circuit, port, timing, onEvent: req.onDeviceEvent, onStop, unsupported: policy, dropped: audit.unsupported, reach: audit.reach, text: audit.text });
     audit.enforce(policy);
     noteUnsupported(ctx, holder.world.unsupported());
+    if (wifiProbe && port.radio) attachWifiProbe({ port, circuit, settleMs: wifiProbe.settleMs });
     live.attach(holder.world);
     return holder.world;
   };
@@ -626,6 +656,10 @@ async function simulateHeld(ctx, req, hold) {
   ctx = withSignal(ctx, req.signal); // 取消贯穿到平台、工具与仿真引擎的下载、解包与等锁
   const policy = policyOf(req.unsupported);
   const seed = seedOf(req.seed);
+  if (req.clockProfile !== undefined && !CLOCK_PROFILES.includes(req.clockProfile)) {
+    throw fail('USAGE', `clockProfile must be ${CLOCK_PROFILES.join(' or ')}, got ${JSON.stringify(req.clockProfile)}`, { exit: EXIT.USAGE });
+  }
+  const wifiProbe = wifiProbeOf(req.wifiProbe);
   mediaRootsOf(req.mediaRoots);
   const durationMs = req.gdb ? Infinity : parseDuration(req.duration, 2000);
   const circuit = req.circuit ? await (await loadCircuitMod()).loadCircuit(req.circuit, { mediaRoots: req.mediaRoots }) : null;
@@ -670,11 +704,12 @@ async function simulateHeld(ctx, req, hold) {
   for (const w of audit.warnings) ctx.log.info(`warning: ${w.message}`);
   const { flashImage, stored } = await composeFlash(engine, r, project, plan.circuit ? provisionedStation(plan.circuit) : null);
   const firmware = await firmwareOf({ engine, r, project, flashImage });
-  const s = session(req); const binder = worldBinder(ctx, plan.circuit, req, audit, policy, live, s.stop);
+  const s = session(req); const binder = worldBinder(ctx, plan.circuit, req, audit, policy, live, s.stop, wifiProbe);
   s.clock(() => binder.world?.port.nowUs());
   const aliases = plan.circuit ? await readBoardPins(board) : new Map();
+  const clockProfile = resolveClockProfile({ engine, mcu, fqbn: req.artifact?.requestedFqbn ?? req.fqbn ?? r.fqbn, clockProfile: req.clockProfile });
   let out; let stoppedBy;
-  try { out = await runEngine(engine, { ctx, r, board, project, mcu, chip, renode, durationMs, aliases, onSerial: s.onSerial, signal: s.signal, gdb: req.gdb, attach: binder.attach, realtime: req.realtime, eeprom: req.eeprom, flashImage, cpu: req.cpu, seed }); } finally { stoppedBy = s.end(); }
+  try { out = await runEngine(engine, { ctx, r, board, project, mcu, chip, renode, durationMs, aliases, onSerial: s.onSerial, signal: s.signal, gdb: req.gdb, attach: binder.attach, realtime: req.realtime, eeprom: req.eeprom, flashImage, cpu: req.cpu, seed, clockProfile }); } finally { stoppedBy = s.end(); }
   /* 引擎自己提前停下（墙钟上限、事件上限）时以引擎的原因为准，会话层的默认 'duration' 不覆盖它 */
   if (stoppedBy === 'duration') stoppedBy = out.stoppedBy ?? binder.world?.port.stopped?.stoppedBy ?? stoppedBy;
   const { startup, ...ran } = out;
@@ -724,7 +759,7 @@ export function radioResult(radios, world, circuit, stored = null) {
   const facts = world.port.radio.report();
   /* source：驱动当前配置原样交回、且就是预置进存储的那套 → 'stored'（WiFi.begin() 不带参数、WiFiManager 用存储凭据）；其余是固件自己给的 */
   const sourceOf = (c) => (c.unchanged && stored && c.ssid === stored.ssid && c.password === stored.password ? 'stored' : 'firmware');
-  const credentials = facts.credentials.map((c) => (c.interface === 'sta' ? { ...c, source: sourceOf(c), matches: aps.filter((a) => a.ssid === c.ssid && (a.auth === 'open' ? !c.password : a.password === c.password)).map((a) => a.device) } : c));
+  const credentials = facts.credentials.map((c) => (c.interface === 'sta' ? { ...c, source: sourceOf(c), matches: aps.filter((a) => credentialMatchesAp(c, a)).map((a) => a.device) } : c));
   return { radio: { linked, wifi: { observable: true, ...facts, credentials, stored: seeded, virtualAps: aps } } };
 }
 

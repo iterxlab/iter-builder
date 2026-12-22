@@ -3,13 +3,13 @@
  *          Adafruit GFX Library 与 Adafruit SSD1306 的公开头文件（BSD）、U8g2 的 C 接口 clib/u8g2.h（BSD-2-Clause）、TFT_eSPI 的公开头文件 TFT_eSPI.h（FreeBSD/MIT 混合许可）、
  *          Itanium C++ ABI 的构造函数修饰名（C1）、hal/uart_ll.h 的 UART0 发送 / 接收 FIFO 与 FIFO 满中断、esp_intr_alloc.h 的中断向量分配、RISC-V WFI（riscv/rv_utils.h）、ESP-IDF esp_wifi.h / esp_event.h / esp_netif_types.h 的公开类型与事件编号（Apache-2.0）、
  *          ESP-IDF esp_random.h 的 esp_random / esp_fill_random 函数形状（Apache-2.0）、SplitMix64 的公开说明（Sebastiano Vigna，公有领域 / CC0，https://prng.di.unimi.it/splitmix64.c）。
- * [OUTPUT]: 仅在 SDK 提供旧版 MCPWM 时接管其调用。对外提供一组 __wrap_* 符号，在 setup() 入口报到（Z 帧，启动事实），由 --wrap 链接参数接管 GPIO（按 GPIO_IS_VALID_GPIO / GPIO_IS_VALID_OUTPUT_GPIO 守卫输出与上下拉，切回输入释放 LEDC 通道）/LEDC（按芯片 SOC_LEDC_* 通道数、定时器数、最大位宽与通道冲突规则管理，analogWriteFrequency/Resolution 按引脚独立）/RMT（Arduino 与 IDF 两层）/ADC（非经典 ESP32 补齐 __wrap_analogSetWidth）/I2C/SPI/I2S/UART1-2 的调用、pulseIn、DHT 读取、OneWire 库的 1-Wire 时隙（o 帧）与 BLE 的 VHCI 层；
+ * [OUTPUT]: 仅在 SDK 提供旧版 MCPWM 时接管其调用。对外提供一组 __wrap_* 符号，在 setup() 入口报到（Z 帧，启动事实），由 --wrap 链接参数接管 GPIO（按 GPIO_IS_VALID_GPIO / GPIO_IS_VALID_OUTPUT_GPIO 守卫输出与上下拉，切回输入释放 LEDC 通道；主机在 b 帧声明 CAP_DIRECT_GPIO_INPUT 时对同步完成且非输出/保持/外设占用的数字输入脚直读 __real_gpio_get_level，任一改脚帧与 txMux 线性化标脏）/CPU 频率（主机在 b 帧声明 CAP_FAST_CLOCK_80MHZ 时拦截启动期 app_main 的默认 setCpuFrequencyMhz 切至 80 MHz，setup/loop 内用户显式调用原样穿透）/LEDC（按芯片 SOC_LEDC_* 通道数、定时器数、最大位宽与通道冲突规则管理，analogWriteFrequency/Resolution 按引脚独立）/RMT（Arduino 与 IDF 两层）/ADC（非经典 ESP32 补齐 __wrap_analogSetWidth）/I2C/SPI/I2S/UART1-2 的调用、pulseIn、DHT 读取、OneWire 库的 1-Wire 时隙（o 帧）与 BLE 的 VHCI 层；
  *           新版 I2S 只在这里提供实现（iterb_i2s_*），IDF 入口的 __wrap_ 在按需链接单元 esp32_shim_i2s.cpp；
  *           并在 Adafruit_GFX::write、SSD1306 begin/display/clearDisplay、U8g2 DrawGlyph/DrawStr/DrawUTF8/刷新入口执行后上报屏上文字（[ ] C Y K X 帧，接管代码在与 RP2040 共用的 ../../firmware/iterb_text_hooks.h，帧经本文件的 Frame 送出）；
  *           TFT_eSPI 经构造函数接管：对象换成同布局子类，三个画字虚函数（drawChar ×2、drawGlyph）执行后上报（E 帧），fillScreen 清屏（K 帧）；
  *           上报射频事实（V 帧）：esp_wifi_set_config 收到的凭据，默认事件循环建好后挂上的 WIFI_EVENT / IP_EVENT 观察者（调用本身原样穿透）；
  *           硬件随机数（esp_random、esp_fill_random，以及 Wi-Fi MAC 库直接读随机数寄存器的 hal_random）换成只由种子决定的 SplitMix64 序列：上电用固定常量，setup() 入口向主机取本次启动的种子（r 帧）；
- *           生命周期：深度睡眠的入口（esp_deep_sleep_start 等）与唤醒源配置、RTC 段上传（y 帧）与睡眠请求（z 帧）、每次启动在 IDF CORE 阶段问是不是深睡唤醒（b 帧）并按块取回 RTC 段（j 帧），
+ *           生命周期：深度睡眠的入口（esp_deep_sleep_start 等）与唤醒源配置、RTC 段上传（y 帧）与睡眠请求（z 帧）、每次启动在 IDF CORE 阶段问是不是深睡唤醒并解析可选能力位（b 帧：[0, caps?] 或 [1, cause, ext1, gpio, caps?]）及按块取回 RTC 段（j 帧），
  *           唤醒原因 / 复位原因入口按主机事实返回（浅睡返回之后唤醒原因转给 IDF）；浅睡入口 esp_light_sleep_start（l 帧请求、主机回 0 才真的浅睡，返回后 e 帧）与浅睡专用唤醒源配置；引脚保持（k 帧）；Arduino 核心 panic 钩子上报 panic（! 帧，PC 取异常帧）；GPIO 中断服务装不上时上报（J 帧）；Z 帧带本次启动的 esp_reset_reason()；
  *           UART0 中断源的分配（esp_intr_alloc / esp_intr_free 的 __wrap_）：驱动的向量换成替身的分发函数，驱动的处理函数由它转调；
  * [POS]: sim/esp/firmware 的 ESP32 族替身；只在 iterb sim --circuit 的仿真变体里链接，设备构建不受影响。独立翻译单元，用户宏与类型进不来。等回复从不阻塞任务（直接读接收 FIFO），调度器未运行时（全局构造函数里）同样成立；阻塞会让 FreeRTOS 死循环、固件到不了 setup()。
@@ -97,12 +97,62 @@ static const char HEX_DIGITS[] = "0123456789abcdef";
 static portMUX_TYPE txMux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t callLock = nullptr;
 
+/* 主机在 b 帧回复尾部给出的可选能力位（旧主机不发此字节，默认全 0）：
+ * - bit 0（CAP_DIRECT_GPIO_INPUT）：esp-emu 主机已通过 gpio_set_input 同步外部电平，输入脚在无未同步改脚帧时可直读 __real_gpio_get_level；
+ * - bit 1（CAP_FAST_CLOCK_80MHZ）：运行期将 Arduino 启动默认的 CPU 频率重定向至 80 MHz（APB 保持 80 MHz，定时器/FreeRTOS/Wi-Fi 准确，用户 setup/loop 显式调用穿透）。 */
+static constexpr uint8_t CAP_DIRECT_GPIO_INPUT = 1u << 0;
+static constexpr uint8_t CAP_FAST_CLOCK_80MHZ = 1u << 1;
+static bool directGpioInput = false;
+static bool fastClock80Mhz = false;
+static bool bootFastClockApplied = false;
+static bool setupEntered = false;
+
+/* 引脚直读守卫状态：
+ * - outPinMask / periphPinMask / holdPinMask 拆成两个 32 位字，32 位双核芯片单条原子加载不撕裂；
+ * - pinSyncGen / hostPinSyncPending 与 UART0 发送 FIFO 写入在 txMux 临界区内线性化：
+ *   任何可能影响主机引脚/设备的帧在释放 txMux 之前递增 pinSyncGen 并以 SEQ_CST 置 hostPinSyncPending = true；
+ *   gpio_get_level 慢路径在同一 txMux 临界区内写出 G 帧并快照 seenGen = pinSyncGen，收到回复后再在 txMux 内仅当 pinSyncGen == seenGen 时清零，
+ *   确保另一核在 G 帧在途期间发出的 P/L/k/W/R/B/s/F/u 永远不会被后续快路径跳过。 */
+static uint32_t outPinMask[2] = {0, 0};
+static uint32_t periphPinMask[2] = {0, 0};
+static uint32_t holdPinMask[2] = {0, 0};
+static uint32_t pinSyncGen = 0;
+static volatile bool hostPinSyncPending = true;
+
+static inline void pinMaskSet(uint32_t mask[2], uint32_t pin) {
+  if (pin < 64) __atomic_store_n(&mask[pin >> 5], mask[pin >> 5] | (1u << (pin & 31)), __ATOMIC_RELEASE);
+}
+static inline void pinMaskClear(uint32_t mask[2], uint32_t pin) {
+  if (pin < 64) __atomic_store_n(&mask[pin >> 5], mask[pin >> 5] & ~(1u << (pin & 31)), __ATOMIC_RELEASE);
+}
+static inline void markPinSyncDirtyLocked() {
+  pinSyncGen++;
+  __atomic_store_n(&hostPinSyncPending, true, __ATOMIC_SEQ_CST);
+}
+static inline bool isPinMutatingOp(char op) {
+  return op == 'P' || op == 'L' || op == 'k' || op == 'W' || op == 'R' || op == 'B' || op == 's' || op == 'F' || op == 'u';
+}
+
 static inline void txByte(uint8_t b) {
   protocolTx(HEX_DIGITS[b >> 4]);
   protocolTx(HEX_DIGITS[b & 15]);
 }
 
-static void flushSpiWrites();
+// Only consecutive identical words within a transaction are compressed.
+// Every other protocol operation and transaction/time boundary flushes their exact wire order.
+static void *spiBatchBus = nullptr;
+static uint8_t spiBatchWord[4];
+static size_t spiBatchWidth = 0;
+static uint16_t spiBatchCount = 0;
+static __attribute__((noinline)) void flushSpiWritesSlow();
+/* 每个协议帧、每次读时间 / 延时都先冲一次，绝大多数时候什么都没攒：强制内联快速判零（unlikely 跳慢路径），
+ * 让零 SPI 紧循环里的 millis() / micros() / delay() 零函数调用开支，直接尾调 __real_*；
+ * 调用者已持 txMux（Frame、SPI 事务边界）时这一眼就是锁内的读，结果与加锁相同；没持锁时读到 0 等价于排在并发写之前，线序不变。 */
+static inline __attribute__((always_inline)) void flushSpiWrites() {
+  if (__builtin_expect(__atomic_load_n(&spiBatchCount, __ATOMIC_RELAXED) != 0, 0)) {
+    flushSpiWritesSlow();
+  }
+}
 class ProtocolGuard {
   bool isr;
 public:
@@ -140,14 +190,16 @@ extern "C" void __wrap_ets_install_putc1(void (*p)(char)) {
 
 class Frame {
   ProtocolGuard guard;
+  bool dirty;
 public:
-  explicit Frame(char op) {
+  explicit Frame(char op) : dirty(isPinMutatingOp(op)) {
     if (op != 'F') flushSpiWrites();
     protocolTx(FRAME_MARK);
     protocolTx(op);
   }
   ~Frame() {
     protocolTx('\n');
+    if (dirty) markPinSyncDirtyLocked();
   }
   Frame &u8(uint8_t v) { txByte(v); return *this; }
   Frame &u16(uint16_t v) { txByte(v); txByte(v >> 8); return *this; }
@@ -159,18 +211,7 @@ public:
   }
 };
 
-// Only consecutive identical words within a transaction are compressed.
-// Every other protocol operation and transaction/time boundary flushes their exact wire order.
-static void *spiBatchBus = nullptr;
-static uint8_t spiBatchWord[4];
-static size_t spiBatchWidth = 0;
-static uint16_t spiBatchCount = 0;
-/* 每个协议帧、每次读时间 / 延时都先冲一次，绝大多数时候什么都没攒：先不加锁看一眼计数（对齐的 16 位读是原子的），为 0 就返回，不进临界区。
- * 调用者已持 txMux（Frame、SPI 事务边界）时这一眼就是锁内的读，结果与加锁相同；没持锁时（millis、delay……）读到 0 等价于这次调用排在
- * 别的任务 / 另一个核正在写的那个 SPI 字之前——加锁的写法里两者并发时同样可能是这个次序，帧的线序规则不变。
- * 以前每次 millis() 都要进出一次临界区（C3 约 80 周期，贪吃蛇一次 digitalRead 往返里有两次：millis 与 G 帧里套着的这一次） */
-static void flushSpiWrites() {
-  if (!__atomic_load_n(&spiBatchCount, __ATOMIC_RELAXED)) return;
+static __attribute__((noinline)) void flushSpiWritesSlow() {
   ProtocolGuard guard;
   if (!spiBatchCount) return;
   uint16_t count = spiBatchCount;
@@ -779,6 +820,11 @@ static bool touchWake = false, ulpWake = false;
 static bool lightGpioWake = false, wifiWake = false, wifiBeaconWake = false, btWake = false, usbWake = false;
 static uint32_t uartWakeMask = 0;
 static uint64_t holdMask = 0; static bool deepSleepHoldAll = false;
+static RTC_DATA_ATTR uint64_t retainedHoldMask = 0;
+static inline void syncHoldPinMaskLocked() {
+  __atomic_store_n(&holdPinMask[0], (uint32_t)holdMask, __ATOMIC_RELEASE);
+  __atomic_store_n(&holdPinMask[1], (uint32_t)(holdMask >> 32), __ATOMIC_RELEASE);
+}
 
 /* 本次启动是不是深睡唤醒（b 帧的回复）；不是时下面的包装全部转给 IDF */
 struct WakeFacts { bool wake; uint8_t cause; uint32_t causes; uint64_t ext1; uint64_t gpio; };
@@ -818,6 +864,10 @@ static void sleepSource(Frame &f, uint8_t kind, uint8_t code, uint64_t high, uin
 esp_err_t __real_esp_deep_sleep_try_to_start(void);
 static void deepSleepNow(bool mayReturn) {
   uint8_t handled = 0;
+  uint64_t sleeping = 0, afterWake = 0;
+  heldMasks(&sleeping, &afterWake);
+  const uint64_t prevRetained = retainedHoldMask;
+  retainedHoldMask = afterWake;
   {
     Call call;
     for (const RtcRegion &r : RTC_REGIONS) {
@@ -826,7 +876,6 @@ static void deepSleepNow(bool mayReturn) {
         Frame('y').u32((uint32_t)(uintptr_t)at).bytes(at, n);
       }
     }
-    uint64_t sleeping, afterWake; heldMasks(&sleeping, &afterWake);
     uint8_t count = (sleepTimerUs != NO_TIMER) + (ext0Pin >= 0) + ((ext1High | ext1Low) != 0) + ((gpioWakeHigh | gpioWakeLow) != 0) + touchWake + ulpWake;
     {
       Frame f('z');
@@ -846,6 +895,7 @@ static void deepSleepNow(bool mayReturn) {
     }
     awaitReply(&handled, 1);
   }
+  if (mayReturn) retainedHoldMask = prevRetained;
 }
 
 void __real_esp_deep_sleep_start(void);
@@ -1068,8 +1118,18 @@ esp_err_t __wrap_esp_light_sleep_start(void) {
 /* ---------------- 引脚保持 ---------------- */
 static void reportHold(gpio_num_t pin, bool on) {
   if (pin < 0 || pin >= 64) return;
-  if (on) holdMask |= 1ULL << pin; else holdMask &= ~(1ULL << pin);
-  Frame('k').u8(pin).u8(on ? 1 : 0);
+  ProtocolGuard guard;
+  if (on) {
+    holdMask |= 1ULL << pin;
+    retainedHoldMask = holdMask;
+    syncHoldPinMaskLocked();
+    Frame('k').u8(pin).u8(1);
+  } else {
+    { Frame('k').u8(pin).u8(0); }
+    holdMask &= ~(1ULL << pin);
+    retainedHoldMask = holdMask;
+    syncHoldPinMaskLocked();
+  }
 }
 esp_err_t __real_gpio_hold_en(gpio_num_t pin);
 esp_err_t __wrap_gpio_hold_en(gpio_num_t pin) {
@@ -1154,49 +1214,111 @@ static void restoreRtcRegion(const RtcRegion &r) {
 }
 /* IDF 启动的 CORE 阶段（esp_private/startup_internal.h 的 ESP_SYSTEM_INIT_FN），优先级排在已知的 CORE 初始化之后：堆、esp_timer 已就绪，全局构造函数还没开始。
  * 不用 C++ 构造优先级：Xtensa（S3）的链接脚本把 .ctors.* 只在每个目标文件内部排序、IDF 倒序执行整张表，替身排在最前，构造优先级 101 反而最后执行（S3 实测 sketch 的构造函数先读到冷启动值） */
+static void applyHostCaps(uint8_t caps) {
+  directGpioInput = (caps & CAP_DIRECT_GPIO_INPUT) != 0;
+  fastClock80Mhz = (caps & CAP_FAST_CLOCK_80MHZ) != 0;
+}
 #define LIFECYCLE_INIT_PRIORITY 199  /* CORE 阶段的最后（IDF 自己的 CORE 初始化在 100~140：堆 100、esp_timer 101、newlib 102、VFS 110~115、eFuse 140；SECONDARY 从 200 起） */
 ESP_SYSTEM_INIT_FN(iterb_lifecycle, CORE, BIT(0), LIFECYCLE_INIT_PRIORITY) {
   __real_set_arduino_panic_handler(shimPanic, nullptr);
   Call call;
   Frame('b');
   ReplyStream reply; uint8_t wake = 0;
-  if (!reply.next(&wake) || !wake) { reply.drain(); return ESP_OK; }
+  if (!reply.next(&wake)) { reply.drain(); return ESP_OK; }
+  if (!wake) {
+    uint8_t caps = 0;
+    if (reply.next(&caps)) applyHostCaps(caps);
+    reply.drain();
+    if (__real_esp_reset_reason() == ESP_RST_POWERON) {
+      holdMask = 0; retainedHoldMask = 0;
+    } else {
+      holdMask = retainedHoldMask;
+    }
+    syncHoldPinMaskLocked();
+    return ESP_OK;
+  }
   uint8_t cause = 0; reply.next(&cause);
   uint64_t ext1 = readU64(reply); uint64_t gpio = readU64(reply);
+  uint8_t caps = 0;
+  if (reply.next(&caps)) applyHostCaps(caps);
   reply.drain();
   for (const RtcRegion &r : RTC_REGIONS) restoreRtcRegion(r);
   wakeFacts = { true, cause, cause ? 1u << cause : 0u, ext1, gpio };
+  holdMask = retainedHoldMask;
+  syncHoldPinMaskLocked();
   return ESP_OK;
+}
+
+/* ---------------- 运行期 80 MHz 快速时钟（CAP_FAST_CLOCK_80MHZ）：拦截 Arduino 启动期 app_main 的默认 setCpuFrequencyMhz(F_CPU/1e6) 切至 80 MHz；
+ *  在 FreeRTOS 调度器启动且 _xt_tick_divisor_init() 已跑完之后、initArduino() 与 setup() 之前切换，不改构建期 F_CPU（保留 100% Arduino Core 缓存复用）；
+ *  setup() / loop() 内用户显式调用 setCpuFrequencyMhz(...) 原样穿透。 ---------------- */
+bool __real_setCpuFrequencyMhz(uint32_t cpu_freq_mhz);
+bool __wrap_setCpuFrequencyMhz(uint32_t cpu_freq_mhz) {
+  if (fastClock80Mhz && !setupEntered && !bootFastClockApplied
+      && xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED) {
+    bootFastClockApplied = true;
+    if (__real_setCpuFrequencyMhz(80)) return true;
+  }
+  return __real_setCpuFrequencyMhz(cpu_freq_mhz);
 }
 
 /* ---------------- 启动事实：Arduino 核心的 loopTask 调用 setup()（_Z5setupv）时报到（带本次启动的 esp_reset_reason()），主机据此区分“固件卡在启动 / 全局构造函数”与“setup 跑了但屏没亮”，
  *  并给上一次重启补上 IDF 记下的原因；报到之后取本次启动的随机数种子，再进 sketch 的 setup() ---------------- */
 void __real__Z5setupv();
 void __wrap__Z5setupv() {
+  if (fastClock80Mhz && !bootFastClockApplied) {
+    bootFastClockApplied = true;
+    setCpuFrequencyMhz(80);
+  }
+  setupEntered = true;
   Frame('Z').u8(__wrap_esp_reset_reason());
   seedRandomFromHost();
   __real__Z5setupv();
 }
 
-/* ---------------- GPIO：输出与方向只上报，输入一律问主机（主机才知道外部接了什么） ---------------- */
+/* ---------------- GPIO：输出与方向只上报，输入在满足直读守卫时直读硬件寄存器，否则问主机 ---------------- */
 static void ledcReleasePinSilent(uint8_t pin);
 
 void __real_pinMode(uint8_t pin, uint8_t mode);
 void __wrap_pinMode(uint8_t pin, uint8_t mode) {
-  __real_pinMode(pin, mode);
-  if (!GPIO_IS_VALID_GPIO((int)pin)) return;
-  if (!GPIO_IS_VALID_OUTPUT_GPIO((int)pin)) {
-    mode &= ~(uint8_t)(0x02 | PULLUP | PULLDOWN | OPEN_DRAIN);
+  const bool valid = GPIO_IS_VALID_GPIO((int)pin);
+  uint8_t reported = mode;
+  bool realRejected = false;
+  if (valid && !GPIO_IS_VALID_OUTPUT_GPIO((int)pin)) {
+    realRejected = (mode & (0x02 | PULLUP | PULLDOWN | OPEN_DRAIN)) != 0;
+    reported &= ~(uint8_t)(0x02 | PULLUP | PULLDOWN | OPEN_DRAIN);
   }
-  if (!(mode & 0x02)) ledcReleasePinSilent(pin);
-  Frame('P').u8(pin).u8(mode);
+  const bool slowRead = !valid || pin >= 64 || realRejected || reported >= 0x20
+                        || !(reported & INPUT) || ((reported & (0x02 | OPEN_DRAIN)) != 0);
+  if (valid && slowRead) {
+    ProtocolGuard guard;
+    pinMaskSet(outPinMask, pin);
+    markPinSyncDirtyLocked();
+  }
+  __real_pinMode(pin, mode);
+  if (!valid) return;
+  if (!(reported & 0x02)) ledcReleasePinSilent(pin);
+  {
+    ProtocolGuard guard;
+    { Frame('P').u8(pin).u8(reported); }
+    if (slowRead) {
+      pinMaskSet(outPinMask, pin);
+    } else {
+      pinMaskClear(outPinMask, pin);
+      pinMaskClear(periphPinMask, pin);
+    }
+  }
 }
 
 esp_err_t __real_gpio_set_level(gpio_num_t pin, uint32_t level);
 esp_err_t __wrap_gpio_set_level(gpio_num_t pin, uint32_t level) {
   if (!GPIO_IS_VALID_OUTPUT_GPIO((int)pin)) return __real_gpio_set_level(pin, level);
   esp_err_t err = __real_gpio_set_level(pin, level);
-  if (err == ESP_OK) Frame('L').u8(pin).u8(level ? 1 : 0);
+  if (err == ESP_OK) {
+    ProtocolGuard guard;
+    { Frame('L').u8(pin).u8(level ? 1 : 0); }
+    if (pin >= 0 && pin < 64) pinMaskClear(periphPinMask, (uint32_t)pin);
+  }
   return err;
 }
 
@@ -1214,9 +1336,32 @@ esp_err_t __wrap_gpio_install_isr_service(int flags) {
 int __real_gpio_get_level(gpio_num_t pin);
 int __wrap_gpio_get_level(gpio_num_t pin) {
   if (xPortInIsrContext()) return __real_gpio_get_level(pin);
-  Call call; uint8_t level = 0;
-  Frame('G').u8(pin);
-  awaitReply(&level, 1);
+  if (directGpioInput) {
+    const uint32_t p = (uint32_t)pin;
+    if (p < 64) {
+      const uint32_t w = p >> 5;
+      const uint32_t bit = 1u << (p & 31);
+      const uint32_t blocked = __atomic_load_n(&outPinMask[w], __ATOMIC_ACQUIRE)
+                             | __atomic_load_n(&holdPinMask[w], __ATOMIC_ACQUIRE)
+                             | __atomic_load_n(&periphPinMask[w], __ATOMIC_ACQUIRE);
+      if (!(blocked & bit) && !__atomic_load_n(&hostPinSyncPending, __ATOMIC_ACQUIRE)) {
+        return __real_gpio_get_level(pin);
+      }
+    }
+  }
+  Call call; uint8_t level = 0; uint32_t seenGen = 0;
+  {
+    ProtocolGuard guard;
+    { Frame('G').u8(pin); }
+    seenGen = pinSyncGen;
+  }
+  const size_t got = awaitReply(&level, 1);
+  if (got == 1) {
+    ProtocolGuard guard;
+    if (pinSyncGen == seenGen) {
+      __atomic_store_n(&hostPinSyncPending, false, __ATOMIC_RELEASE);
+    }
+  }
   return level;
 }
 
@@ -1544,7 +1689,14 @@ public:
 
 static void emitPwm(uint8_t pin, const Pwm &p) {
   if (pin >= PWM_PINS) return;
-  Frame('W').u8(pin).u32(p.freq).u32(p.duty).u8(p.res);
+  ProtocolGuard guard;
+  if (p.freq > 0) {
+    pinMaskSet(periphPinMask, pin);
+    Frame('W').u8(pin).u32(p.freq).u32(p.duty).u8(p.res);
+  } else {
+    { Frame('W').u8(pin).u32(p.freq).u32(p.duty).u8(p.res); }
+    pinMaskClear(periphPinMask, pin);
+  }
 }
 static bool ledcPinValid(uint8_t pin) {
   return pin < PWM_PINS && GPIO_IS_VALID_OUTPUT_GPIO((int)pin);
@@ -1913,12 +2065,20 @@ bool __wrap_rmtInit(int pin, int dir, int, uint32_t hz) {
   rmtTick[pin] = hz;
   return true;
 }
-bool __wrap_rmtDeinit(int) { return true; }
+bool __wrap_rmtDeinit(int pin) {
+  if (pin >= 0 && pin < (int)PWM_PINS) {
+    ProtocolGuard guard;
+    markPinSyncDirtyLocked();
+    pinMaskClear(periphPinMask, (uint32_t)pin);
+  }
+  return true;
+}
 bool __wrap_rmtSetEOT(int, uint8_t) { return true; }
 bool __wrap_rmtSetCarrier(int, bool, bool, uint32_t, float) { return true; }
 bool __wrap_rmtTransmitCompleted(int) { return true; }
 bool __wrap_rmtWrite(int pin, const uint32_t *data, size_t symbols, uint32_t) {
   if (pin < 0 || pin >= (int)PWM_PINS) return false;
+  { ProtocolGuard guard; pinMaskSet(periphPinMask, (uint32_t)pin); }
   const size_t perFrame = CHUNK_BYTES / 4;
   for (size_t at = 0; at < symbols; at += perFrame) {
     size_t n = min(perFrame, symbols - at);
@@ -1977,7 +2137,16 @@ esp_err_t __wrap_rmt_new_tx_channel(const rmt_tx_channel_config_t *cfg, rmt_chan
   *ret = reinterpret_cast<rmt_channel_handle_t>(ch);
   return ESP_OK;
 }
-esp_err_t __wrap_rmt_del_channel(rmt_channel_handle_t handle) { free(simChannel(handle)); return ESP_OK; }
+esp_err_t __wrap_rmt_del_channel(rmt_channel_handle_t handle) {
+  SimRmtChannel *ch = simChannel(handle);
+  if (ch && ch->pin >= 0 && ch->pin < (int)PWM_PINS) {
+    ProtocolGuard guard;
+    markPinSyncDirtyLocked();
+    pinMaskClear(periphPinMask, (uint32_t)ch->pin);
+  }
+  free(ch);
+  return ESP_OK;
+}
 esp_err_t __wrap_rmt_enable(rmt_channel_handle_t) { return ESP_OK; }
 esp_err_t __wrap_rmt_disable(rmt_channel_handle_t) { return ESP_OK; }
 esp_err_t __wrap_rmt_tx_register_event_callbacks(rmt_channel_handle_t handle, const rmt_tx_event_callbacks_t *cbs, void *user) {
@@ -2014,6 +2183,7 @@ static const uint8_t RMT_END = 1, RMT_END_ACK = 2;
 esp_err_t __wrap_rmt_transmit(rmt_channel_handle_t handle, rmt_encoder_handle_t enc, const void *payload, size_t size, const rmt_transmit_config_t *cfg) {
   if (cfg->loop_count) return ESP_ERR_NOT_SUPPORTED;
   SimRmtChannel *ch = simChannel(handle);
+  if (ch->pin >= 0 && ch->pin < (int)PWM_PINS) { ProtocolGuard guard; pinMaskSet(periphPinMask, (uint32_t)ch->pin); }
   {
     Call call; rmt_encode_state_t state = RMT_ENCODING_RESET;
     ch->ticks = 0; ch->symbols = 0;
@@ -2119,7 +2289,8 @@ static void spiSend(void *spi, const uint8_t *data, size_t n) {
       for (size_t i = 0; i < n; i++) word[i] = lsb ? reverse8(data[i]) : data[i];
       if (spiBatchCount && (spiBatchWidth != n || memcmp(spiBatchWord, word, n))) flushSpiWrites();
       memcpy(spiBatchWord, word, n); spiBatchWidth = n;
-      if (++spiBatchCount == UINT16_MAX) flushSpiWrites();
+      if (++spiBatchCount == UINT16_MAX) flushSpiWritesSlow();
+      else markPinSyncDirtyLocked();
       return;
     }
   }

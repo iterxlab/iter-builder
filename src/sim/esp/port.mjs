@@ -1,7 +1,7 @@
 /**
  * [UPDATE 2026-11-13]: 接线的 I2C 对同时监听 GPIO 位翻转，软件 I2C 写事务与 ACK 进入同一设备总线；按引脚对去重，硬件事务不重复投递。
  * [INPUT]: 依赖 ../world/port 的 McuPort，../world/bus 的 I2cBus/SpiBus/UartLink，../world/text 的 TextScreens，./hostlink 的 createHostlink，./i2s-hub，./ble-controller，./radio 的 RadioFacts，./boot 的 BootFacts，./random 的 RandomFacts。
- * [OUTPUT]: 对外提供 espCaps(chip)（端口能力，与 simCapabilities 共用）、createEspPort({engine, chip, aliases, seed, hw, write, onConsole, window?}) → {port, hostlink}（window：主机 → 固件字节流一段的上限，见 hostlink 的 hostInput；QEMU 给 UART 接收 FIFO 容量）；port.runWarnings() 报告接了设备却没有固件串口打开的线路、固件最后一次启动后没进 setup()；port.boot 收集启动事实（结果的 boot：上电与固件重启各算一次启动，替身在 setup() 入口报到；不是上电的启动记进 boot.restarts，panic 记进 boot.panics，两者经 port.lifecycle 发成事件）；port.radio 收集固件的 Wi-Fi 凭据与连接结果（结果的 radio.wifi）；
+ * [OUTPUT]: 对外提供 CAP_DIRECT_GPIO_INPUT / CAP_FAST_CLOCK_80MHZ（b 帧宿主能力位图）、espCaps(chip)（端口能力，与 simCapabilities 共用）、createEspPort({engine, chip, aliases, seed, hw, write, onConsole, window?, bootCaps?}) → {port, hostlink}（window：主机 → 固件字节流一段的上限，见 hostlink 的 hostInput；QEMU 给 UART 接收 FIFO 容量；bootCaps：b 帧回给替身的宿主能力位图）；port.runWarnings() 报告接了设备却没有固件串口打开的线路、固件最后一次启动后没进 setup()；port.boot 收集启动事实（结果的 boot：上电与固件重启各算一次启动，替身在 setup() 入口报到；不是上电的启动记进 boot.restarts，panic 记进 boot.panics，两者经 port.lifecycle 发成事件）；port.radio 收集固件的 Wi-Fi 凭据与连接结果（结果的 radio.wifi）；
  *           port.random 持有运行种子（seed，省略为固定默认值），按启动序号给替身派生每次启动的种子（结果的 random）。
  * [POS]: sim/esp 的端口工厂；port.softAp（./softap-peer）是固件软 AP 与虚拟手机之间的链路，能力 wifi-softap-peer 只在 esp-emu 上有 Wi-Fi 的芯片；esp-emu 与 QEMU 共用同一端口语义，差别只在 hw（时钟、启动、喂字节）。ESP 引脚经 GPIO 矩阵可任意映射，总线按固件声明的引脚对动态建立。
  *        外设一律经固件替身到达（port.via = 'hal-shim'：Arduino HAL 被接管，库代码照常运行），结果里设备的 via 由此而来。
@@ -76,14 +76,21 @@ function dynamicBus(make, buses = new Map()) {
   };
 }
 
+/* b 帧宿主能力位图（与 esp32_shim.cpp iterb_lifecycle 约定）：
+ * bit0 = esp-emu 直接将外部电平镜像到芯片输入寄存器，安全输入脚可直读硬件寄存器免 G 帧往返；
+ * bit1 = 运行时快速 80 MHz 时钟档位（clockProfile === 'fast-80'，仅 esp-emu 的 esp32/esp32s3/esp32c3）。 */
+export const CAP_DIRECT_GPIO_INPUT = 1;
+export const CAP_FAST_CLOCK_80MHZ = 2;
+
 /** 端口能力：所有 ESP 共有的 HAL 替身能力 + 本芯片实测接通的额外能力；端口与 simCapabilities 共用这一处。 */
 export const espCaps = (chip) => ['gpio-out', 'gpio-in', 'pulses', 'adc', 'i2c', 'spi', ...(CHIP_CAPS[chip] ?? [])];
 
-export function createEspPort({ engine, chip, aliases = new Map(), seed, hw, write, onConsole, window }) {
+export function createEspPort({ engine, chip, aliases = new Map(), seed, hw, write, onConsole, window, bootCaps = 0 }) {
   const i2c = dynamicBus(() => new I2cBus());
   const spi = dynamicBus(() => new SpiBus());
   const adc = createEspAdc(chip);
   const port = new McuPort({ engine, via: 'hal-shim', caps: espCaps(chip), resolve: pinResolver(aliases), hw: { ...hw, adcPin: adc.accepts } });
+  port.bootCaps = bootCaps & 0xff;
   port.adc = adc;
   port.i2cBus = i2c;
   /* 摄像头登记（ov2640 / ov5640 / ov3660 / gc2145 通过 io.answer('camera', 'sda', fn) 自动注册）：

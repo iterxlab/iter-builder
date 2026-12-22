@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 一个 esp-emu WASM 模拟器实例（1.2.0/1.3.0+，cosim_attach / cosim_push_inbound / cosim_service / cosim_take_outbound）与 McuPort（port.cameras / port.i2cBus）。
- * [OUTPUT]: 对外提供 createEspCosim({chip, version, port}) → {bind(emu), driveAnalog(gpio, volts), drain(nowUs), tick(nowUs), hasCameras()}：
+ * [INPUT]: 一个 esp-emu WASM 模拟器实例（1.2.0/1.3.0/1.6.0+，cosim_attach / cosim_push_inbound / cosim_service / cosim_take_outbound）与 McuPort（port.cameras / port.i2cBus）。
+ * [OUTPUT]: 对外提供 createEspCosim({chip, version, port}) → {attached, isAttached(), bind(emu), driveAnalog(gpio, volts), drain(nowUs), tick(nowUs), hasCameras()}：
  *           统一路由 esp-emu 联合仿真边界（esp_cosim.v1）：
  *           1) AnalogClaim / AnalogDrive：将电路模拟电压写入 C3/C5/C6/H2/P4/S3 焊盘（供 IDF ADC 驱动与 analogRead 读取）；
  *           2) I2cClaim + BusRequest/BusReply：将 S3/P4 硬件 IDF I2C（如 esp32-camera sccb-ng）同步桥接到 McuPort 的 I2cBus（复用 ov-camera.mjs 等模型）；
@@ -362,6 +362,8 @@ export function createEspCosim({ chip, version, port = null }) {
   };
 
   return {
+    get attached() { return attached; },
+    isAttached: () => attached,
     bind(next) {
       emu = next;
       attached = false;

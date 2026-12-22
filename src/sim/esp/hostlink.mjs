@@ -3,7 +3,7 @@
  * [OUTPUT]: 对外提供 createHostlink({port, write, onConsole, window?}) → {feed(text), console(bytes), reset({releaseRmtPins?}), sleep(), keepHolds(pins), releaseHolds(), waveforms()}（waveforms：此刻还在跑的主机 PWM / RMT 波形所在的脚；sleep：入睡时停下 LEDC/RMT 波形；keepHolds / releaseHolds：深睡唤醒后只留仍保持的脚 / 关电解除全部保持）、hostInput(write, window?) → {line, raw, credit, reset}（主机 → 固件字节流的限流）、UART_RX_FIFO_BYTES（ESP32 族 UART 接收 FIFO，128）。
  * [POS]: sim/esp 的主机侧行协议；n / m 帧是固件软 AP 的数据面（交给 port.softAp，见 ./softap-peer）；R 帧标志字节 bit1（经典 ESP32 / QEMU 的替身给）：这一帧在主机时间放完时回复一字节，复位、入睡作废未回的确认；把固件替身的 HAL 调用翻译成 McuPort 上的事实，操作码查表；回复以完整十六进制行一次编码，设备不感知固件通道。
  *        引脚保持（gpio_hold_en）：保持期间 P / L 帧只记下来、不改变驱动，解除时按当时的配置落定；固件自己复位不解除，关电解除。未保持时 P 帧切回输入会停下该脚正在跑的 PWM 波形。
- *        不接管深睡的端口（没有 port.sleep：QEMU）对 z、b 帧回 [0]，替身退回 IDF 原实现、不是唤醒；l 帧（浅睡请求）同样回 [0]、e 帧（浅睡返回）忽略；接管深睡的端口在模拟器自己睡眠时（port.sleep.enter 给出回复）同样回 [0]。
+ *        不接管深睡的端口（没有 port.sleep：QEMU）对 z 回 [0]（退回 IDF 原实现）、对 b 回 [0, port.bootCaps]（不是唤醒，携带宿主能力位图）；l 帧（浅睡请求）同样回 [0]、e 帧（浅睡返回）忽略；接管深睡的端口在模拟器自己睡眠时（port.sleep.enter 给出回复）同样回 [0]。
  *        window（QEMU 给 UART_RX_FIFO_BYTES）：回复行与控制台字节同一条有序流，一段不超过固件接收 FIFO，长回复每段末尾放 '+'、等固件的 '+' 帧再写下一段（QEMU 的 Windows 标准输入在 FIFO 满时丢字节）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -364,7 +364,10 @@ export function createHostlink({ port, write, onConsole, window }) {
     y: (p) => port.sleep?.upload(p),
     /* 接管深睡的端口：主机接管时不回复（CPU 停在等回复处），交给模拟器自己睡（esp/sleep.mjs 的原生睡眠）时回 [0] */
     z: (p) => { const answer = port.sleep ? port.sleep.enter(p) : [0]; if (answer) reply(answer); },
-    b: () => reply(port.sleep?.wakeReply() ?? [0]),
+    b: () => {
+      const caps = port.bootCaps ?? 0;
+      reply(port.sleep ? port.sleep.wakeReply(caps) : [0, caps]);
+    },
     /* 浅睡（esp_light_sleep_start）：l 是入睡请求——能如实仿真时回 [0]（固件走 IDF 原实现，模拟器自己睡、自己叫醒），不能时不回复、运行停在这一刻（esp/sleep.mjs 的 lightEnter）；
      * 不接管睡眠的端口（QEMU）回 [0]、替身照原样调用 IDF。e 是返回（IDF 返回值、唤醒原因） */
     l: (p) => { const answer = port.sleep ? port.sleep.lightEnter(p) : [0]; if (answer) reply(answer); },

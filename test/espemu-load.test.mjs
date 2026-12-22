@@ -50,7 +50,7 @@ export default async function init({ module_or_path }) {
 async function makeFakeHome(t, jsText = FAKE_JS) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'iterb-espemu-load-'));
   t.after(() => fs.rm(home, { recursive: true, force: true }));
-  const pkgDir = path.join(home, 'packages', 'espressif', 'tools', 'esp-emu-wasm', '1.3.0', 'www', 'pkg');
+  const pkgDir = path.join(home, 'packages', 'espressif', 'tools', 'esp-emu-wasm', '1.6.0', 'www', 'pkg');
   await fs.mkdir(pkgDir, { recursive: true });
   await fs.writeFile(path.join(pkgDir, 'esp_emu.js'), jsText, 'utf8');
   await fs.writeFile(path.join(pkgDir, 'esp_emu_bg.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));

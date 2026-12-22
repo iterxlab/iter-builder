@@ -256,7 +256,8 @@ test('ESP32-C3 (esp-emu): Flash survives power cycles and deep sleeps, RTC memor
       checked++;
     }
   }
-  assert.ok(checked > 30, `checked ${checked} clock lines`);
+  /* 默认 fast-80 时冷启动进 setup 约 25 ms（native 160 MHz 约 19 ms），6 次上电内共打印 27+ 行 20 ms 节拍，逐行核对宿主/固件时钟一致 */
+  assert.ok(checked >= 25, `checked ${checked} clock lines`);
 
   /* 同一刺激与种子再跑一次：逐项相同 */
   assert.deepEqual(espFacts(again.r), espFacts(r), 'same firmware, circuit, stimuli and seed: identical run');

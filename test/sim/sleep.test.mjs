@@ -124,8 +124,8 @@ test('deep sleep (host-held, S3): the wake boot is told it woke from deep sleep 
   ]);
   await b.run(40_000);
   const [cold, wake, rtc] = replies(b.esp.log);
-  assert.deepEqual([...cold], [0], 'power-on boot: not a wake');
-  assert.equal(wake[0], 1); assert.equal(wake[1], CODES.timer);
+  assert.deepEqual([...cold], [0, 1], 'power-on boot: not a wake, carries CAP_DIRECT_GPIO_INPUT');
+  assert.equal(wake[0], 1); assert.equal(wake[1], CODES.timer); assert.equal(wake.length, 19); assert.equal(wake[18], 1);
   assert.deepEqual([...rtc], [0x2a, 0, 0, 0]);
 });
 
@@ -147,8 +147,8 @@ test('deep sleep (native, C3 timer only): the sleep request is answered with 0, 
   }
   assert.deepEqual([deepSleeps[2].toUs, deepSleeps[2].native], [null, true]);
   assert.equal(sleptUs + awakeUs, 5_000_000);
-  /* 每次启动：b（不是主机唤醒）、z（交给模拟器）各回一个 0；没有 j 回复 */
-  assert.deepEqual(replies(b.esp.log).map((r) => [...r]), [[0], [0], [0], [0], [0], [0]]);
+  /* 每次启动：b（不是主机唤醒，附能力字节）、z（交给模拟器）各回一次；没有 j 回复 */
+  assert.deepEqual(replies(b.esp.log).map((r) => [...r]), [[0, 1], [0], [0, 1], [0], [0, 1], [0]]);
   assert.ok(b.esp.log.executed / PER_US <= awakeUs + 25, `executed ${b.esp.log.executed / PER_US} us while ${awakeUs} us awake`);
   /* 睡眠中的请求按 SLEEP_BATCH（4e6 周期）网格走：两次 2 s 的睡眠 + 最后 0.97 s，加上醒着的 25 µs 一批 */
   const big = b.esp.log.requests.filter((n) => n > 4000);
@@ -167,7 +167,7 @@ test('deep sleep (C3): an esp_deep_sleep_try* entry keeps the host-held sleep (t
     const [s] = b.port.sleep.report().deepSleeps;
     assert.deepEqual([s.native, s.toUs - s.fromUs, s.wake], [false, 2_000_000, { source: 'timer' }], JSON.stringify(frameArgs));
     const [cold, wake, rtc] = replies(b.esp.log);
-    assert.deepEqual([[...cold], wake[0], wake[1], [...rtc]], [[0], 1, CODES.timer, [0x2a, 0, 0, 0]], 'no reply to z; the wake boot is a host wake and gets the RTC block back');
+    assert.deepEqual([[...cold], wake[0], wake[1], wake[18], [...rtc]], [[0, 1], 1, CODES.timer, 1, [0x2a, 0, 0, 0]], 'no reply to z; the wake boot is a host wake and gets the RTC block back');
   }
 });
 
@@ -421,7 +421,32 @@ test('a port that does not take over deep sleep (QEMU) answers the sleep request
   const { port, hostlink } = createEspPort({ engine: 'fake-qemu', chip: 'esp32', hw, write: (b) => written.push(Buffer.from(b).toString()), onConsole: () => {} });
   port.powered = true;
   hostlink.feed(frame('b') + sleepFrame({ timerUs: 1000 }));
-  assert.deepEqual(written, ['\x1e00\n', '\x1e00\n']);
+  assert.deepEqual(written, ['\x1e0000\n', '\x1e00\n']);
+});
+
+test('b-frame capability flags: fast-80 sets CAP_DIRECT_GPIO_INPUT|CAP_FAST_CLOCK_80MHZ on ESP32/S3/C3 (both cold boot and wake), native/other chips set only CAP_DIRECT_GPIO_INPUT', async () => {
+  for (const [chip, clockProfile, wantCaps] of [
+    ['esp32s3', 'fast-80', 3],
+    ['esp32c3', 'fast-80', 3],
+    ['esp32', 'fast-80', 3],
+    ['esp32s3', 'native', 1],
+    ['esp32c6', 'fast-80', 1],
+  ]) {
+    const esp = scriptedEsp((boot) => [
+      { at: 0, out: frame('b') },
+      ...(boot === 0 ? [{ at: 16_000, out: sleepFrame({ timerUs: 1000, mayReturn: true }) }] : []),
+    ]);
+    const { port, free } = createEmuPort({ makeEmulator: esp.makeEmulator, emit: () => {}, chip, aliases: new Map(), clockProfile });
+    createWorld({ circuit: await loadCircuit({ devices: [] }), port });
+    port.powerOn();
+    await runPort({ port, durationUs: 40_000, step: (us) => port.hw.step(us) });
+    free();
+    const [cold, wake] = replies(esp.log);
+    assert.deepEqual([...cold], [0, wantCaps], `${chip} ${clockProfile} cold boot`);
+    assert.equal(wake[0], 1, `${chip} ${clockProfile} wake flag`);
+    assert.equal(wake.length, 19, `${chip} ${clockProfile} wake length`);
+    assert.equal(wake[18], wantCaps, `${chip} ${clockProfile} wake caps`);
+  }
 });
 
 test('deep sleep: power-off ends the sleep (wake source power-off) and drops the RTC memory', async () => {
@@ -429,7 +454,7 @@ test('deep sleep: power-off ends the sleep (wake source power-off) and drops the
   await b.run(2_000_000);
   const [s] = b.port.sleep.report().deepSleeps;
   assert.deepEqual([s.toUs, s.wake], [1_000_000, { source: 'power-off' }]);
-  assert.deepEqual([...replies(b.esp.log).at(-1)], [0], 'the cold boot after power-on is not a wake');
+  assert.deepEqual([...replies(b.esp.log).at(-1)], [0, 1], 'the cold boot after power-on is not a wake');
   assert.equal(b.port.boot.report().restarts.length, 0, 'power cycles are starts, not restarts');
 });
 
