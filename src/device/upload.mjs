@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 build/index 的 build/defaultBuildDir，arduino/context 的 resolveBoard/ensureReferencedTools，
+ * [INPUT]: 依赖 build/index 的 build/defaultBuildDir，./upload-verdict 的 withRealExit/statedFailure，core/tool-output 的 toolDetails/withFirstError，arduino/context 的 resolveBoard/ensureReferencedTools，
  *          arduino/platform 的 loadPlatformFiles，build/recipe 的 recipeCommand，./discovery 的端口能力，core/proc。
- * [OUTPUT]: 对外提供 uploadSketch(ctx, {sketch, fqbn, platformVersion?, port?, buildDir?, inputDir?, verify?, virtual?, lockedLibraries?, lockedLibraryArchives?, data?, dataOnly?, signal?}) → {port, tool, command, data?, virtual?}、
+ * [OUTPUT]: 对外提供 uploadSketch(ctx, {sketch, fqbn, platformVersion?, port?, buildDir?, inputDir?, verify?, virtual?, lockedLibraries?, lockedLibraryArchives?, data?, dataOnly?, signal?}) → {port, tool, command, stdout, stderr, droppedBytes?, data?, virtual?}（stdout / stderr 是烧录工具的完整输出，成功也带；data 另有自己那一次的）、
  *           data：true 或 {dir, filesystem, partition?}，固件之后用同一条上传配方把文件系统镜像写到数据分区偏移；dataOnly 只写镜像。
  *           prepareUpload(ctx, {fqbn, platformVersion, build?}) 预装上传与串口工具（build:true 连同编译配方引用的工具，之后离线可编译；开装前经 log.plan 报下载清单）、touch1200。
  *          --virtual：同一条配方命令烧进本机虚拟芯片（device/virtual），逐字节比对 + avr8js 运行读回的 Flash。
@@ -15,6 +15,7 @@ import fs from 'node:fs/promises';
 import { withSignal } from '../core/abort.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
 import { run } from '../core/proc.mjs';
+import { toolDetails, withFirstError } from '../core/tool-output.mjs';
 import { ensureReferencedTools, referencedTools, resolveBoard } from '../arduino/context.mjs';
 import { loadPlatformFiles, parseFqbn } from '../arduino/platform.mjs';
 import { applyHost } from '../arduino/properties.mjs';
@@ -25,6 +26,7 @@ import { recipeCommand, runCommand } from '../build/recipe.mjs';
 import { ensurePlatform, pendingPlatformArchive, pendingToolArchives } from '../store/install.mjs';
 import { listPorts, waitForNewPort } from './discovery.mjs';
 import { builtinToolDep, ensureBuiltinTool } from './pluggable.mjs';
+import { statedFailure, withRealExit } from './upload-verdict.mjs';
 import { compareFlash, startVirtualAvr, VIRTUAL_PROTOCOLS } from './virtual.mjs';
 import { runAvr } from '../sim/engines/avr.mjs';
 
@@ -230,15 +232,23 @@ function dataCommand(props, data) {
   return { key: 'upload.pattern', argv, line: argv.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ') };
 }
 
+function uploadError(req, tool, port, details, { exit, fix } = {}) {
+  const aborted = req.signal?.aborted;
+  return fail(aborted ? 'UPLOAD_ABORTED' : 'UPLOAD_FAILED', aborted ? `${tool.name} could not flash ${port} (aborted)` : withFirstError(`${tool.name} could not flash ${port}`, details), {
+    exit, details: { ...details, port, tool: tool.name },
+    fix: fix ?? 'check the port and board type, close other serial monitors, press reset (ESP: hold BOOT) and retry',
+  });
+}
+
+/* 返回工具的完整输出：成功的那次也可能写着“芯片认不出、没有核对”，由调用方决定怎么说 */
 async function runUpload(ctx, req, cmd, tool, port, what) {
   ctx.log.step(`upload ${what} → ${port} (${tool.name})`);
-  try { await runCommand(cmd, { log: ctx.log, label: `upload (${tool.name})`, stream: !ctx.quiet, signal: req.signal, timeoutMs: UPLOAD_TIMEOUT_MS }); }
-  catch (e) {
-    throw fail(req.signal?.aborted ? 'UPLOAD_ABORTED' : 'UPLOAD_FAILED', `${tool.name} could not flash ${port}${req.signal?.aborted ? ' (aborted)' : ''}`, {
-      exit: e.exit, details: { ...e.details, port, tool: tool.name },
-      fix: 'check the port and board type, close other serial monitors, press reset (ESP: hold BOOT) and retry',
-    });
-  }
+  let r;
+  try { r = await runCommand(withRealExit(cmd), { log: ctx.log, label: `upload (${tool.name})`, stream: !ctx.quiet, signal: req.signal, timeoutMs: UPLOAD_TIMEOUT_MS }); }
+  catch (e) { throw uploadError(req, tool, port, e.details, e); }
+  const stated = statedFailure(tool.name, r);
+  if (stated) throw uploadError(req, tool, port, { ...toolDetails(cmd.line, r), firstError: stated });
+  return { stdout: r.stdout, stderr: r.stderr, ...(r.droppedBytes ? { droppedBytes: r.droppedBytes } : {}) };
 }
 
 async function flashTo(ctx, req, board, dir, project, target, data) {
@@ -255,9 +265,9 @@ async function flashTo(ctx, req, board, dir, project, target, data) {
   const cmd = recipeCommand(props, 'upload.pattern');
   const dcmd = data ? dataCommand(props, data) : null;
   /* 先固件后数据：固件配方可能带“整片擦除”，数据写入不擦除、只覆盖分区 */
-  if (!req.dataOnly) await runUpload(ctx, req, cmd, tool, port, project);
-  if (dcmd) await runUpload(ctx, req, dcmd, tool, port, `${data.filesystem} image (${data.files} file(s))`);
-  const dataOut = data ? { data: { ...data, command: dcmd.line } } : {};
-  if (!target) return { port, tool: tool.name, command: req.dataOnly ? dcmd.line : cmd.line, ...dataOut };
-  return { port, tool: tool.name, command: cmd.line, virtual: { protocol: target.protocol, mcu: target.mcu, ...(await verifyVirtual(ctx, target, board, dir, project)) } };
+  const firmwareOut = req.dataOnly ? null : await runUpload(ctx, req, cmd, tool, port, project);
+  const imageOut = dcmd && await runUpload(ctx, req, dcmd, tool, port, `${data.filesystem} image (${data.files} file(s))`);
+  const done = { port, tool: tool.name, command: req.dataOnly ? dcmd.line : cmd.line, ...(firmwareOut ?? imageOut), ...(data ? { data: { ...data, command: dcmd.line, ...imageOut } } : {}) };
+  if (!target) return done;
+  return { ...done, virtual: { protocol: target.protocol, mcu: target.mcu, ...(await verifyVirtual(ctx, target, board, dir, project)) } };
 }

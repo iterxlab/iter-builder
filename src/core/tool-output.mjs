@@ -15,8 +15,8 @@ import { IterError } from './errors.mjs';
 /* 日志按时间清理，不按数量：每次写入时顺手删掉放了 7 天以上的 */
 const KEEP_MS = 7 * 24 * 60 * 60_000;
 
-/* GCC / Clang / 链接器 / CMake / Python 的报错行。"error:" 必须带冒号：命令行里的 -Werror 不是报错 */
-const ERROR_LINE = /(?:^|[\s:])(?:fatal |internal compiler )?error(?: [A-Z]+\d+)?\s*:|undefined reference to|multiple definition of|cannot find -l|region [`'].*overflowed|will not fit in region|^CMake Error|^\w*(?:Error|Exception): /i;
+/* GCC / Clang / 链接器 / CMake / Python / esptool 的报错行。"error:" 必须带冒号：命令行里的 -Werror 不是报错 */
+const ERROR_LINE = /(?:^|[\s:])(?:fatal |internal compiler )?error(?: [A-Z]+\d+)?\s*:|fatal (?:esptool\.py )?error occurred:|undefined reference to|multiple definition of|cannot find -l|region [`'].*overflowed|will not fit in region|^CMake Error|^[\w.]*(?:Error|Exception): /i;
 
 function match(text) {
   const lines = String(text ?? '').split(/\r?\n/);

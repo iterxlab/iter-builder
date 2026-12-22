@@ -625,7 +625,7 @@ ESP Arduino `analogRead` / `analogReadMilliVolts` 接管先询问固定 SDK 的�
 | 函数 | 要点 |
 | --- | --- |
 | `build(ctx, {sketch, fqbn, platformVersion?, buildDir?, outputDir?, libraries?, properties?, clean?, data?, variant?, signal?})` | 结果含 `artifacts`、`size`、`timings`、`libraries`、`platform`、构建身份 `identity`（§4.1）；给了 `data` 时含 `data`（§11）；运行中发 `phase` / `units` 事件（§2.1），`variant`（`'device'` 缺省 \| `'sim'`）只是事件标签 |
-| `upload(ctx, {sketch, fqbn, port, inputDir?, buildDir?, platformVersion?, verify?, data?, dataOnly?, signal?})` | `data` 时固件之后把镜像写到数据分区（§11） |
+| `upload(ctx, {sketch, fqbn, port, inputDir?, buildDir?, platformVersion?, verify?, data?, dataOnly?, signal?})` | 结果 `{port, tool, command, stdout, stderr, droppedBytes?, data?, virtual?}`；`stdout` / `stderr`（0.3.1 起）是烧录工具的完整输出，见下。`data` 时固件之后把镜像写到数据分区（§11） |
 | `prepare(ctx, {fqbn, platformVersion?, build?, signal?})` | 预装烧录与串口工具，之后离线可烧；`build: true` 连同编译配方引用的工具（与 `build` 同一组 `recipe.*` 键，不编译），之后离线可编译，结果多 `buildTools`。开装前发 `plan` 事件 `{items: [{name, fileName, size}], bytes, complete}`：平台未装时先报平台归档（`complete: false`），工具解析完再报完整清单（`complete: true`）；`items[].fileName` 与随后 `progress` 事件的 `label` 相同，宿主可据此汇总整体进度。全部已装时清单为空、不下载 |
 | `monitor(ctx, {port, baud?, timeout?, until?, signal?, onData?, input?})` | `onData(chunk)` 实时回调；`input` 是可读流，转发到端口 |
 | `ports(ctx)` / `list(ctx)` / `doctor(ctx)` / `gc(ctx, {all?, scope?})` | `gc` 缺省另把目标文件 / 发现缓存淘汰到容量上限（§2），`all` 清空 core、目标文件、发现缓存与下载；`scope: 'build'` 只清构建目录、目标文件与发现缓存（§2），不碰下载、平台、工具、库与 core 缓存 |
@@ -646,6 +646,12 @@ ESP Arduino `analogRead` / `analogReadMilliVolts` 接管先询问固定 SDK 的�
 - `details.stdout` / `details.stderr`（OpenOCD 与 Renode 会话是 `details.log`）是完整输出，不再截成最后 8000 字；宿主要缩短显示时从 `firstError` 开始，不要只取末尾。
 - `details.logPath` 是同一份完整输出的文件（`<ITERB_HOME>/logs/`，保留 7 天）；写不进去时没有 `logPath`，原因在 `details.logError`。
 - 单个工具输出超过 16 MiB 时，之后的部分不保留，`details.droppedBytes` 是少了多少字节。
+
+烧录（0.3.1 起）：
+
+- 成功的结果也带 `stdout` / `stderr`，完整、不剪（超过 16 MiB 时 `droppedBytes` 说明少了多少）。成功不等于没有话要说：esptool 认不出芯片时只打印 `WARNING: This chip doesn't appear to be …` 然后照常写入，宿主要让用户看到，就读这两个字段。带 `data` 时固件那次在顶层，镜像那次在 `data.stdout` / `data.stderr`；`dataOnly` 时两处相同。
+- 退出码不可信的工具另行判定，仍报 `UPLOAD_FAILED`：esp8266 核心 3.1.0 – 3.1.2 的 `upload.py` 会吞掉 esptool 的异常并退出 0（接错芯片、端口打不开都算“成功”），iterb 执行它时记下 esptool 抛过的异常；`adafruit-nrfutil`（nRF52）失败也退出 0，以它自己的 `Failed to upgrade target. Error is: …` 为准。
+- `UPLOAD_FAILED` 的 `message` 末尾是工具的原话，同一句在 `details.firstError`。
 
 编译、链接、CMake 与数据镜像没有时限，要停就 abort `signal`；烧录工具保留 15 分钟时限。
 
@@ -675,7 +681,7 @@ r.data = {
 };
 ```
 
-**upload**：`upload(ctx, {sketch, fqbn, port, data, dataOnly?})`。先按平台上传配方烧固件，再用同一条配方（端口、波特率、复位方式、flash 参数照旧，擦除选项置空）把 write_flash 的地址/文件对换成 `partition.offset` + 镜像烧一次；`dataOnly: true` 只烧镜像。结果多 `data`（同上，另含 `command`）。`inputDir` 时镜像按 inputDir 里的分区表现做，`data: true` 需要同时给 `sketch`。`virtual` 不能带 `data`。
+**upload**：`upload(ctx, {sketch, fqbn, port, data, dataOnly?})`。先按平台上传配方烧固件，再用同一条配方（端口、波特率、复位方式、flash 参数照旧，擦除选项置空）把 write_flash 的地址/文件对换成 `partition.offset` + 镜像烧一次；`dataOnly: true` 只烧镜像。结果多 `data`（同上，另含 `command` 与这一次写入的 `stdout` / `stderr`）。`inputDir` 时镜像按 inputDir 里的分区表现做，`data: true` 需要同时给 `sketch`。`virtual` 不能带 `data`。
 
 **simulate**：esp-emu（ESP32-C3/C5/C6/H2/P4/S3）与 Espressif QEMU（经典 ESP32）装的是整片 Flash，镜像叠到分区偏移（`<buildDir>/data/flash.bin`，`firmware.image` 指向它），固件 `LittleFS.begin()` 读到的就是 `data/`；结果带 `data`。其余引擎 `SIM_DATA_UNSUPPORTED`。
 
