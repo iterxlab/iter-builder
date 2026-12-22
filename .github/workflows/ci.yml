@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: ['22']
     steps:
       - name: Checkout
@@ -39,6 +39,7 @@ jobs:
         run: npm test
 
       - name: Verify npm package payload
+        shell: bash
         run: |
           npm pack --dry-run --json | node -e "
             const pack = JSON.parse(require('fs').readFileSync(0, 'utf8'))[0];

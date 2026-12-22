@@ -8,16 +8,32 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('every test/sim/*.firmware.test.mjs is listed in npm run test:sim', () => {
+test('every ITERB_E2E test in test/sim is listed in npm run test:sim and every listed file exists', () => {
   const script = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')).scripts['test:sim'];
   const listed = new Set(script.split(/\s+/).filter((arg) => arg.startsWith('test/sim/')));
-  const firmware = readdirSync(path.join(ROOT, 'test/sim')).filter((f) => f.endsWith('.firmware.test.mjs'));
+  const allSimTests = readdirSync(path.join(ROOT, 'test/sim')).filter((f) => f.endsWith('.test.mjs'));
+
+  for (const rel of listed) {
+    assert.ok(existsSync(path.join(ROOT, rel)), `test:sim references missing file: ${rel}`);
+  }
+
+  const firmware = allSimTests.filter((f) => f.endsWith('.firmware.test.mjs'));
   assert.ok(firmware.length > 0);
   assert.deepEqual(firmware.filter((f) => !listed.has(`test/sim/${f}`)), []);
+
+  const e2eGated = allSimTests.filter((f) =>
+    /process\.env\.ITERB_E2E\b/.test(readFileSync(path.join(ROOT, 'test/sim', f), 'utf8')),
+  );
+  assert.ok(e2eGated.length >= firmware.length);
+  assert.deepEqual(
+    e2eGated.filter((f) => !listed.has(`test/sim/${f}`)),
+    [],
+    'Every test/sim file gated by process.env.ITERB_E2E must be registered in npm run test:sim',
+  );
 });
