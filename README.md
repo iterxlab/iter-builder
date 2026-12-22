@@ -217,7 +217,7 @@ await simCapabilities(ctx, { fqbn: 'esp32:esp32:esp32c3' });
 // { engine: 'esp-emu', clock: {controlled: true}, circuit: {supported: true}, capabilities: [...], deviceTypes: [...], eeprom: null } — no build, no run
 await monitor(ctx, { port: 'COM5', baud: 115200, signal: ac.signal, onData: (chunk) => {}, input: someReadable });
 ```
-Cancelling `build` / `upload` / `prepare` / `simulate` also stops on-demand installs: the download is aborted, its `.part` removed and the lock released (`ABORTED`). A download that fails on the network keeps its `.part`, and the next call resumes it. An install lock left by a process that no longer exists is reclaimed at once; one held by a live process fails after 10 minutes with `STORE_LOCK_BUSY` (`details: {path, pid, host}`).
+Cancelling `build` / `upload` / `prepare` / `simulate` also stops on-demand installs: the download is aborted, its `.part` removed and the lock released (`ABORTED`). A download that fails on the network keeps its `.part`, and the next call resumes it. An install lock left by a process that no longer exists is reclaimed at once; one held by a live process is waited for as long as that process runs; the log says who holds it at the start and once a minute, and aborting `signal` stops waiting.
 
 The full host contract (time-window checks, pin targets, probes, `level`/`via`, `unsupported[].code`, event shapes) is in [docs/HOST_CONTRACT.md](docs/HOST_CONTRACT.md).
 
