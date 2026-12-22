@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ./assets.json（CMake、Ninja 官方发布的固定版本与 sha256），store 的下载解包与工具定位，core/proc 的 run，store/gc 的 buildDirLock（构建目录唯一的锁，也是容量淘汰的互斥）。
+ * [INPUT]: 依赖 ./assets.json（CMake、Ninja 官方发布的固定版本与 sha256），store 的下载解包与工具定位，core/proc 的 run，core/tool-output 的失败表述，store/gc 的 buildDirLock（构建目录唯一的锁，也是容量淘汰的互斥）。
  * [OUTPUT]: 对外提供 isCmakeProject(dir)、readProjectChip(dir)、buildCmake(ctx, {sketch, buildDir?, buildType?, defines?, outputDir?, clean?, signal?}) → BuildResult；--clean、configure、build、取产物与导出持有 <buildDir>.lock（跨进程互斥，同 Arduino 构建）。
  * [POS]: build 的 CMake 入口；CubeMX 等工程不走 Arduino 配方，工程自己的 CMakeLists 和工具链文件说了算，iterb 只负责受管的 GCC、CMake、Ninja 与产物清单。构建目录在工程之外，不弄脏源码树。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -13,6 +13,7 @@ import { fail, EXIT } from '../../core/errors.mjs';
 import { exists, sha256, sha256File, touch, withLock, writeJsonAtomic } from '../../core/fsx.mjs';
 import { buildDirLock } from '../../store/gc.mjs';
 import { run } from '../../core/proc.mjs';
+import { toolDetails, toolReason, withFirstError } from '../../core/tool-output.mjs';
 import { download } from '../../store/download.mjs';
 import { extractArchive } from '../../store/extract.mjs';
 import { hostId } from '../../store/hosts.mjs';

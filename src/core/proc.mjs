@@ -51,10 +51,10 @@ export function run(cmd, args, opts = {}) {
       resolve({ code: -1, stdout: '', stderr: String(e.message), spawnError: e });
       return;
     }
-    const out = []; const err = []; let size = 0; let timedOut = false;
+    const out = []; const err = []; let size = 0; let dropped = 0; let timedOut = false;
     const collect = (buf, chunk, cb) => {
       const s = opts.binary ? chunk : chunk.toString();
-      if (size < maxBuffer) { buf.push(s); size += s.length; }
+      if (size < maxBuffer) { buf.push(s); size += s.length; } else dropped += chunk.length;
       cb?.(s);
     };
     child.stdout.on('data', (c) => collect(out, c, opts.onStdout));

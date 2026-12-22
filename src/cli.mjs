@@ -44,8 +44,9 @@ function printError(e, json) {
     process.stdout.write(`${JSON.stringify({ ok: false, error: { code: err.code, message: err.message, fix: err.fix, details: err.details } }, null, 2)}\n`);
   } else {
     process.stderr.write(`error ${err.code}: ${err.message}\n`);
-    const tail = err.details?.stderr || err.details?.stdout;
-    if (tail) process.stderr.write(`${tail.trim().split('\n').slice(-40).join('\n')}\n`);
+    const output = err.details?.stderr || err.details?.stdout;
+    if (output) process.stderr.write(`${output.trim()}\n`);
+    if (err.details?.logPath) process.stderr.write(`full output: ${err.details.logPath}\n`);
     if (err.fix) process.stderr.write(`fix: ${err.fix}\n`);
   }
   return err.exit ?? EXIT.ERROR;

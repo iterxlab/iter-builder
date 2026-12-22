@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
 import { killTree } from '../core/proc.mjs';
+import { firstError, withFirstError } from '../core/tool-output.mjs';
 import { ensureReferencedTools, resolveBoard } from '../arduino/context.mjs';
 import { loadSketch } from '../arduino/sketch.mjs';
 import { build, defaultBuildDir } from '../build/index.mjs';
@@ -80,7 +81,7 @@ export async function debugSession(ctx, req) {
   let log = '';
   const reason = await new Promise((resolve, reject) => {
     const child = spawn(info.serverPath, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    const collect = (d) => { log = (log + d).slice(-8000); ctx.log.verbose(String(d).trimEnd()); };
+    const collect = (d) => { log += d; ctx.log.verbose(String(d).trimEnd()); };
     child.stdout.on('data', collect); child.stderr.on('data', collect);
     const stop = () => killTree(child);
     if (req.signal?.aborted) stop(); else req.signal?.addEventListener('abort', stop, { once: true });
@@ -88,8 +89,10 @@ export async function debugSession(ctx, req) {
     child.on('close', (code, sig) => { req.signal?.removeEventListener('abort', stop); resolve(sig || req.signal?.aborted ? 'stopped' : `exit ${code}`); });
   });
   if (reason !== 'stopped') {
-    throw fail('DEBUG_PROBE_NOT_FOUND', `OpenOCD exited (${reason}) before a debugger attached`, {
-      exit: EXIT.ENV, details: { log: log.slice(-3000), command: `${info.serverPath} ${args.join(' ')}` },
+    const first = firstError('', log);
+    const details = { command: `${info.serverPath} ${args.join(' ')}`, ...(first ? { firstError: first } : {}), log };
+    throw fail('DEBUG_PROBE_NOT_FOUND', withFirstError(`OpenOCD exited (${reason}) before a debugger attached`, details), {
+      exit: EXIT.ENV, details,
       fix: 'connect the board over its debug USB (ESP32-S3/C3/C6/H2/P4: the native USB-JTAG port; RP2040/STM32: a CMSIS-DAP/ST-Link probe) and retry',
     });
   }

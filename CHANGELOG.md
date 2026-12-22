@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Fix: a long tool output lost its root cause.** `COMMAND_FAILED` kept only the last 8000 characters of stdout / stderr and did not say so, so the first compiler error was gone and callers reported a follow-up error as the first one. The message now ends with the first error (`details.firstError`), `details.stdout` / `details.stderr` are complete, and the same output is written to `<ITERB_HOME>/logs` (`details.logPath`, kept 7 days). The same applies to CMake, data images, OpenOCD, QEMU, Renode and system tar. HOST_CONTRACT §10.
+- **Change: builds have no time limit.** The 15-minute limit per compile command, 20 minutes per CMake step and 5 minutes per data image are gone; a slow machine or a large project is not a failure. Abort `signal` to stop. Upload tools keep 15 minutes, and a timeout is now reported as one.
+- **Change: a lock held by a live process is waited for.** Install locks gave up after 10 minutes and build directory locks after 60, even though the holder was still working. The wait now reports who it is waiting for, at the start and every minute. Cache eviction and `gc` still skip busy directories without waiting.
+- **Fix: headless QEMU / Renode runs that broke midway counted as successful.** QEMU exiting non-zero after some serial output, a killed QEMU, a non-zero Renode exit and a Renode script error are now `SIM_FAILED` / `SIM_TIMEOUT` with the serial and full output. QEMU leaving with code 0 (firmware restart under `-no-reboot`) reports `stoppedBy: 'engine-exit'` and the time it really ran.
+- **Fix: extraction ignored links it could not place.** When neither linking nor copying works, or a hard link has no source, installation fails with the reason instead of leaving a tool with missing files. Links that point to other links are placed in any order.
+
 ## 0.3.0 (2026-12-10)
 
 Major peripheral catalog expansion, end-to-end build/store/simulation performance optimizations, and reliability fixes since `0.2.5`.

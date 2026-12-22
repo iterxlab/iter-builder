@@ -3,7 +3,7 @@
  * [OUTPUT]: 对外提供 RENODE_PROFILES（全部档案清单）、renodeProfile(board) → profile|null、renodePackageFor(host?) → pkg|null、ensureRenode(ctx) → {dir, exe}、
  *           renodePath(p) → '@...'（正斜杠 + 转义空白/分隔符，兼容 Windows 含空格路径）、
  *           uartsOf(root, rel) → string[]（递归解析平台描述及 using 引用的 UART 外设）、renodeScript({repl, init?, elf, uarts?, work, durationMs?, gdb?}) → .resc 脚本文本、
- *           runRenode({ctx, profile, elf, durationMs, onSerial, signal, gdb}) → {serial, simulatedMs, uarts}。
+ *           runRenode({ctx, profile, elf, durationMs, onSerial, signal, gdb}) → {serial, simulatedMs, uarts}（Renode 非零退出、脚本报错或超时都抛错并带完整输出，不把空串口当成功）、SCRIPT_ERROR。
  * [POS]: sim/engines 的 ARM 引擎；按板卡档案加载 Renode 1.17.0 自带平台描述或生成描述，把描述里（含 using 引用）的全部 UART 挂到文件，按虚拟仿真时间 RunFor。
  *        STM32F4 / STM32F1 档案带 series，由 renode/session 走 C# 桥接 + McuPort 完整外设世界与同步虚拟时间协议；
  *        其余档案走无头 RunFor 路径（无 McuPort 桥接，运行中读不到仿真时刻，不发 simtime）：含生成描述（SAMD21、SAM3X8E、Wio SAMD51）与 Renode 1.17.0 实测存在的自带 .repl
@@ -17,6 +17,7 @@ import { dirs } from '../../core/config.mjs';
 import { fail, EXIT } from '../../core/errors.mjs';
 import { exists, renameRetry, rmrf, stagingPath, withLock, writeJsonAtomic } from '../../core/fsx.mjs';
 import { run } from '../../core/proc.mjs';
+import { toolDetails, toolReason, withFirstError } from '../../core/tool-output.mjs';
 import { download } from '../../store/download.mjs';
 import { extractArchive } from '../../store/extract.mjs';
 import { hostId } from '../../store/hosts.mjs';
@@ -211,7 +212,7 @@ export function renodeProfile(board) {
 async function extractDmg(archive, dest) {
   const mnt = await fs.mkdtemp(path.join(os.tmpdir(), 'iterb-renode-'));
   const r = await run('hdiutil', ['attach', '-nobrowse', '-readonly', '-mountpoint', mnt, archive], { timeoutMs: 120_000 });
-  if (r.code !== 0) throw fail('EXTRACT_FAILED', `hdiutil attach failed: ${r.stderr.slice(-300)}`, { exit: EXIT.ENV });
+  if (r.code !== 0) throw fail('EXTRACT_FAILED', `hdiutil attach failed: ${r.stderr.trim()}`, { exit: EXIT.ENV });
   try {
     await rmrf(dest); await fs.mkdir(path.dirname(dest), { recursive: true });
     await fs.cp(path.join(mnt, 'Renode.app', 'Contents', 'MacOS'), dest, { recursive: true, verbatimSymlinks: true });
@@ -279,6 +280,9 @@ export function renodeScript({ repl, init = [], elf, uarts = [], work, durationM
   ].join('\n');
 }
 
+/* 平台描述或脚本出错时 Renode 把错误打到控制台，不一定带非零退出码 */
+export const SCRIPT_ERROR = /There was an error executing command/;
+
 export async function runRenode({ ctx, profile, elf, durationMs, onSerial, signal, gdb }) {
   const { dir, exe } = await ensureRenode(ctx);
   const work = await fs.mkdtemp(path.join(os.tmpdir(), 'iterb-renode-run-'));
@@ -302,7 +306,11 @@ export async function runRenode({ ctx, profile, elf, durationMs, onSerial, signa
     /* --port -1 关掉默认 1234 telnet 端口，--config 隔离每实例配置文件，避免 Windows 并发启动 Renode 时共享 config 锁冲突（0xE0434352） */
     ctx.log.verbose(`${exe} --disable-gui --plain --port -1 --config "${config}" -e "include ${at(script)}"`);
     const r = await run(exe, ['--disable-gui', '--plain', '--port', '-1', '--config', config, '-e', `include ${at(script)}`], { cwd: dir, signal, timeoutMs: gdb ? undefined : 60_000 + durationMs * 120 });
-    if (r.timedOut) throw fail('SIM_TIMEOUT', 'Renode did not finish in time', { exit: EXIT.ENV, details: { stderr: r.stderr.slice(-2000) } });
+    const failed = r.timedOut || (r.code !== 0 && !signal?.aborted);
+    if (failed || SCRIPT_ERROR.test(r.stdout)) {
+      const details = toolDetails(`${exe} -e "include ${at(script)}"`, r);
+      throw fail(r.timedOut ? 'SIM_TIMEOUT' : 'SIM_FAILED', withFirstError(`Renode ${failed ? `did not finish (${toolReason(r, exe)})` : 'could not run the platform script'}`, details), { exit: EXIT.ENV, details });
+    }
     const texts = await Promise.all(uarts.map((u) => fs.readFile(path.join(work, `${u}.txt`), 'latin1').catch(() => '')));
     let serial = ''; const active = [];
     for (let i = 0; i < uarts.length; i++) {

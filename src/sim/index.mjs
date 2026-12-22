@@ -285,7 +285,7 @@ async function runEngine(engine, c) {
   if (engine === 'esp-emu' && c.attach) return { mcu, ...(await (await loadEspEmuMod()).runEspEmuPort({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, seed: c.seed, clockProfile: c.clockProfile })), notes: ['Espressif esp-emu + iterb firmware shim: peripherals arrive through the HAL shim'] };
   if (engine === 'esp-emu') return { mcu, ...(await (await loadEspEmuMod()).runEspEmu({ ...io, chip: mcu, flashImage, elfFile: file('elf'), cpu: c.cpu, clockProfile: c.clockProfile })), notes: ['Espressif esp-emu: simulated time from CPU cycles; GPIO traced from output registers'] };
   if (c.attach) return { mcu, ...(await (await loadQemuMod()).runClassicQemuPort({ ...io, chip: mcu, flashImage, seed: c.seed })), notes: ['Espressif QEMU + iterb firmware shim: wall-clock time'] };
-  return { mcu, simulatedMs: durationMs, ...(await (await loadQemuMod()).runQemu({ ...io, chip: mcu, flashImage })), pins: [], notes: ['wall-clock duration; GPIO is not traced under QEMU'] };
+  return { mcu, ...(await (await loadQemuMod()).runQemu({ ...io, chip: mcu, flashImage })), pins: [], notes: ['wall-clock duration; GPIO is not traced under QEMU'] };
 }
 
 /**

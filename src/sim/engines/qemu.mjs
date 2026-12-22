@@ -3,6 +3,7 @@
  * [OUTPUT]: 对外提供 QEMU_CHIPS、ensureQemu(ctx, arch) → 可执行路径、runQemu（无头）、runQemuPort / runClassicQemuPort（接电路：McuPort + 固件替身）→ {serial, ...}。
  * [POS]: sim 的 ESP32 引擎；按宿主下载官方 qemu-system-xtensa/riscv32（按需、校验、复用），合并 Flash 镜像启动，
  *        串口经 stdio 收集；经典 ESP32 写入官方 ECO3 eFuse 镜像，与真实 v3 硅片一致；Windows 镜像暂存后以相对 cwd 路径交给 QEMU，避免中文路径误解码。
+ *        无头运行里 QEMU 自己退出：非零或被外部信号杀都是 SIM_FAILED（带已收到的串口与完整 stderr），零退出（-no-reboot 下固件重启）是 stoppedBy 'engine-exit'，simulatedMs 总是实际跑到的时长。
  *        仿真时间就是墙钟：simtime 报进程启动以来的墙钟（无头）或端口时间线（接电路），clock 'wall'。
  *        接电路的整机电源循环共用本次运行的私有可写 Flash，QMP 先暂停固件再退出并等待块设备写入结束；无头和 eFuse 仍用快照。
  *        接电路时运行种子（seed）交给端口的 port.random：替身让固件的硬件随机数序列由它决定（esp/random）；时序仍随墙钟，不可复现。
@@ -19,6 +20,7 @@ import path from 'node:path';
 import { dirs } from '../../core/config.mjs';
 import { fail, EXIT } from '../../core/errors.mjs';
 import { exists, withLock, writeJsonAtomic } from '../../core/fsx.mjs';
+import { toolDetails, toolReason, withFirstError } from '../../core/tool-output.mjs';
 import { killTree } from '../../core/proc.mjs';
 import { download } from '../../store/download.mjs';
 import { extractArchive } from '../../store/extract.mjs';
@@ -46,7 +48,7 @@ export async function ensureQemu(ctx, arch) {
     if (await exists(exe)) return;
     const archive = await download({ url: `${ASSETS.baseUrl}/${asset.fileName}`, checksum: `SHA-256:${asset.sha256}`, size: asset.size, fileName: asset.fileName }, ctx);
     ctx.log.step(`install QEMU ${arch} ${ASSETS.version}`);
-    await extractArchive(archive, dir);
+    await extractArchive(archive, dir, { signal: ctx.signal });
     await writeJsonAtomic(path.join(dir, 'iterb.json'), { kind: 'tool', name: `qemu-${arch}`, version: ASSETS.version, sha256: asset.sha256 });
   }, { signal: ctx.signal, log: ctx.log });
   if (!(await exists(exe))) throw fail('SIM_ENGINE_BROKEN', `QEMU installed but ${exe} is missing`, { exit: EXIT.ENV });
@@ -75,21 +77,27 @@ async function qemuArgs(chip, flashImage, work, { writableFlash = false } = {}) 
 function spawnQemu({ ctx, exe, args, cwd, durationMs, onSerial, signal, gdb, simtime = NO_SIMTIME }) {
   if (gdb) args = [...args, '-gdb', `tcp::${gdb}`, '-S']; // 启动即暂停，等 gdb 连上再 continue
   ctx.log.verbose(`${exe} ${args.join(' ')}`);
-  let serial = '';
+  let serial = ''; let stopped = false;
   return new Promise((resolve, reject) => {
     const child = spawn(exe, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
     const started = performance.now();
     const stopClock = simtime(() => performance.now() - started);
-    const timer = Number.isFinite(durationMs) ? setTimeout(() => killTree(child), durationMs) : null;
-    signal?.addEventListener('abort', () => killTree(child), { once: true });
+    const stop = () => { stopped = true; killTree(child); };
+    const timer = Number.isFinite(durationMs) ? setTimeout(stop, durationMs) : null;
+    if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true });
     child.stdout.setEncoding('utf8').on('data', (s) => { serial += s; onSerial?.(s); });
     let err = ''; child.stderr.on('data', (c) => { err += c; });
     child.on('error', (e) => { stopClock(); reject(e); });
-    child.on('close', (code) => {
+    child.on('close', (code, killedBy) => {
+      const simulatedMs = Math.round(performance.now() - started);
       clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
       stopClock();
-      if (code && !serial) reject(fail('SIM_FAILED', `QEMU exited ${code}: ${err.trim().slice(-400)}`, { exit: EXIT.ENV }));
-      else resolve({ serial });
+      if (stopped) { resolve({ serial, simulatedMs: Number.isFinite(durationMs) ? Math.min(simulatedMs, durationMs) : simulatedMs }); return; }
+      if (code === 0) { resolve({ serial, simulatedMs, stoppedBy: 'engine-exit' }); return; }
+      const r = { code, signal: killedBy, stdout: '', stderr: err };
+      const details = { ...toolDetails(`${exe} ${args.join(' ')}`, r), serial, simulatedMs };
+      reject(fail('SIM_FAILED', withFirstError(`QEMU stopped after ${simulatedMs} ms (${toolReason(r, exe)})`, details), { exit: EXIT.ENV, details }));
     });
   });
 }
@@ -109,7 +117,7 @@ function startWiredChild({ exe, args, cwd, monitor, onSerial }) {
   const child = spawn(exe, [...args, ...(monitor?.args ?? [])], { cwd, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: process.platform !== 'win32' });
   child.stdout.setEncoding('latin1').on('data', onSerial);
   let stderr = ''; let spawnError; let status; let continued = false;
-  child.stderr.setEncoding('utf8').on('data', (s) => { stderr = (stderr + s).slice(-400); });
+  child.stderr.setEncoding('utf8').on('data', (s) => { stderr += s; });
   child.on('error', (e) => { spawnError = e; });
   const closed = new Promise((resolve) => {
     child.once('close', (code, signal) => { status = { code, signal, spawnError }; resolve(status); });

@@ -159,9 +159,6 @@ export async function buildIdentity(ctx, req) {
   return identityOf({ ...inputs, extraSources: req.extraSources, onDemandSources: req.onDemandSources, libs });
 }
 
-/** 等同一构建目录上另一个构建的上限：远长于一次冷构建（ESP32 冷构建几分钟）；持有者进程消失时锁立即回收，不必等到这里 */
-const BUILD_LOCK_WAIT_MS = 60 * 60_000;
-
 export function defaultBuildDir(env, sketchDir, fqbn, properties = []) {
   return path.join(dirs(env).cache, 'builds', sha256(`${sketchDir}\n${fqbn}\n${properties.join('\n')}`).slice(0, 16));
 }

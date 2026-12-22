@@ -15,6 +15,7 @@ import { ensureReferencedTools } from '../arduino/context.mjs';
 import { fail, EXIT } from '../core/errors.mjs';
 import { exists, renameRetry, rmrf, sha256File } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
+import { toolDetails, toolReason, withFirstError } from '../core/tool-output.mjs';
 
 /* ------------------------------------------------------------------ *
  *  文件系统 → 镜像工具 + 平台里能找到其参数的位置（按序取第一个存在的）。
@@ -303,18 +304,17 @@ export async function makeDataImage(ctx, board, prepared, { buildDir, project, s
   ctx.log.step(`${spec.filesystem} image: ${snap.files.length} file(s), ${snap.bytes} bytes → 0x${layout.offset.toString(16)} (${layout.size} bytes)`);
   ctx.log.verbose(`${exe} ${args.join(' ')}`);
   try {
-    const r = await run(exe, args, { cwd: out, signal, timeoutMs: 5 * 60_000 });
+    const r = await run(exe, args, { cwd: out, signal });
     if (r.code !== 0) {
       const text = `${r.stdout}\n${r.stderr}`;
       if (FULL.test(text)) {
         throw fail('DATA_IMAGE_TOO_LARGE', `data/ (${snap.bytes} bytes of files) does not fit the ${layout.size}-byte ${spec.filesystem} partition once filesystem overhead is counted`, {
-          details: { bytes: snap.bytes, partitionSize: layout.size, filesystem: spec.filesystem, stderr: text.trim().slice(-2000) },
+          details: { bytes: snap.bytes, partitionSize: layout.size, filesystem: spec.filesystem, stdout: r.stdout, stderr: r.stderr },
           fix: 'remove files from data/ or choose a partition scheme with a larger filesystem',
         });
       }
-      throw fail('DATA_IMAGE_FAILED', `${path.basename(exe)} failed (${signal?.aborted ? 'aborted' : `exit ${r.code}`})`, {
-        details: { command: [exe, ...args].join(' '), stdout: r.stdout.slice(-4000), stderr: r.stderr.slice(-4000) },
-      });
+      const details = toolDetails([exe, ...args].join(' '), r);
+      throw fail('DATA_IMAGE_FAILED', withFirstError(`${path.basename(exe)} failed (${signal?.aborted ? 'aborted' : toolReason(r, exe)})`, details), { details });
     }
     const size = (await fs.stat(tmp)).size;
     if (size !== layout.size) throw fail('DATA_IMAGE_FAILED', `${path.basename(exe)} wrote ${size} bytes, expected the partition size ${layout.size}`, { details: { size, partitionSize: layout.size } });

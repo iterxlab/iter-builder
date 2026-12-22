@@ -176,7 +176,7 @@ const ctx = await createContext({
 `build` / `upload` / `monitor` / `simulate` / `dev` / `debug` 都接受 `signal`。
 
 - `controller.abort('user-stop')`：字符串 reason 原样写进仿真结果的 `stoppedBy`；非字符串 reason 记为 `'stopped'`。
-- `simulate` 的 `stoppedBy` 其余取值：`'duration'`（跑满时长）、`'until'`（串口命中 `until`）、`'wall-limit'`（无电路的 esp-emu 撞上防挂死的墙钟上限，`simulatedMs` 是实际跑到的仿真时间，没跑满）、`'fault'`（esp-emu 模拟器停机，结果带 `fault`，§18.3）。CLI 的 Ctrl+C 是 `'interrupt'`。
+- `simulate` 的 `stoppedBy` 其余取值：`'duration'`（跑满时长）、`'until'`（串口命中 `until`）、`'wall-limit'`（无电路的 esp-emu 撞上防挂死的墙钟上限，`simulatedMs` 是实际跑到的仿真时间，没跑满）、`'engine-exit'`（不接电路的 QEMU 自己正常退出，通常是固件重启而 QEMU 带 `-no-reboot`；`simulatedMs` 是实际跑到的时长。0.3.1 起，之前报成跑满的 `'duration'`）、`'fault'`（esp-emu 模拟器停机，结果带 `fault`，§18.3）。CLI 的 Ctrl+C 是 `'interrupt'`。
 - `'deep-sleep-unmodelled-wake'`：ESP32 族固件进深睡时配了无法建模的唤醒源（ULP / LP 核），醒来的时刻不可知，运行停在入睡那一刻（§18.1），`stoppedAtUs` 是那一刻。
 - `'light-sleep-unsupported'`：ESP32 族固件调用 `esp_light_sleep_start()`，而这次浅睡在这块芯片 / 这组唤醒源上不能如实仿真（`sleep.lightSleeps[i].unsupported.gap`，§18.5），运行停在入睡那一刻。
 - 取消后结果照常返回（断言照常评估，没走到的时刻是 `CHECK_NOT_REACHED`，见 §6），不是抛错。
@@ -700,7 +700,7 @@ r.data = {
 | `DATA_PARTITION_AMBIGUOUS` | 相容分区多于一个且没给 `partition` | `partitions` |
 | `DATA_PARTITION_INVALID` | 分区表损坏，或区域与页/块不对齐、超出 flash 大小 | 区域与几何 |
 | `DATA_IMAGE_TOO_LARGE` | 文件总字节超过分区，或工具报文件系统已满 | `bytes`、`partitionSize`、`filesystem` |
-| `DATA_IMAGE_FAILED` / `DATA_TOOL_BROKEN` | 镜像工具失败 / 安装不完整 | `command`、`stderr` |
+| `DATA_IMAGE_FAILED` / `DATA_TOOL_BROKEN` | 镜像工具失败 / 安装不完整 | `command`、`firstError`、`stdout`、`stderr`、`logPath` |
 | `DATA_UPLOAD_UNSUPPORTED` | 上传配方里没有 esptool write_flash | `command` |
 | `SIM_DATA_UNSUPPORTED` | 引擎不装整片 Flash（AVR、RP2040、Renode） | `engine`、`supported` |
 | `SIM_WIFI_PROVISION_UNSUPPORTED` | `provisioned` 的 `wifi-ap`，但本次构建的分区表没有 `nvs` 分区（§16.1） | `device` |

@@ -1,14 +1,16 @@
 /**
- * [INPUT]: 依赖 core/errors 与 runtime-info；store/*、arduino/*、build/*、device/*、sim/* 与 doctor 全部按首次调用懒加载（异步操作用动态 import()，同步只读接口用 createRequire(import.meta.url) 保持同步签名）。
+ * [INPUT]: 依赖 core/errors、core/tool-output 与 runtime-info；store/*、arduino/*、build/*、device/*、sim/* 与 doctor 全部按首次调用懒加载（异步操作用动态 import()，同步只读接口用 createRequire(import.meta.url) 保持同步签名）。
  * [OUTPUT]: 对外提供 update、search、install、list、remove、boards、commonBoards、build（接受短名或 FQBN）、upload、dev（保存即编译/烧录/仿真的循环）、prepare（预装烧录与串口工具，离线可烧）、debug（真板调试：OpenOCD + gdb，--info 同 arduino-cli debug -I）、ports、monitor、prepareSimulation（构建一次得到仿真产物；可采用构建身份相同的设备构建）、simulationBuildPlan（仿真构建是否就是设备构建，不构建）、simulate（可带 artifact 只运行）、simDevices、simDescriptors（内置描述文件的副本）、simDriverBypasses（链接审计里绕开替身的驱动表，含能归到的 Arduino 库名）、simCapabilities（按 FQBN 查仿真能力，不编译不运行）、lib、doctor、gc、newSketch、mirror。
  * [POS]: src 的能力门面；CLI 与 Node API（index.mjs）共用；runtimeInfo() 和 simPinObservations() 无参数，其余操作按需接收 ctx，返回纯数据；不碰宿主进程（Ctrl+C、stdin/stdout 归调用方）。
  *        所有接收 ctx 的操作都经 hosted()：ctx 带 hostPaths（Windows 非 ASCII ITERB_HOME 换成了 ASCII 执行目录，见 context）时，
  *        请求里的宿主路径换成执行路径，结果与错误里的执行路径还原成宿主路径；宿主只见自己给的 ITERB_HOME。
+ *        外部工具的失败也在 hosted() 落盘一次：完整输出写进 <ITERB_HOME>/logs，路径在 details.logPath（core/tool-output）。
  *        非仿真路径绝不提前解析 ~295ms 的 sim/devices 模块树。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { createRequire } from 'node:module';
 import { EXIT, IterError } from './core/errors.mjs';
+import { saveToolOutput } from './core/tool-output.mjs';
 export { runtimeInfo } from './runtime-info.mjs';
 
 const req = createRequire(import.meta.url);
@@ -37,8 +39,11 @@ const loadSim = lazy('./sim/index.mjs');
 /* 宿主边界的路径映射。op 在同一拍同步调用（simulate 的 control.send 要在调用当拍可用），没有映射时原样调用 */
 const hosted = (op) => async (ctx, ...args) => {
   const paths = ctx?.hostPaths;
-  if (!paths) return op(ctx, ...args);
-  try { return paths.toHost(await op(ctx, ...args.map(paths.toExec))); } catch (e) { throw paths.hostError(e); }
+  try {
+    return paths ? paths.toHost(await op(ctx, ...args.map(paths.toExec))) : await op(ctx, ...args);
+  } catch (e) {
+    throw await saveToolOutput(paths ? { ITERB_HOME: paths.logical } : ctx?.env, paths ? paths.hostError(e) : e);
+  }
 };
 
 /** "vendor:arch[@version]" 或完整 FQBN → {vendor, arch, version}。 */

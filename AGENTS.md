@@ -21,6 +21,7 @@
 ## 净室与宿主边界
 
 - **Cleanroom（Apache-2.0）**：严禁从 GPL/LGPL 或专有项目复制、翻译或逐结构移植代码。与 `arduino-cli`、`esptool` 的逐字节一致通过规范语义实现，禁止产物后处理；改动底层实现须遵守 [CONTRIBUTING.md](CONTRIBUTING.md)、[docs/CLEANROOM.md](docs/CLEANROOM.md) 与 [src/native/PROVENANCE.md](src/native/PROVENANCE.md)。
+- **失败与等待**：外部工具失败一律经 [src/core/tool-output.mjs](src/core/tool-output.mjs) 表述（首条报错进消息，完整输出进 `details` 与 `<ITERB_HOME>/logs`），不得只留尾巴；编译与等锁不设时限，靠 `signal` 停。
 - **Host Contract（API v1）**：公共库入口为 `src/index.mjs`，稳定契约见 [docs/HOST_CONTRACT.md](docs/HOST_CONTRACT.md)。`iterb` 不注册 `SIGINT`、不自行读写终端、不做产品通过判定；取消靠 `AbortSignal`，失败抛带 `code` / `fix` 的 `IterError`，`--json` 时 stdout 仅输出单个 JSON 信封。
 - **Identity & Windows Home**：`runtimeInfo()` 计算 `package-runtime/v1` 摘要（排除 `.git`、`node_modules`、`AGENTS.md`、`CLAUDE.md`）；Windows 非 ASCII `ITERB_HOME` 由 `createContext` 自动映射共享 ASCII alias。
 

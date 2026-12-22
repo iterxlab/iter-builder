@@ -65,6 +65,10 @@ if (mode === '-E') {
   if (text.includes('ITERB_HANG_COMPILE')) { note('compile-start'); hold(); }
   const headers = preprocess(src, text);
   const depfile = () => { if (rest.includes('-MD') || rest.includes('-MMD')) fs.writeFileSync(out.replace(/\\.o$/, '.d'), esc(out) + ': ' + [src, ...headers].map(esc).join(' ') + '\\n'); };
+  /* ITERB_NOISY_ERROR：首条报错之后跟几百行连带错误（像少一个头文件的真实工程） */
+  if (text.includes('ITERB_NOISY_ERROR')) {
+    process.stderr.write("blink.ino:3:8: error: 'Sensor' does not name a type\\n" + "blink.ino:9:1: error: 'sensor' was not declared in this scope\\n".repeat(400)); process.exit(1);
+  }
   if (text.includes('ITERB_BROKEN')) {
     note('compile-fail');
     depfile();

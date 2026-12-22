@@ -50,7 +50,7 @@ async function cycle(ctx, req, signal) {
   ctx.log.step(`built in ${r.timings.total} ms${r.compiled.linkSkipped ? ' (up to date)' : ''}, ${r.size?.program ?? '?'} bytes`);
 }
 
-const brief = (e) => [`✗ ${e.code ?? 'ERROR'}: ${e.message}`, (e.details?.stderr || '').trim().split('\n').slice(-20).join('\n'), e.fix ? `fix: ${e.fix}` : ''].filter(Boolean).join('\n');
+const brief = (e) => [`✗ ${e.code ?? 'ERROR'}: ${e.message}`, (e.details?.stderr || e.details?.stdout || '').trim(), e.details?.logPath ? `full output: ${e.details.logPath}` : '', e.fix ? `fix: ${e.fix}` : ''].filter(Boolean).join('\n');
 
 export async function devLoop(ctx, req) {
   const sketch = path.resolve(req.sketch);

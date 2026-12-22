@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { fail, EXIT } from '../../../core/errors.mjs';
 import { killTree } from '../../../core/proc.mjs';
 import { McuPort } from '../../world/port.mjs';
-import { ensureRenode, renodePath } from '../renode.mjs';
+import { ensureRenode, renodePath, SCRIPT_ERROR } from '../renode.mjs';
 import { NO_SIMTIME } from '../../simtime.mjs';
 import { busIndex, clocksFromRegisters, renderPlatform } from './stm32.mjs';
 
@@ -109,8 +109,9 @@ function openChannel(socket, onLine) {
 }
 
 /* 平台描述或桥编译出错时 Renode 把错误打到控制台，然后停在监视器里等输入，不会自己退出 */
-const SCRIPT_ERROR = /There was an error executing command/;
 const SCRIPT_ERROR_SETTLE_MS = 200;
+/* 接通之后的控制台输出是运行流水，只留够排障的一段；启动阶段全留 */
+const LOG_KEEP = 1024 * 1024;
 
 async function startRenode({ exe, renodeDir, script, server }) {
   /* 每个会话实例使用 work 内独立配置文件，避免 Windows 并发跑多个 Renode 时读写全局 config 触发 IOException (0xE0434352) */
@@ -127,7 +128,7 @@ async function startRenode({ exe, renodeDir, script, server }) {
       reject(fail('SIM_BRIDGE_FAILED', message, { exit: EXIT.ENV, details: { log } }));
     };
     const collect = (text) => {
-      log = (log + text).slice(-4000);
+      log = done ? (log + text).slice(-LOG_KEEP) : log + text; // 启动失败的根因在最前面，接通之前一个字不丢
       if (!done && SCRIPT_ERROR.test(log)) setTimeout(() => giveUp('Renode could not load the platform or the bridge; see details.log'), SCRIPT_ERROR_SETTLE_MS);
     };
     child.stdout.setEncoding('utf8').on('data', collect);

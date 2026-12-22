@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
 import { sha256, sha256FileCached } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
+import { toolDetails, toolReason, withFirstError } from '../core/tool-output.mjs';
 import { recipeKeys, splitQuoted } from '../arduino/properties.mjs';
 import { builtin } from '../native/index.mjs';
 import { runSearched } from './search.mjs';
@@ -152,11 +153,11 @@ export async function runCommand(cmd, { log, signal, cwd, label, stream, slots, 
   return r;
 }
 
-/** 子进程失败 → IterError（超时/起不来/退出码，带完整命令与输出尾部、宿主问题的 fix）；runCommand 与依赖发现共用。 */
+/** 子进程失败 → IterError（超时/起不来/退出码，首条报错进消息，完整命令与输出进 details，宿主问题带 fix）；runCommand 与依赖发现共用。 */
 export function commandError(cmd, r, label) {
-  const reason = r.timedOut ? 'timed out' : r.spawnError ? `cannot start ${cmd.argv[0]}` : r.signal ? `killed by ${r.signal}` : `exit ${r.code}`;
-  return fail(hostCode(r), `${label ?? cmd.key} failed (${reason})`, {
-    details: { command: cmd.line, stdout: r.stdout.slice(-8000), stderr: r.stderr.slice(-8000) },
+  const details = toolDetails(cmd.line, r);
+  return fail(hostCode(r), withFirstError(`${label ?? cmd.key} failed (${toolReason(r, cmd.argv[0])})`, details), {
+    details,
     exit: r.spawnError || /ENOENT|EBADARCH|-86/.test(r.stderr) ? EXIT.ENV : EXIT.ERROR, fix: hostFix(cmd.argv[0], r),
   });
 }

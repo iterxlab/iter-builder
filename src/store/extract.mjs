@@ -12,8 +12,9 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { fail, EXIT } from '../core/errors.mjs';
 import { throwIfAborted } from '../core/abort.mjs';
-import { renameRetry, rmrf, stagingPath } from '../core/fsx.mjs';
+import { exists, renameRetry, rmrf, stagingPath } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
+import { toolDetails, toolReason, withFirstError } from '../core/tool-output.mjs';
 
 const WIN = process.platform === 'win32';
 const inflateRawAsync = promisify(zlib.inflateRaw);
@@ -301,20 +302,42 @@ async function unzip(archive, root, links, signal) {
 }
 
 /* ------------------------------------------------------------------ *
- *  链接最后落地：符号链接不准指出 root；Windows 无权限时退化为复制
+ *  链接最后落地：符号链接不准指出 root；Windows 无权限时退化为复制。
+ *  复制的来源可能是还没落地的另一个链接，所以缺来源的先放一放，直到一轮下来没有进展。
+ *  最后仍缺来源的符号链接是归档自带的悬空链接（POSIX 上也只会得到打不开的链接），不算解包失败；硬链接缺来源、复制失败都是安装不完整，直接报错
  * ------------------------------------------------------------------ */
 async function materializeLinks(root, links) {
-  for (const l of links) {
-    await fs.mkdir(path.dirname(l.full), { recursive: true });
-    const target = l.kind === 'hard' ? l.target : path.resolve(path.dirname(l.full), l.target);
-    if (!target || !(target === root || target.startsWith(root + path.sep))) {
-      throw fail('ARCHIVE_UNSAFE', `link escapes target: ${l.full}`, { exit: EXIT.VERIFY });
+  let waiting = links;
+  for (;;) {
+    const missing = [];
+    for (const l of waiting) if (!(await placeLink(root, l))) missing.push(l);
+    if (missing.length === waiting.length) break;
+    waiting = missing;
+  }
+  const hard = waiting.find((l) => l.kind === 'hard');
+  if (hard) throw fail('EXTRACT_FAILED', `the archive hard-links ${hard.full} to ${hard.target}, which it does not contain`, { exit: EXIT.ENV, details: { path: hard.full, target: hard.target } });
+}
+
+/* 落地一个链接；来源还不存在返回 false */
+async function placeLink(root, l) {
+  await fs.mkdir(path.dirname(l.full), { recursive: true });
+  const target = l.kind === 'hard' ? l.target : path.resolve(path.dirname(l.full), l.target);
+  if (!target || !(target === root || target.startsWith(root + path.sep))) {
+    throw fail('ARCHIVE_UNSAFE', `link escapes target: ${l.full}`, { exit: EXIT.VERIFY });
+  }
+  await fs.rm(l.full, { force: true, recursive: true });
+  try {
+    if (l.kind === 'hard') await fs.link(target, l.full);
+    else await fs.symlink(l.target, l.full);
+    return true;
+  } catch (linkError) {
+    if (!(await exists(target))) return false;
+    try { await fs.cp(target, l.full, { recursive: true, dereference: true }); } catch (e) {
+      throw fail('EXTRACT_FAILED', `cannot place ${l.full}: linking to ${target} failed (${linkError.message}) and so did copying it (${e.message})`, {
+        exit: EXIT.ENV, details: { path: l.full, target, link: linkError.code, copy: e.code }, fix: 'free disk space or fix the folder permissions, then retry',
+      });
     }
-    await fs.rm(l.full, { force: true, recursive: true });
-    try {
-      if (l.kind === 'hard') await fs.link(target, l.full);
-      else await fs.symlink(l.target, l.full);
-    } catch { await fs.cp(target, l.full, { recursive: true, dereference: true }).catch(() => {}); }
+    return true;
   }
 }
 
@@ -323,8 +346,9 @@ async function systemTar(archive, root, signal) {
   const r = await run(tar, ['-xf', archive, '-C', root], { timeoutMs: 30 * 60_000, signal });
   throwIfAborted(signal, 'extract');
   if (r.code !== 0) {
-    throw fail('EXTRACT_FAILED', `system tar could not extract ${path.basename(archive)}: ${r.stderr.trim().slice(-400)}`, {
-      exit: EXIT.ENV, fix: 'install xz/bzip2 support for tar (Linux: apt install xz-utils bzip2), then retry',
+    const details = toolDetails(`${tar} -xf ${archive} -C ${root}`, r);
+    throw fail('EXTRACT_FAILED', withFirstError(`system tar could not extract ${path.basename(archive)} (${toolReason(r, tar)})`, details), {
+      exit: EXIT.ENV, details, fix: 'install xz/bzip2 support for tar (Linux: apt install xz-utils bzip2), then retry',
     });
   }
 }
