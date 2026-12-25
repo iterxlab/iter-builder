@@ -111,6 +111,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 - `input/ir-tracker.mjs`：供应商对“八路模拟循迹模块（IR 红外功能关闭输入）”的公开商品资料（引脚表与“IR引脚为关闭红外功能，低电平有效”一句）；没有原理图与数据手册。
 - `input/tf-luna.mjs`：Benewake《TF-Luna Product Manual》SJ-PM-TF-Luna A05，2020-07-23（p.13、p.15、p.16、p.24、pp.34–35）。
 - `input/pmw3901.mjs`：PixArt《PMW3901MB Product Datasheet》V1.00（2017-03-20，Table 9、Table 10）与 V1.40（2019-01-28，p.2、p.4、p.5）；公开版删去的串口格式与寄存器说明取自同门《PAW3335DB-TZDU Product Datasheet》V1.11（pp.23、25、26、33、40）。
+- `input/cst816.mjs`：海栎创《CST816S register declaration》（5 页，无版本号）、《CST816D Data Sheet》V1.3（pp.4–7）、《CST816S Datasheet》V1.4。芯片编号值 0xB6 没有手册依据，标“未核实”。
 
 ## git 历史
 
