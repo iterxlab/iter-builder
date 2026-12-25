@@ -34,6 +34,7 @@
 - **Feature: new device `linear-actuator`**, a lead-screw DC actuator with end-of-stroke switches and an optional position potentiometer, after the Actuonix P16 datasheet. It holds its position without drive or power. HOST_CONTRACT §12.
 - **Feature: new device `pwm-esc`**, a brushless ESC on 1000–2000 µs servo pulses, after the BLHeli_S manual Rev 16.x: it arms on zero throttle, runs one-way or bidirectional, and reports throttle calibration and the Oneshot / Multishot / DShot protocols as not modeled. HOST_CONTRACT §12.
 - **Feature: new device `bldc-hall-driver`**, self-commutating BLDC speed drivers: JY01 (Hall sensors, JY01 V3.5) and DRV11873 (sensorless, SLWS237A) with its latched FR input and open-drain FG output. JY01's speed output is left undriven because its pulses per revolution are undocumented. HOST_CONTRACT §12.
+- **Feature: new device `bldc-3pwm`**, three half bridges driven directly by the firmware (MS8313 / DRV8313, IR2104, DRV8302, DRV8301): 3-PWM and 6-PWM truth tables, enable pins that read low when open, the stator angle and magnitude from the Clarke transform, and the speed of the rotating field. DRV8301's SPI-selected 3-PWM mode is reported as not modeled. HOST_CONTRACT §12.
 
 ## 0.3.0 (2026-12-10)
 

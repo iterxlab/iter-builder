@@ -128,6 +128,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 - `linear-actuator`：Actuonix《Miniature Linear Motion Series · P16》数据手册（Copyright 2016）。
 - `pwm-esc`：《BLHeli_S manual SiLabs》Rev 16.x。解锁保持时间、零油门死区、信号丢失的处置和方向脚没有公开依据，标为未核实。
 - `bldc-hall-driver`：上海居逸《JY01》V3.5（JY01_V3.5_20171020）与《JYQD-V7.3E2》驱动板说明；TI DRV11873 数据手册 SLWS237A（November 2014）。JY01A 没有找到资料，未收。
+- `bldc-3pwm`：瑞盟《MS8313》v1.0（2017.09.19）、TI DRV8313 SLVSBA5D、IR2104 PD60046-O、TI DRV8302 SLES267C、TI DRV8301 SLOS719F。
 
 ## git 历史
 
