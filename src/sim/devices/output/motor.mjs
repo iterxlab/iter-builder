@@ -2,8 +2,9 @@
  * [INPUT]: 依赖 core/errors 的 fail/EXIT，../../world/frame 的 EdgeMeter，../define 的 chipsByParam/oneOf/observe/tiedParam/tiedProblem/tiedAndWired。
  * [OUTPUT]: 对外提供 hBridge（h-bridge 设备定义，chips 是全部变体覆盖的芯片型号，variants 列出每个变体的接线与型号）与 H_BRIDGE_CHIPS（芯片数据表）。
  * [POS]: sim/devices/output 的电机驱动；芯片差异全部是数据：引脚名、内部下拉、未接引脚的接法、真值表。真值表依据
- *        Toshiba TB6612FNG、ST L298、TI DRV8833/DRV8837/L293D、Allegro A4950、Infineon BTS7960（IBT-2 半桥对）、RZ TA6586、HGSEMI/UMW L9110S
- *        公开数据手册；l298p-dir-pwm 和 l293dd-dir-pwm 是双通道芯片加板上反相器的 DIR/PWM 接法。每路输出由输入电平查表得到
+ *        Toshiba TB6612FNG、ST L298、TI DRV8833/DRV8837/L293D、Allegro A4950、Infineon BTS7960（IBT-2 半桥对）、RZ TA6586、HGSEMI/UMW L9110S、
+ *        杭州中科微 AT8236、富满 TC1508A/TC1508S、MX1919、海歌 HG7881C、ST L6201、屹晶微 EG2104
+ *        公开数据手册；discrete-* 是没有驱动芯片的分立 MOS 板，依据商品页真值表。没有拿到真值表的板（BTN7971B 双半桥板、带输入反相器的 EG2104 板、单路两输入分立板）不收。l298p-dir-pwm 和 l293dd-dir-pwm 是双通道芯片加板上反相器的 DIR/PWM 接法。每路输出由输入电平查表得到
  *        forward（OUT1 高 OUT2 低）/ reverse / brake（两端接同一电源轨，短路制动）/ coast（高阻），占空比与频率由“驱动态”的边沿计量得出，
  *        因此 EN 上的 PWM、TB6612 的 PWM 脚、DRV8833 的 IN1 PWM（快衰减）与 IN2 PWM（慢衰减）都用同一套计算。
  *        输出脚可选接：按同一真值表逐边沿驱动逻辑电平，forward = (1, 0)、reverse = (0, 1)、brake = 两端在同一轨、coast = 高阻；
@@ -20,7 +21,7 @@ import { chipsByParam, oneOf, observe, tiedAndWired, tiedParam, tiedProblem } fr
 /*
  * chips：逐条对照规格书后由该变体覆盖的芯片型号（宿主按 identity.chip 映射；同一型号有多个变体时按板上的控制针区分，见 l298p-dir-pwm）；
  * channels：每一路的角色 → 引脚名（角色名就是 table 的列名）；enable：整片使能脚（table 的 enable 列）；optional：可不接的引脚及其固定电平（模块上的接法）；
- * pulldown：输入脚有片内下拉（悬空读作 0）；table：从上到下第一条匹配的行生效，行里没写的角色不参与比较，都不匹配时输出高阻。
+ * pulldown：输入脚有片内下拉（悬空读作 0）；unverified：没有公开资料核对的那部分行为，随 variants 导出；table：从上到下第一条匹配的行生效，行里没写的角色不参与比较，都不匹配时输出高阻。
  */
 const COAST_WHEN_BOTH_LOW = [
   { in1: 0, in2: 0, out: 'coast' },
@@ -28,6 +29,21 @@ const COAST_WHEN_BOTH_LOW = [
   { in1: 1, in2: 0, out: 'forward' },
   { in1: 1, in2: 1, out: 'brake' },
 ];
+
+/* 两个半桥各跟随自己的输入，使能低时全部关断 */
+const ENABLED_HALF_BRIDGES = [
+  { en: 0, out: 'coast' },
+  { en: 1, in1: 0, in2: 0, out: 'brake' },
+  { en: 1, in1: 0, in2: 1, out: 'reverse' },
+  { en: 1, in1: 1, in2: 0, out: 'forward' },
+  { en: 1, in1: 1, in2: 1, out: 'brakeHigh' },
+];
+
+/* 双路、每路两输入的小板：in1/in2 → out1/out2，in3/in4 → out3/out4 */
+const FOUR_INPUT = {
+  channels: { a: { in1: 'in1', in2: 'in2' }, b: { in1: 'in3', in2: 'in4' } },
+  outputs: { a: ['out1', 'out2'], b: ['out3', 'out4'] }, optional: {},
+};
 
 // 方向控制板的反相器给两只桥臂互补信号，PWM 接使能脚。
 // L298P (HW-172) 与 L293DD (NodeMCU) 仅共用这套逻辑，不共享芯片或供电数据。
@@ -173,6 +189,54 @@ export const H_BRIDGE_CHIPS = {
       { en1: 0, en2: 0, out: 'coast' },
     ],
   },
+  /* 杭州中科微 AT8236（AT8236-S409-V1.1）第 5 页 H-bridge Control Logic Table：00 Z/Z、IN1 高 OUT1 高、IN2 高 OUT2 高、11 L/L；第 2 页 IN1/IN2 片内下拉。
+     单桥芯片，双路小板用两颗，分 a、b。同页把 IN1 = 1 叫 Reverse，第 2 页又以 OUT1 → OUT2 为正向电流；这里与其余芯片一致，forward = OUT1 高。
+     睡眠（00 超过 1 ms，唤醒约 1 ms，第 6 页）、VREF 限流与 AT8236N 的 nFAULT 不建模 */
+  at8236: {
+    chips: ['AT8236'],
+    channels: { a: { in1: 'ain1', in2: 'ain2' }, b: { in1: 'bin1', in2: 'bin2' } },
+    outputs: { a: ['aout1', 'aout2'], b: ['bout1', 'bout2'] },
+    optional: {}, pulldown: true, table: COAST_WHEN_BOTH_LOW,
+  },
+  /* 富满 TC1508A（S&CIC2159 Version 1.0）与 TC1508S（S&CIC1061）第 2 页“输入/输出逻辑表”与下拉电阻 1.5 MΩ：INA/INB/INC/IND = in1..in4，OUTA..OUTD = out1..out4 */
+  tc1508a: { chips: ['TC1508A', 'TC1508S'], ...FOUR_INPUT, pulldown: true, table: COAST_WHEN_BOTH_LOW },
+  /* MX1919 数据手册 Rev1.0（2016-03-30）第 3 页真值表，第 2 页输入下拉 */
+  mx1919: { chips: ['MX1919'], ...FOUR_INPUT, pulldown: true, table: COAST_WHEN_BOTH_LOW },
+  /* 东莞海歌 HG7881C Ver 1.0 第 1 页 Input truth table：FI/BI → FO/BO，LL 开路、HH 制动（引脚图印 HG7881）。一颗一路，小板用两颗，in1/in2 = FI/BI；手册没写输入下拉 */
+  hg7881: { chips: ['HG7881', 'HG7881C'], ...FOUR_INPUT, pulldown: false, table: COAST_WHEN_BOTH_LOW },
+  /* ST L6201/L6202/L6203 数据手册第 10 页 Table 1：VEN = H 时两路输入各选本侧的 Source / Sink；VEN = L 四管全关。第 3 页只说 ENABLE 高有效，没有悬空时的取值，所以必须接线或 tied */
+  l6201p: {
+    chips: ['L6201', 'L6201PS'],
+    channels: { a: { in1: 'in1', in2: 'in2', en: 'en' } }, outputs: { a: ['out1', 'out2'] },
+    optional: {}, pulldown: false, table: ENABLED_HALF_BRIDGES,
+  },
+  /* 屹晶微 EG2104 数据手册 V1.1 第 10 页逻辑图与真值表：SD = 1 时 IN 高开上管、低开下管；SD = 0 上下管全关。第 6 页 IN、SD 片内 200 kΩ 下拉，SD 不接就是关断。
+     一颗驱动一个半桥，板上两颗共用 SD；死区与自举电容充电不建模 */
+  eg2104: {
+    chips: ['EG2104'],
+    channels: { a: { in1: 'in1', in2: 'in2', en: 'sd' } }, outputs: { a: ['out1', 'out2'] },
+    optional: { sd: 0 }, pulldown: true, table: ENABLED_HALF_BRIDGES,
+  },
+  /* 双路四输入分立 MOS 板（3–18 V、10 A）：依据同规格商品页（sharingwin.com “10A DC Motor Driver Module”）的 Motor Driver Logic Truth Table；未接信号默认 0。没有芯片手册 */
+  'discrete-hbridge-2ch': {
+    chips: [], ...FOUR_INPUT, pulldown: true, table: COAST_WHEN_BOTH_LOW,
+    unverified: 'IN = 0 0 is documented as "Stop", separate from "Brake"; modelled as coast, output state not verified',
+  },
+  /* 双路带使能分立 MOS 板 XY-160D（6.5–27 V、7 A / 160 W）：依据商品页（qqtrading.com.my “7 Amp / 160W”）的 Control signal logic：00 制动、11 浮空，与 ENA 无关；悬空为高。
+     DFRobot DRI0041 手册第 2 页是同一张表，但把没有 PWM 的 ENA 记作低；这里按 XY-160D */
+  'discrete-hbridge-en-2ch': {
+    chips: [],
+    channels: { a: { in1: 'in1', in2: 'in2', en: 'ena1' }, b: { in1: 'in3', in2: 'in4', en: 'ena2' } },
+    outputs: { a: ['out1', 'out2'], b: ['out3', 'out4'] },
+    optional: { ena1: 1, ena2: 1 }, pulldown: false,
+    table: [
+      { in1: 0, in2: 0, out: 'brake' },
+      { in1: 1, in2: 1, out: 'coast' },
+      { in1: 1, in2: 0, en: 1, out: 'forward' },
+      { in1: 0, in2: 1, en: 1, out: 'reverse' },
+    ],
+    unverified: 'the table has no row for ENA = 0 with IN1 and IN2 different (the PWM off phase); modelled as coast',
+  },
   'l298p-dir-pwm': directionEnable('L298P'),
   'l293dd-dir-pwm': directionEnable('L293DD'),
 };
@@ -252,6 +316,7 @@ const VARIANTS = Object.fromEntries(Object.entries(H_BRIDGE_CHIPS).map(([name, c
   channels: Object.fromEntries(Object.entries(c.channels).map(([ch, roles]) => [ch, Object.values(roles)])),
   outputs: c.outputs,
   ...(c.enable ? { enable: c.enable } : {}), optional: c.optional,
+  ...(c.unverified ? { unverified: c.unverified } : {}),
 }]));
 
 export const hBridge = {

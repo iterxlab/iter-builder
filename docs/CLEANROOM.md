@@ -116,6 +116,12 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 - `uart/serial-servo-board.mjs`：RTrobot《Servo Motor Controller Instructions for use》Ver 3.15（p.2、p.4、p.22）。
 - `uart/bus-servo*.mjs`：飞特《Serial Bus Smart Control servo Communication Protocol Manual》V1.01（2019-02-19，pp.2–7）、Waveshare《Communication Protocol User Manual》（pp.10–11，SYNC READ）与文档站 ST / SC 舵机寄存器表、飞特各型号产品规格书、ROBOTIS e-Manual 的 Protocol 1.0 / 2.0 与七个型号页（网页没有页码，2026-12-25 读取）。逐项出处见 `bus-servo-tables.mjs` 文件头。没有看任何厂商或第三方的舵机库源码。
 
+## 电机与输出器件（2026-12-25）
+
+以下内容只依据各自的公开手册、规范和商品页新写，没有读取或复制任何驱动库、模拟器或其他补丁的实现；测试的期望值抄自手册，页码写在测试里。
+
+- `h-bridge`：杭州中科微 AT8236-S409-V1.1；富满 TC1508A（S&CIC2159 Version 1.0）与 TC1508S（S&CIC1061）；MX1919 Rev1.0；东莞海歌 HG7881C Ver 1.0；ST L6201/L6202/L6203；屹晶微 EG2104 V1.1。分立 MOS 板没有手册，依据商品页真值表（sharingwin.com 10 A 双路板、qqtrading.com.my XY-160D，后者与 DFRobot DRI0041 手册同表）。
+
 ## git 历史
 
 公开仓库历史从完成全部净室重写、许可证合规补全与内部记录清理后的干净起点开始，不包含早期未重写实现或历史测试工具链配置。

@@ -323,10 +323,13 @@ test('h-bridge directory maps each chip parameter value to the chips it covers (
   assert.equal(d.chipsBy.param, 'chip');
   assert.deepEqual(d.chipsBy.values, {
     tb6612fng: ['TB6612FNG'], l298n: ['L298N', 'L298P'], drv8833: ['DRV8833'], ta6586: ['TA6586'], l293d: ['L293D'],
-    'l9110s-hgsemi': ['L9110S'], 'l9110s-umw': ['L9110S'], drv8837: ['DRV8837'], a4950: ['A4950'], btn7960: ['BTN7960', 'BTS7960'], 'l298p-dir-pwm': ['L298P'],
+    'l9110s-hgsemi': ['L9110S'], 'l9110s-umw': ['L9110S'], drv8837: ['DRV8837'], a4950: ['A4950'], btn7960: ['BTN7960', 'BTS7960'],
+    at8236: ['AT8236'], tc1508a: ['TC1508A', 'TC1508S'], mx1919: ['MX1919'], hg7881: ['HG7881', 'HG7881C'], l6201p: ['L6201', 'L6201PS'], eg2104: ['EG2104'],
+    'discrete-hbridge-2ch': [], 'discrete-hbridge-en-2ch': [], 'l298p-dir-pwm': ['L298P'],
     'l293dd-dir-pwm': ['L293DD'],
   });
-  assert.deepEqual(d.chips, ['TB6612FNG', 'L298N', 'L298P', 'DRV8833', 'TA6586', 'L293D', 'L9110S', 'DRV8837', 'A4950', 'BTN7960', 'BTS7960', 'L293DD']);
+  assert.deepEqual(d.chips, ['TB6612FNG', 'L298N', 'L298P', 'DRV8833', 'TA6586', 'L293D', 'L9110S', 'DRV8837', 'A4950', 'BTN7960', 'BTS7960',
+    'AT8236', 'TC1508A', 'TC1508S', 'MX1919', 'HG7881', 'HG7881C', 'L6201', 'L6201PS', 'EG2104', 'L293DD']);
   assert.deepEqual(Object.keys(d.chipsBy.values), Object.keys(d.variants.pins), 'every variant declares its chips');
   assert.deepEqual(d.variants.pins.btn7960, { channels: { a: ['rpwm', 'lpwm', 'r_en', 'l_en'] }, outputs: { a: ['mplus', 'mminus'] }, optional: { r_en: 1, l_en: 1 } });
   assert.deepEqual(d.params.tied, { default: {}, hint: d.params.tied.hint });
