@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 src/sim 的 McuPort、电路合同与世界装配；不需要固件、工具链与网络。
  * [OUTPUT]: 对外提供 world(devices) / one(type, extra)：手动时钟的外设世界，测试当 MCU 做 I2C 事务（write / read / readReg）与四线 SPI 事务（txn），
- *           advance(µs) 推进时钟，send 注入刺激，state 读设备状态，events 收设备事件。
+ *           advance(µs) 推进时钟，drive / level 操作引脚，send 注入刺激，state 读设备状态，events 收设备事件。
  * [POS]: test/sim 的描述文件离线夹具，scripts/descriptor-pipeline 第 4 步（单元测试）共用；没有用例（node --test 加载它没有副作用）。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -40,6 +40,9 @@ export async function world(devices) {
       bus.start(); if (!bus.connect(addr, false)) { bus.stop(); return null; }
       const out = readN(n); bus.stop(); return out;
     },
+    /* 引脚：当 MCU 驱动、读此刻电平 */
+    drive: (pin, level) => port.driver(pin, level, null),
+    level: (pin) => port.level(pin),
     /* SPI：一次片选里的全部字节，返回 MISO（undefined = 没驱动） */
     txn(bytes, mode = 0) { select(true); const back = bytes.map((b) => spi.transfer(b, { mode, duplex: true })); select(false); return back; },
   };
