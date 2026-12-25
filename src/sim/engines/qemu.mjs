@@ -21,7 +21,7 @@ import { dirs } from '../../core/config.mjs';
 import { fail, EXIT } from '../../core/errors.mjs';
 import { exists, withLock, writeJsonAtomic } from '../../core/fsx.mjs';
 import { toolDetails, toolReason, withFirstError } from '../../core/tool-output.mjs';
-import { killTree } from '../../core/proc.mjs';
+import { killTree, longTimeout } from '../../core/proc.mjs';
 import { download } from '../../store/download.mjs';
 import { extractArchive } from '../../store/extract.mjs';
 import { hostId } from '../../store/hosts.mjs';
@@ -83,14 +83,14 @@ function spawnQemu({ ctx, exe, args, cwd, durationMs, onSerial, signal, gdb, sim
     const started = performance.now();
     const stopClock = simtime(() => performance.now() - started);
     const stop = () => { stopped = true; killTree(child); };
-    const timer = Number.isFinite(durationMs) ? setTimeout(stop, durationMs) : null;
+    const stopTimer = Number.isFinite(durationMs) ? longTimeout(stop, durationMs) : null;
     if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop, { once: true });
     child.stdout.setEncoding('utf8').on('data', (s) => { serial += s; onSerial?.(s); });
     let err = ''; child.stderr.on('data', (c) => { err += c; });
     child.on('error', (e) => { stopClock(); reject(e); });
     child.on('close', (code, killedBy) => {
       const simulatedMs = Math.round(performance.now() - started);
-      clearTimeout(timer);
+      stopTimer?.();
       signal?.removeEventListener('abort', stop);
       stopClock();
       if (stopped) { resolve({ serial, simulatedMs: Number.isFinite(durationMs) ? Math.min(simulatedMs, durationMs) : simulatedMs }); return; }

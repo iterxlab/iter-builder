@@ -1,12 +1,24 @@
 /**
  * [INPUT]: 依赖 node:child_process。
- * [OUTPUT]: 对外提供 run(cmd, args, opts) → {code, stdout, stderr, signal, timedOut, timeoutMs?, droppedBytes?}（droppedBytes：输出超过 maxBuffer 后没留下的字节数，不静默丢）（opts.binary 时 stdout/stderr 是原始字节 Buffer）、killTree。
+ * [OUTPUT]: 对外提供 run(cmd, args, opts) → {code, stdout, stderr, signal, timedOut, timeoutMs?, droppedBytes?}（droppedBytes：输出超过 maxBuffer 后没留下的字节数，不静默丢）（opts.binary 时 stdout/stderr 是原始字节 Buffer）、killTree、longTimeout(done, ms) → 取消函数（时长不受单个定时器 2^31-1 ms 的上限约束）。
  * [POS]: core 的唯一子进程入口；不经 shell、超时/中止杀整棵进程树（run 内部在 Windows 上异步发出 taskkill，不卡事件循环；导出的 killTree 同步），编译、烧录、仿真全部经由它。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { spawn, spawnSync } from 'node:child_process';
 
 const WIN = process.platform === 'win32';
+
+/* setTimeout 的时长存成 32 位有符号整数，超过 2^31-1 ms（约 24.8 天）会被 Node 改成 1 ms、立刻触发；这里分段等满 */
+const TIMER_MAX_MS = 2 ** 31 - 1;
+export function longTimeout(done, ms) {
+  let timer;
+  const wait = (left) => {
+    const part = Math.min(left, TIMER_MAX_MS);
+    timer = setTimeout(() => (left > part ? wait(left - part) : done()), part);
+  };
+  wait(ms);
+  return () => clearTimeout(timer);
+}
 
 /** 结束整棵进程树：POSIX 用进程组，Windows 用 taskkill /T。 */
 export function killTree(child) {
@@ -60,12 +72,12 @@ export function run(cmd, args, opts = {}) {
     child.stdout.on('data', (c) => collect(out, c, opts.onStdout));
     child.stderr.on('data', (c) => collect(err, c, opts.onStderr));
     if (opts.input !== undefined) child.stdin.end(opts.input);
-    const timer = opts.timeoutMs ? setTimeout(() => { timedOut = true; stopTree(child); }, opts.timeoutMs) : null;
+    const stopTimer = opts.timeoutMs ? longTimeout(() => { timedOut = true; stopTree(child); }, opts.timeoutMs) : null;
     const onAbort = () => stopTree(child);
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     child.on('error', (e) => err.push(opts.binary ? Buffer.from(String(e.message)) : String(e.message)));
     child.on('close', (code, signal) => {
-      if (timer) clearTimeout(timer);
+      stopTimer?.();
       opts.signal?.removeEventListener('abort', onAbort);
       resolve({ code: code ?? -1, signal, timedOut, ...(timedOut ? { timeoutMs: opts.timeoutMs } : {}), ...(dropped ? { droppedBytes: dropped } : {}), stdout: opts.binary ? Buffer.concat(out) : out.join(''), stderr: opts.binary ? Buffer.concat(err) : err.join('') });
     });

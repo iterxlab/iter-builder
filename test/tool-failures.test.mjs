@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 ./fake-platform 的离线假平台，src/api.mjs 的 build / simulate 门面，core/tool-output、core/fsx、core/proc、store/extract、sim/engines 的 qemu / renode；模拟器用 node 脚本顶替。
+ * [INPUT]: 依赖 ./fake-platform 的离线假平台，src/api.mjs 的 build / simulate 门面，core/tool-output、core/fsx、core/proc、store/extract、sim/engines 的 qemu / renode，device/monitor；模拟器用 node 脚本顶替。
  * [OUTPUT]: 外部工具失败的表述回归：编译输出再长首条根因也在消息与 details 里、完整输出落盘；没有时限误杀；活着的持有者一直等并说明在等谁；
- *           模拟器中途崩溃不算成功；解包时放不下的链接直接报错。
+ *           模拟器中途崩溃不算成功；超过 24.8 天的时长不会立刻到点；解包时放不下的链接直接报错。
  * [POS]: test 的失败表述测试；不联网、不需要真工具链。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -13,8 +13,9 @@ import test from 'node:test';
 import zlib from 'node:zlib';
 import * as api from '../src/api.mjs';
 import { commandError, runCommand } from '../src/build/recipe.mjs';
+import { createContext } from '../src/context.mjs';
 import { withLock } from '../src/core/fsx.mjs';
-import { run } from '../src/core/proc.mjs';
+import { longTimeout, run } from '../src/core/proc.mjs';
 import { extractArchive } from '../src/store/extract.mjs';
 import { FQBN, fakeContext } from './fake-platform.mjs';
 
@@ -121,6 +122,51 @@ test('QEMU leaving on its own reports the time it really ran; a full run reports
   assert.ok(early.simulatedMs < 20_000);
   const full = await headlessQemu(t, 'process.stdout.write("run\\n"); setInterval(() => {}, 1000);', 400);
   assert.deepEqual(full, { serial: 'run\n', simulatedMs: 400 });
+});
+
+/* ---------------- 计时：setTimeout 装不下的时长（> 2^31-1 ms，约 24.8 天）会立刻触发 ---------------- */
+const DAYS_30 = 30 * 24 * 60 * 60_000;
+
+test('a time limit longer than one timer can hold does not fire at once', async () => {
+  const r = await run(process.execPath, ['-e', 'setTimeout(() => process.stdout.write("done"), 200)'], { timeoutMs: DAYS_30 });
+  assert.deepEqual([r.timedOut, r.code, r.stdout], [false, 0, 'done']);
+});
+
+test('a headless QEMU run longer than one timer can hold keeps running', { skip: !POSIX }, async (t) => {
+  const r = await headlessQemu(t, 'process.stdout.write("rst\\n"); setTimeout(() => process.exit(0), 200);', DAYS_30);
+  assert.deepEqual([r.serial, r.stoppedBy], ['rst\n', 'engine-exit']);
+});
+
+test('a serial monitor asked to listen longer than one timer can hold stays open', { skip: !POSIX }, async (t) => {
+  const root = await temp(t, 'monitor');
+  const { openMonitor } = await import('../src/device/monitor.mjs');
+  const ctx = await createContext({ env: { ITERB_HOME: path.join(root, 'home'), ITERB_REUSE_ARDUINO: '0' }, quiet: true });
+  /* 顶替官方 serial-monitor：应答协议，连上本机 TCP 后 200 ms 送一行 */
+  await fakeExe(path.join(root, 'home', 'packages', 'builtin', 'tools', 'serial-monitor', '0.15.0', 'serial-monitor'), `
+    const net = require('node:net');
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      const [cmd, address] = line.split(' ');
+      if (cmd === 'QUIT') process.exit(0);
+      if (cmd === 'OPEN') { const [host, port] = address.split(':'); const s = net.connect(Number(port), host, () => setTimeout(() => s.write('hello\\n'), 200)); }
+      console.log(JSON.stringify({ eventType: cmd.toLowerCase(), message: 'OK' }));
+    });`);
+  const r = await openMonitor(ctx, { port: '/dev/ttyFAKE', timeout: '43200m', until: 'hello' });
+  assert.deepEqual([r.reason, r.output], ['matched', 'hello\n']);
+});
+
+test('longTimeout fires once after the whole time and can be cancelled in any segment', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fired = [];
+  longTimeout(() => fired.push('full'), DAYS_30);
+  const cancel = longTimeout(() => fired.push('cancelled'), DAYS_30);
+  t.mock.timers.tick(2 ** 31 - 1);
+  cancel();
+  t.mock.timers.tick(DAYS_30 - 2 ** 31);
+  assert.deepEqual(fired, [], 'one millisecond early');
+  t.mock.timers.tick(1);
+  assert.deepEqual(fired, ['full']);
+  t.mock.timers.tick(DAYS_30);
+  assert.deepEqual(fired, ['full']);
 });
 
 /* ---------------- 解包：放不下的链接 ---------------- */

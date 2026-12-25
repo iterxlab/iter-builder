@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ./pluggable 的 ensureBuiltinTool/PluggableClient，node:net。
+ * [INPUT]: 依赖 ./pluggable 的 ensureBuiltinTool/PluggableClient，core/proc 的 longTimeout，node:net。
  * [OUTPUT]: 对外提供 openMonitor(ctx, {port, baud, timeout, until, signal, onData, input}) → {port, baud, output, matched, reason}、parseDuration。
  * [POS]: device 的串口监视层；官方 serial-monitor 经本机 TCP 回传数据，支持有界读取（--until 正则 / --timeout），
  *        数据经 onData 实时交给调用方、input（可读流）转发到端口，结束时返回完整输出；
@@ -8,6 +8,7 @@
  */
 import net from 'node:net';
 import { fail, EXIT } from '../core/errors.mjs';
+import { longTimeout } from '../core/proc.mjs';
 import { ensureBuiltinTool, PluggableClient } from './pluggable.mjs';
 
 /** "10s" / "500ms" / "2m" / 纯数字（秒）→ 毫秒。 */
@@ -43,14 +44,14 @@ export async function openMonitor(ctx, { port, baud = 115200, timeout, until, si
     ctx.log.step(`monitor ${port} @ ${baud}${limitMs ? ` for ${limitMs} ms` : ' until stopped'}`);
     await new Promise((resolve) => {
       const done = (why) => { reason = why; resolve(); };
-      const timer = limitMs ? setTimeout(() => done('timeout'), limitMs) : null;
+      const stopTimer = limitMs ? longTimeout(() => done('timeout'), limitMs) : null;
       sock.setEncoding('utf8').on('data', (s) => {
         output += s;
         onData?.(s);
-        if (re?.test(output)) { clearTimeout(timer); done('matched'); }
+        if (re?.test(output)) { stopTimer?.(); done('matched'); }
       });
-      sock.on('close', () => { clearTimeout(timer); done('closed'); });
-      const onAbort = () => { clearTimeout(timer); done(signal.reason === 'interrupt' ? 'interrupted' : 'stopped'); };
+      sock.on('close', () => { stopTimer?.(); done('closed'); });
+      const onAbort = () => { stopTimer?.(); done(signal.reason === 'interrupt' ? 'interrupted' : 'stopped'); };
       if (signal?.aborted) onAbort(); else signal?.addEventListener('abort', onAbort, { once: true });
       input?.on('data', forward);
     });
