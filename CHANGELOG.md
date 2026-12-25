@@ -22,6 +22,7 @@
 - **Feature: Benewake TF-Luna in I2C mode** (`tf-luna`; Product Manual A05). Continuous ranging at the documented 500/n Hz rates, one-shot trigger mode, enable, address change, save / reboot / factory restore, and the dummy distance on a weak signal. Power-saving modes, distance limits and registers without published values count as `unmodeled`. HOST_CONTRACT §12.
 - **Feature: PixArt PMW3901 optical flow sensor** (`pmw3901`). Register reads of the identity, motion, delta and surface-quality registers, reset, shutdown, and the active-low MOTION and NRESET pins. The motion burst (0x16) is not supported: no public PMW3901 data sheet gives its byte order, so a burst read counts as `unmodeled` and returns zeros. HOST_CONTRACT §12.
 - **Feature: Hynitron CST816D / CST816S touch controllers** (`cst816d`). Gesture, finger count, coordinates, the interrupt pulse width and the IrqCtl sources follow the published register declaration; reset and the 100 ms initialization follow the CST816D data sheet V1.3. The CST816T has no public data sheet and is not listed. HOST_CONTRACT §12.
+- **Feature: `ydlidar` adds the GS2 solid-state lidar** (development manual V1.6.1). It answers the address, scan, stop, baud-rate, edge-mode and restart commands and streams 160-point frames. K, B, Bias, version and serial number differ per unit: give them in `compensation` and `identity`, otherwise those requests count as `unmodeled`. `distance` now defaults by model (150 mm for GS2, 1000 mm for the others). HOST_CONTRACT §12.
 
 ## 0.3.0 (2026-12-10)
 

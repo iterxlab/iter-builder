@@ -71,7 +71,8 @@ function normalizeDevice(raw, seen) {
     for (let i = 0; i < paramEntries.length; i++) {
       const [key, spec] = paramEntries[i];
       const range = rangeFor(spec, params);
-      if (range && outside(params[key], range)) throw invalid(`device "${id}": parameter "${key}" = ${JSON.stringify(params[key])} is outside ${range.min}..${range.max} for the configured device`);
+      /* null = 按型号取值（orModel），由设备自己给出量程内的值 */
+      if (range && params[key] !== null && outside(params[key], range)) throw invalid(`device "${id}": parameter "${key}" = ${JSON.stringify(params[key])} is outside ${range.min}..${range.max} for the configured device`);
     }
   }
   const conflict = def.checkParams?.(params);
