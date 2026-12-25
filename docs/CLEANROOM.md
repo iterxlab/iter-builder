@@ -113,6 +113,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 - `input/pmw3901.mjs`：PixArt《PMW3901MB Product Datasheet》V1.00（2017-03-20，Table 9、Table 10）与 V1.40（2019-01-28，p.2、p.4、p.5）；公开版删去的串口格式与寄存器说明取自同门《PAW3335DB-TZDU Product Datasheet》V1.11（pp.23、25、26、33、40）。
 - `input/cst816.mjs`：海栎创《CST816S register declaration》（5 页，无版本号）、《CST816D Data Sheet》V1.3（pp.4–7）、《CST816S Datasheet》V1.4。芯片编号值 0xB6 没有手册依据，标“未核实”。
 - `uart/ydlidar-gs2.mjs`：EAI《YDLIDAR GS2 开发手册》V1.6.1（2022-06-17，印刷页 3–10、15、16）与《YDLIDAR GS2 Data Sheet》V1.6（p.4、p.6）。
+- `uart/serial-servo-board.mjs`：RTrobot《Servo Motor Controller Instructions for use》Ver 3.15（p.2、p.4、p.22）。
 
 ## git 历史
 

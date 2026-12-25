@@ -23,6 +23,7 @@
 - **Feature: PixArt PMW3901 optical flow sensor** (`pmw3901`). Register reads of the identity, motion, delta and surface-quality registers, reset, shutdown, and the active-low MOTION and NRESET pins. The motion burst (0x16) is not supported: no public PMW3901 data sheet gives its byte order, so a burst read counts as `unmodeled` and returns zeros. HOST_CONTRACT §12.
 - **Feature: Hynitron CST816D / CST816S touch controllers** (`cst816d`). Gesture, finger count, coordinates, the interrupt pulse width and the IrqCtl sources follow the published register declaration; reset and the 100 ms initialization follow the CST816D data sheet V1.3. The CST816T has no public data sheet and is not listed. HOST_CONTRACT §12.
 - **Feature: `ydlidar` adds the GS2 solid-state lidar** (development manual V1.6.1). It answers the address, scan, stop, baud-rate, edge-mode and restart commands and streams 160-point frames. K, B, Bias, version and serial number differ per unit: give them in `compensation` and `identity`, otherwise those requests count as `unmodeled`. `distance` now defaults by model (150 mm for GS2, 1000 mm for the others). HOST_CONTRACT §12.
+- **Feature: `serial-servo-board`**, an ASCII serial controller for up to 32 PWM servos (RTrobot Servo Motor Controller, manual Ver 3.15). `#1P1500T1000D800\r\n` moves channels at constant speed, `out1`..`out32` carry real pulses, and `OK` is sent when the move has finished. Action groups stored in the board's flash count as `unmodeled`. HOST_CONTRACT §12.
 
 ## 0.3.0 (2026-12-10)
 
