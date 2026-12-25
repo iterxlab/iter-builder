@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 node:net、node:child_process，../../world/port 的 McuPort，../renode 的 ensureRenode/renodePath，core/proc 的 killTree，./stm32 的系列数据，../../simtime 的 NO_SIMTIME（运行中按同步行协议的虚拟时间报告仿真时刻）。
+ * [INPUT]: 依赖 node:net、node:child_process，../../world/port 的 McuPort，../renode 的 ensureRenode/renodePath，core/proc 的 killTree，./stm32 的系列数据，../../simtime 的 STALL_MS、stallError、NO_SIMTIME（运行中按同步行协议的虚拟时间报告仿真时刻）。
  * [OUTPUT]: 对外提供 stm32Caps(series)（端口能力）、runStm32（读时钟再运行，sim 入口用它）、probeClocks（先跑一小段读出固件配置的时钟）、runRenodePort（可接电路的运行）、createPort（会话的 McuPort，引脚按系列表解析；离线测试用）、i2cSession、spiSession。
  * [POS]: sim/engines/renode 的会话层；启动 Renode，配置连接主机的 I2C/SPI 总线，收发行协议并实现 McuPort 的 hw。时间完全跟 Renode 的虚拟时钟走，定时器由桥在虚拟时间上触发，主机快慢不影响结果。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -15,15 +15,13 @@ import { fail, EXIT } from '../../../core/errors.mjs';
 import { killTree } from '../../../core/proc.mjs';
 import { McuPort } from '../../world/port.mjs';
 import { ensureRenode, renodePath, SCRIPT_ERROR } from '../renode.mjs';
-import { NO_SIMTIME } from '../../simtime.mjs';
+import { NO_SIMTIME, STALL_MS, stallError } from '../../simtime.mjs';
 import { busIndex, clocksFromRegisters, renderPlatform } from './stm32.mjs';
 
 const BRIDGE_SOURCE = fileURLToPath(new URL('./bridge/IterbBridge.cs', import.meta.url));
 const TICK_US = 5000;
 const CLOCK_PROBE_US = 80_000;
 const CONNECT_TIMEOUT_MS = 60_000;
-/* 定时心跳每 TICK_US 虚拟时间来一次；这么久一条消息都没有，说明 Renode 卡住了 */
-const STALL_MS = 120_000;
 const at = renodePath;
 
 /* 引脚名 ↔ 端口号与位号 */
@@ -459,7 +457,8 @@ async function driveRenode({ exe, renodeDir, series, clocks, elf, durationMs, on
   const idle = setInterval(() => { if (!port.powered) { port.idleTo(port.nextDueUs()); port.fireDue(); } }, 1);
   /* GDB 停在断点时虚拟时间本来就不走 */
   const watchdog = gdb ? null : setInterval(() => {
-    if (state.renode && performance.now() - state.lastLine > STALL_MS) settle({ error: fail('SIM_TIMEOUT', `Renode made no progress for ${STALL_MS / 1000} s`, { exit: EXIT.ENV, details: { log: state.renode.log() } }) });
+    /* 定时心跳每 TICK_US 虚拟时间来一次；这么久一条消息都没有，说明 Renode 卡住了 */
+    if (state.renode && performance.now() - state.lastLine > STALL_MS) settle({ error: stallError('Renode', { log: state.renode.log() }) });
   }, 5000);
   try {
     const end = await finished;

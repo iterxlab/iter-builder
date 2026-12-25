@@ -166,7 +166,7 @@ const ctx = await createContext({
   `done = cached + shared + probed` = 结论已定的源文件数；`cached` = 结论全部来自发现缓存（没起进程），`shared` = 有一步等了并行构建的同一预处理，`probed` = 有一步由本构建自己预处理或编译；
   `compiled` = 发现期间已经真编译好的库源文件数（推测并行，可能先于 `done` 增长）；`current` = 正在等结论的源文件名（不带路径）。与 `units` 共用 500 ms 节流窗口；发现成功结束时必有一个最终计数（`done = total`），发现失败或取消时没有。
   不认识 `discovery` 类型的旧宿主照本节开头的约定忽略即可；计算“距上次进度 N 秒”时应把它也算作进度事件。
-- `simtime`：运行中约每秒（墙钟）一个，结束时再发一个最终值。`virtualMs` = 当前仿真时刻；`targetMs` = 要求的时长（`--gdb` 等无限时长为 `null`）；
+- `simtime`：固件开跑时先发一个（`speed: null`），运行中约每秒（墙钟）一个，结束时再发一个最终值。`virtualMs` = 当前仿真时刻；`targetMs` = 要求的时长（`--gdb` 等无限时长为 `null`）；
   `speed` = 上一间隔内仿真时间 / 墙钟时间（> 1 比实时快；间隔为 0 时 `null`）。`clock: 'wall'` 是 QEMU（经典 ESP32）：仿真时间就是运行的墙钟，`speed` ≈ 1。
   avr8js、rp2040js（含 `--gdb`，停在断点时 `speed` 为 0）、esp-emu（有无电路都发）、QEMU（有无电路都发）、Renode 的 STM32 桥接路线发；
   无电路的 Renode 板（SAMD21、UNO R4 WiFi、Due、Wio Terminal）是一次 Renode 子进程跑完，运行中读不到仿真时刻，不发 `simtime`。
@@ -176,7 +176,8 @@ const ctx = await createContext({
 `build` / `upload` / `monitor` / `simulate` / `dev` / `debug` 都接受 `signal`。
 
 - `controller.abort('user-stop')`：字符串 reason 原样写进仿真结果的 `stoppedBy`；非字符串 reason 记为 `'stopped'`。
-- `simulate` 的 `stoppedBy` 其余取值：`'duration'`（跑满时长）、`'until'`（串口命中 `until`）、`'wall-limit'`（无电路的 esp-emu 撞上防挂死的墙钟上限，`simulatedMs` 是实际跑到的仿真时间，没跑满）、`'engine-exit'`（不接电路的 QEMU 自己正常退出，通常是固件重启而 QEMU 带 `-no-reboot`；`simulatedMs` 是实际跑到的时长。0.3.1 起，之前报成跑满的 `'duration'`）、`'fault'`（esp-emu 模拟器停机，结果带 `fault`，§18.3）。CLI 的 Ctrl+C 是 `'interrupt'`。
+- `simulate` 的 `stoppedBy` 其余取值：`'duration'`（跑满时长）、`'until'`（串口命中 `until`）、`'engine-exit'`（不接电路的 QEMU 自己正常退出，通常是固件重启而 QEMU 带 `-no-reboot`；`simulatedMs` 是实际跑到的时长。0.3.1 起，之前报成跑满的 `'duration'`）、`'fault'`（esp-emu 模拟器停机，结果带 `fault`，§18.3）。CLI 的 Ctrl+C 是 `'interrupt'`。
+- 时长没有墙钟上限：esp-emu 与 ESP8266 无电路运行、Renode 会话都只在 120 秒（墙钟）毫无进展时判为卡死，抛 `SIM_TIMEOUT`（无电路的两种引擎 `details` 带 `serial` 与 `simulatedMs`）。0.3.1 起；之前无电路的 ESP 超过“30 秒加 30 倍时长”就停，记 `stoppedBy: 'wall-limit'`。
 - `'deep-sleep-unmodelled-wake'`：ESP32 族固件进深睡时配了无法建模的唤醒源（ULP / LP 核），醒来的时刻不可知，运行停在入睡那一刻（§18.1），`stoppedAtUs` 是那一刻。
 - `'light-sleep-unsupported'`：ESP32 族固件调用 `esp_light_sleep_start()`，而这次浅睡在这块芯片 / 这组唤醒源上不能如实仿真（`sleep.lightSleeps[i].unsupported.gap`，§18.5），运行停在入睡那一刻。
 - 取消后结果照常返回（断言照常评估，没走到的时刻是 `CHECK_NOT_REACHED`，见 §6），不是抛错。

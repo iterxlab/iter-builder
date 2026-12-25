@@ -710,7 +710,7 @@ async function simulateHeld(ctx, req, hold) {
   const clockProfile = resolveClockProfile({ engine, mcu, fqbn: req.artifact?.requestedFqbn ?? req.fqbn ?? r.fqbn, clockProfile: req.clockProfile });
   let out; let stoppedBy;
   try { out = await runEngine(engine, { ctx, r, board, project, mcu, chip, renode, durationMs, aliases, onSerial: s.onSerial, signal: s.signal, gdb: req.gdb, attach: binder.attach, realtime: req.realtime, eeprom: req.eeprom, flashImage, cpu: req.cpu, seed, clockProfile }); } finally { stoppedBy = s.end(); }
-  /* 引擎自己提前停下（墙钟上限、事件上限）时以引擎的原因为准，会话层的默认 'duration' 不覆盖它 */
+  /* 引擎自己提前停下（模拟器停机、事件上限）时以引擎的原因为准，会话层的默认 'duration' 不覆盖它 */
   if (stoppedBy === 'duration') stoppedBy = out.stoppedBy ?? binder.world?.port.stopped?.stoppedBy ?? stoppedBy;
   const { startup, ...ran } = out;
   return verdict({

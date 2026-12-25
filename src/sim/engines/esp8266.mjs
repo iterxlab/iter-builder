@@ -10,7 +10,7 @@ import fs from 'node:fs/promises';
 import { EXIT, fail } from '../../core/errors.mjs';
 import { createEsp8266Port, esp8266Caps, nonosResetToIdfCode } from '../esp8266/port.mjs';
 import { createEsp8266WifiBridge } from '../esp8266/wifi-bridge.mjs';
-import { NO_SIMTIME } from '../simtime.mjs';
+import { NO_SIMTIME, stallError, stallWatch } from '../simtime.mjs';
 import { PHASE, runPort } from '../world/port.mjs';
 import createEsp8266Wasm from './esp8266/wasm/esp8266_emu_wasm.mjs';
 
@@ -665,7 +665,7 @@ export async function runEsp8266({
     const nowMs = () => ranTicks / (TICKS_PER_US * 1000);
     stopClock = simtime(nowMs);
     const wallStart = performance.now();
-    const wallCapMs = 30_000 + durationMs * 30;
+    const stalled = stallWatch(wallStart);
     let yieldedAt = wallStart;
     let iter = 0;
 
@@ -673,7 +673,7 @@ export async function runEsp8266({
       if ((iter++ & 7) === 0) {
         const nowWall = performance.now();
         if (nowWall - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
-        if (nowWall - wallStart >= wallCapMs) { stoppedBy = 'wall-limit'; break; }
+        if (stalled(nowMs(), nowWall)) throw stallError('The ESP8266 emulator', { serial, simulatedMs: Math.round(nowMs()) });
       }
       const before = readU64Ticks(mod._emu_tick_hi(), mod._emu_tick_lo());
       const stepTicks = Math.min(HEADLESS_BATCH_US * TICKS_PER_US, endTicks - ranTicks);

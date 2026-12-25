@@ -168,23 +168,24 @@ test('simtime: periodic virtual time with the speed over the last interval, a fi
   let virtual = 0;
   const start = simClock({ simtime: (e) => sent.push(e) }, { targetMs: 5000, clock: 'virtual', now: clock.now, timers: clock.timers });
   const stop = start(() => virtual);
+  assert.deepEqual(sent, [{ clock: 'virtual', virtualMs: 0, targetMs: 5000, speed: null }], 'the start is reported before the first step, so a host sees a run that hangs in it');
   virtual = 500; clock.advance(1000);
   virtual = 2500; clock.advance(2000);
-  assert.deepEqual(sent, [
+  assert.deepEqual(sent.slice(1), [
     { clock: 'virtual', virtualMs: 500, targetMs: 5000, speed: 0.5 },
     { clock: 'virtual', virtualMs: 2500, targetMs: 5000, speed: 2 },
   ]);
   virtual = 2600; clock.advance(2250);
   stop(); stop();
   assert.deepEqual(sent.at(-1), { clock: 'virtual', virtualMs: 2600, targetMs: 5000, speed: 0.4 });
-  assert.equal(sent.length, 3, 'stop sends one final value, once');
+  assert.equal(sent.length, 4, 'stop sends one final value, once');
   clock.advance(10_000);
-  assert.equal(sent.length, 3, 'nothing after stop');
+  assert.equal(sent.length, 4, 'nothing after stop');
 
   const wall = [];
   const stopWall = simClock({ simtime: (e) => wall.push(e) }, { targetMs: Infinity, clock: 'wall', now: clock.now, timers: clock.timers })(() => 0);
   stopWall();
-  assert.deepEqual(wall, [{ clock: 'wall', virtualMs: 0, targetMs: null, speed: null }]);
+  assert.deepEqual(wall, Array(2).fill({ clock: 'wall', virtualMs: 0, targetMs: null, speed: null }));
 });
 
 test('simtime from a real avr8js run: reported while running and once at the end', async (t) => {

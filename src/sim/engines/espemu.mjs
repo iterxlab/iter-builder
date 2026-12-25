@@ -35,7 +35,7 @@ import { createEspCosim } from '../esp/cosim.mjs';
 import { CAP_DIRECT_GPIO_INPUT, CAP_FAST_CLOCK_80MHZ, createEspPort } from '../esp/port.mjs';
 import { DeepSleep, ESPEMU_NATIVE_LIGHT_WAKE, ESPEMU_NATIVE_WAKE, LIGHT_SLEEP_GAP } from '../esp/sleep.mjs';
 import { PHASE, runPort } from '../world/port.mjs';
-import { NO_SIMTIME } from '../simtime.mjs';
+import { NO_SIMTIME, stallError, stallWatch } from '../simtime.mjs';
 
 const RELEASE = {
   version: '1.6.0',
@@ -535,7 +535,7 @@ export async function runEspEmuPort({ ctx, chip, flashImage, elfFile, durationMs
 
 /* 无头运行：没有电路定时器限制批大小，每批 run_until 最多 HEADLESS_BATCH 周期、不越过时长终点；时间按 cycles() 增量与动态频率（cycles_per_us() / emulated_us()）推进，
  * restart() 时保留虚拟时钟基准。模拟器停机时运行在那一刻结束：stoppedBy 'fault'，fault 是 fault_report() 的事实（若带 elfFile 则按 ELF 函数表补齐回溯函数名）。
- * 墙钟上限只防挂死；真撞上了如实报 stoppedBy 'wall-limit'，不冒充跑满了时长。
+ * 没有墙钟上限：虚拟时间在走就一直跑到时长；STALL_MS 没走才是卡死（例如反复请求重启而周期不动），以 SIM_TIMEOUT 失败并带已收到的串口。
  * 循环每 YIELD_MS 让出一次事件循环：不让出时整个运行期间定时器（simtime 进度）与 signal 的 abort 都送不进来 */
 export async function runEspEmu({ ctx, chip, flashImage, elfFile, durationMs, onSerial, signal, cpu, simtime = NO_SIMTIME }) {
   const [{ makeEmulator }, trace] = await Promise.all([
@@ -550,7 +550,7 @@ export async function runEspEmu({ ctx, chip, flashImage, elfFile, durationMs, on
     let serial = ''; const pins = []; const prev = [0, 0]; let stoppedBy; let fault = null;
     const nowMs = () => clock.clockUs / 1000;
     const wallStart = performance.now();
-    const wallCapMs = 30_000 + durationMs * 30;
+    const stalled = stallWatch(wallStart);
     stopClock = simtime(nowMs);
     let yieldedAt = wallStart;
     let clockCheck = 0;
@@ -558,7 +558,7 @@ export async function runEspEmu({ ctx, chip, flashImage, elfFile, durationMs, on
       if ((clockCheck++ & 15) === 0) {
         const nowWall = performance.now();
         if (nowWall - yieldedAt > YIELD_MS) { await tickOver(); yieldedAt = performance.now(); }
-        if (nowWall - wallStart >= wallCapMs) { stoppedBy = 'wall-limit'; break; }
+        if (stalled(nowMs(), nowWall)) throw stallError('esp-emu', { serial, simulatedMs: Math.round(nowMs()) });
       }
       const before = emu.cycles();
       const curPerUs = emu.cycles_per_us();
