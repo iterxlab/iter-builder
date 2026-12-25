@@ -125,6 +125,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 - `dc-motor` 的编码器输出：Pololu 25D Metal Gearmotors 数据手册 Rev 2.0（July 2026）；上拉式输出依据 Pololu 3081 商品页。
 - `switch-actuator` 的泵、电磁铁、阀、雾化片只是开关负载的名字，没有抄自任何实现；雾化片频率取自 Seeed Grove - Water Atomization v1.0 产品页。
 - `pwm-fan`：Intel《4-Wire Pulse Width Modulation (PWM) Controlled Fans Specification》Rev 1.3（September 2005）。
+- `linear-actuator`：Actuonix《Miniature Linear Motion Series · P16》数据手册（Copyright 2016）。
 
 ## git 历史
 
