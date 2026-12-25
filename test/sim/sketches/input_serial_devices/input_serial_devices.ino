@@ -1,9 +1,10 @@
 /*
- * [INPUT]: Mega 2560: I2C on D20/D21, SPI on D50-D53, Serial1 (D18/D19), Serial2 (D16/D17), Serial3 (D14/D15), encoder on D2/D3, A0/A1; Arduino core APIs only.
+ * [INPUT]: Mega 2560: I2C on D20/D21, SPI on D50-D53, Serial1 (D18/D19), Serial2 (D16/D17), Serial3 (D14/D15), SoftwareSerial TX on D11, encoder on D2/D3, A0/A1; Arduino core APIs only.
  * [OUTPUT]: One line per device with the values read from it, then "input done".
  * [POS]: Real firmware fixture for input-serial-devices.firmware.test.mjs.
  */
 #include <SPI.h>
+#include <SoftwareSerial.h>
 #include <Wire.h>
 
 static const uint8_t FLOW_CS = 53, ENC_A = 2, ENC_B = 3;
@@ -21,6 +22,8 @@ static void readEncoder() {
   }
   Serial.print("wheel "); Serial.println(steps);
 }
+
+static SoftwareSerial soft(10, 11); // RX, TX; only TX is wired
 
 static uint8_t readBlock(uint8_t address, uint8_t reg, uint8_t *data, uint8_t n) {
   Wire.beginTransmission(address);
@@ -53,6 +56,7 @@ void setup() {
   Serial1.begin(115200);
   Serial2.begin(9600);
   Serial3.begin(9600);
+  soft.begin(9600);
   Wire.begin();
   pinMode(FLOW_CS, OUTPUT);
   digitalWrite(FLOW_CS, HIGH);
@@ -82,6 +86,7 @@ void setup() {
   const uint8_t move[] = {0xff, 0xff, 0x01, 0x09, 0x03, 0x2a, 0x00, 0x08, 0x00, 0x00, 0xe8, 0x03, 0xd5};
   Serial1.write(move, sizeof move);
   printReply(Serial1, "move", 10);
+  soft.print("#2P1700T100D0\r\n");
   Serial2.print("#1P2000T100D0\r\n");
   printReply(Serial2, "board", 200);
   Serial3.write((uint8_t)0xa0);

@@ -203,14 +203,13 @@ export function createHostlink({ port, write, onConsole, window }) {
     bus.stop();
     return reply(out);
   };
-  /* 第二路串口：引脚由固件配置，-1 表示这次不变；线路就是设备接在同一对引脚上的那条 */
+  /* 第二路串口：引脚由固件配置，-1 表示这次不变；设备的线按 TX、RX 各自归属（./uart-lines） */
   const configureUart = (p) => {
     const line = uarts.get(p[0]) ?? { rx: -1, tx: -1, link: null };
     if (signed(p[1]) >= 0) line.rx = p[1];
     if (signed(p[2]) >= 0) line.tx = p[2];
     line.link = port.uartLink(gpioName(line.tx), gpioName(line.rx));
-    line.link.opened = true;
-    if (p.readUInt32LE(3)) line.link.setBaud(p.readUInt32LE(3));
+    line.link.open(p.readUInt32LE(3));
     uarts.set(p[0], line);
   };
   const askPulse = (p) => {
@@ -558,7 +557,7 @@ export function createHostlink({ port, write, onConsole, window }) {
       port.activity.clear(); port.text.reset();
       /* 固件重启（含深睡唤醒）外设复位：I2S 通道没了，时钟随之停 */
       for (const [pin, { source }] of [...port.clocks]) if (source.startsWith('i2s-')) port.clock(pin, null);
-      for (const { link } of uarts.values()) { link.reset(); link.rx.length = 0; }
+      for (const { link } of uarts.values()) link.close();
       uarts.clear();
     },
   };

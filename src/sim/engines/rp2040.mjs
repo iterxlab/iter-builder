@@ -92,12 +92,11 @@ export function spiIndex(sck, mosi) {
   return a % 4 === 3 && ((a >> 3) & 1) === index ? index : -1;
 }
 
-/* tx 不接（只发不收的外设）时按 RX 归属 */
-function uartIndex(tx, rx) {
-  const b = pinNumber(rx);
-  if (tx === undefined) return b % 4 === 1 ? UART_GROUP[b >> 2] : -1;
-  const a = pinNumber(tx);
-  return a % 4 === 0 && b % 4 === 1 && UART_GROUP[a >> 2] === UART_GROUP[b >> 2] ? UART_GROUP[a >> 2] : -1;
+/* GPIO n % 4 = 0 是 TX、1 是 RX；只接一个方向的外设按接了的那根脚归属，两根都没给不属于任何一路 */
+export function uartIndex(tx, rx) {
+  const groups = [[tx, 0], [rx, 1]].filter(([pin]) => pin !== undefined)
+    .map(([pin, role]) => (pinNumber(pin) % 4 === role ? UART_GROUP[pinNumber(pin) >> 2] : -1));
+  return groups.length && groups.every((group) => group === groups[0]) ? groups[0] : -1;
 }
 
 /** 端口能力；端口与 simCapabilities 共用这一处。 */

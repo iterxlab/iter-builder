@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 core/errors，./bus 的 SpiBus/UartLink，McuPort。
- * [OUTPUT]: 对外提供 i2cFor、spiFor(port, sck, mosi?)、uartFor：把一组引脚解析成设备可用的总线（SPI 按 SCK 归属，MOSI 可选；UART 的 tx 与 rx 是同一根脚时按单线半双工）；端口提供 watchI2cPins 时，I2C 引脚对同时按电平解码（world/i2c-pins）。
+ * [OUTPUT]: 对外提供 i2cFor、spiFor(port, sck, mosi?)、uartFor：把一组引脚解析成设备可用的总线（SPI 按 SCK 归属，MOSI 可选；UART 的 tx 与 rx 是同一根脚时按单线半双工，只给一根时只走那个方向，都不给报 SIM_CIRCUIT_INVALID）；端口提供 watchI2cPins 时，I2C 引脚对同时按电平解码（world/i2c-pins）。
  * [POS]: sim/world 的接线层；硬件外设走事务，同一组引脚上的位翻转（shiftOut、SoftwareSerial、软件 SPI）走位流解码并汇入同一条总线，设备不区分两者；
  *        位流 SPI 按外设逐个解码（自己的片选、MOSI 脚与数据手册的时钟相位），声明了 next() 的外设在 MISO 脚上逐位驱动。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -124,8 +124,9 @@ export function spiFor(port, sck, mosi) {
  * 所以停止位略短的位翻转发送器（SoftwareSerial 的 tunedDelay 取整）背靠背发的下一个字节不会丢；上一个字节仍在它自己的停止位结束时交付 */
 function softUart(port, tx, rx) {
   const link = new UartLink((us, fn) => port.after(us, fn), port);
-  port.drive(rx, 1);
-  link.feed = (byte) => { sendFrame(port, rx, byte, link.byteUs / 10); return true; };
+  /* 只收不发的接法（只接了 MCU TX → 外设 RX）：MCU 没有接收脚，不驱动任何线 */
+  if (rx !== undefined) port.drive(rx, 1);
+  link.feed = (byte) => { if (rx !== undefined) sendFrame(port, rx, byte, link.byteUs / 10); return true; };
   /* 只发不收的外设（uart-event：只接了模块 TX → MCU RX）：MCU TX 没接，没有要采样的位流 */
   if (tx === undefined) return link;
   /* sampling：正在采样一帧（起始位检测关闭）；inFlight：起始位已上线、还没交付的字节数——外设据此知道 MCU 正在发（应答时刻规则，devices/reply.mjs） */
@@ -210,6 +211,7 @@ function softHalfDuplex(port, pin) {
 }
 
 export function uartFor(port, tx, rx) {
+  if ((tx ?? rx) === undefined) throw fail('SIM_CIRCUIT_INVALID', 'a UART device needs at least one of tx and rx wired', { exit: EXIT.USAGE });
   port.softUarts ??= new Map();
   const key = `${tx}|${rx}`;
   const hardware = port.uartLink(tx, rx);

@@ -180,12 +180,7 @@ export async function createEsp8266Runtime({
     if (idx === 0) {
       emit(bytes.toString('utf8'));
     } else {
-      for (const [pins, link] of port.uartLines.entries()) {
-        if (pins.startsWith('GPIO2|')) {
-          link.opened = true;
-          link.send(bytes);
-        }
-      }
+      port.uart1Sent(bytes);
     }
   };
 

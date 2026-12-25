@@ -319,7 +319,8 @@ test('chip, protocol, baud rate, ID and position must fit together', async () =>
   for (const extra of [{ protocol: 'dynamixel-1', chip: 'xl430' }, { baud: 9600 }, { chip: 'ax-12a', initialPosition: 2048 }, { chip: 'xl430', servoId: 253 }, { chip: 'scs15', firmware: 3 }]) {
     await assert.rejects(load(extra), { code: 'SIM_CIRCUIT_INVALID' }, JSON.stringify(extra));
   }
-  await assert.rejects(uartWorld([servo({ pins: { tx: 'TX' } })]), { code: 'SIM_CIRCUIT_INVALID' });
+  await assert.rejects(uartWorld([servo({ pins: { rx: 'RX' } })]), { code: 'SIM_CIRCUIT_INVALID' });
+  assert.equal((await uartWorld([servo({ pins: { tx: 'TX' } })])).state('d').servoId, 1);
   await assert.rejects(uartWorld([servo({ pins: { signal: 'S', tx: 'TX', rx: 'RX' } })]), { code: 'SIM_CIRCUIT_INVALID' });
   assert.equal((await bus({ chip: 'scs15' })).state('d').presentPosition, 512);
 });

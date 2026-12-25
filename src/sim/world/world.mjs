@@ -257,7 +257,8 @@ function attachUart(port, pins, baud, onByte) {
   link.setBaud(baud);
   link.onByte(onByte);
   /* onByte(byte, startUs?)：startUs 是这个字节起始位上线的时刻（引擎给不出时为 undefined）。写字节的函数；setBaud 供设备在自身重启后改用新波特率（如 LD2410 的 0x00A1） */
-  const write = (bytes) => link.write(bytes);
+  /* 外设的 TX 没接到 MCU（pins.rx 不给）时，写的字节到不了任何地方 */
+  const write = pins.rx === undefined ? () => {} : (bytes) => link.write(bytes);
   write.setBaud = (rate) => link.setBaud(rate);
   /* MCU 此刻是否正在发一个外设还没收到的字节（起始位已上线） */
   write.hostSending = () => link.mcuSending();

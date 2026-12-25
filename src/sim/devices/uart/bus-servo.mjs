@@ -9,6 +9,7 @@
  *        Dynamixel 1.0：扭矩关着时写目标位置，手册没说会不会自动开扭矩，模型不动并计 unmodeled。角度限位错误位取错误表的 bit 1（目标位置一节写成 0x01，与表矛盾）。
  *        Dynamixel 2.0：扭矩关着时写的目标，在开扭矩后开始走（未核实）。
  *        不建模，用到时计 unmodeled：轮式 / 速度 / PWM / 电流 / 多圈（X 系列扩展位置模式除外）模式、位置偏移、影子 ID、看门狗、反向、备份、间接寻址、快速读取、飞特 RESET。运动中只改速度不会立即生效。
+ *        只接 tx（主控只发指令）时舵机照样动，应答没有线可走。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { EXIT, fail } from '../../../core/errors.mjs';
@@ -85,7 +86,7 @@ export const busServo = {
   observations: [...outputs, ...observe({ string: 'chip', number: 'unmodeled' })],
   create(io) {
     const single = io.has('signal');
-    if (single === io.has('tx') || single === io.has('rx')) throw fail('SIM_CIRCUIT_INVALID', 'bus-servo: wire either signal (one half-duplex wire) or both tx and rx', { exit: EXIT.USAGE });
+    if (single === io.has('tx') || (single && io.has('rx'))) throw fail('SIM_CIRCUIT_INVALID', 'bus-servo: wire either signal (one half-duplex wire) or tx, with rx when the MCU reads replies', { exit: EXIT.USAGE });
     const { voltage, temperature, firmware } = io.params;
     const model = resolve(io.params);
     const { protocol, bauds, eepromEnd, steps, rangeDeg } = model;

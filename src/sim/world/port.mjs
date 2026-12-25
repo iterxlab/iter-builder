@@ -75,7 +75,7 @@ export class McuPort {
    *   via：外设经什么到达固件（例如 'hal-shim'：Arduino HAL 被固件替身接管）；省略 = 芯片外设模型直连。
    *   capVia：按能力覆盖 via（例如 esp-emu 的 wifi 由模拟器自己的射频模型承载），引擎在建好端口后填写
    *   hw：nowUs()、input(pin, level)、digitalPin?(pin)、adcPin?(pin)、analog?(pin, volts)、boot()、halt()、idleTo(us)、step(targetUs)、retarget?(us)、
-   *       i2cIndex?(sda, scl)、spiIndex?(sck, mosi?)、uartIndex?(tx, rx)、console?(bytes)、transitionPower?(on, apply)
+   *       i2cIndex?(sda, scl)、spiIndex?(sck, mosi?)、uartIndex?(tx?, rx?)（只接一个方向时另一根是 undefined）、console?(bytes)、transitionPower?(on, apply)
    */
   constructor({ engine, caps, resolve, hw, buses = {}, via }) {
     Object.assign(this, { engine, resolve, hw, via, capVia: {}, caps: new Set(caps) });

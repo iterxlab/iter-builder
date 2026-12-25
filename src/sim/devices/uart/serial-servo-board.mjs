@@ -4,7 +4,7 @@
  * [OUTPUT]: 对外提供 serialServoBoard（serial-servo-board 设备定义）。
  * [POS]: sim/devices/uart 的多路 PWM 舵机控制板；一行 ASCII 指令，各路脉宽在 T 毫秒内匀速走到目标，out1..out32 发真实脉冲沿，可经虚拟网接 servo。
  *        activeChannels 与 pulses 只列上电后收过指令的通道；没收过指令的输出脚也按初值 1500 发脉冲。
- *        rx 必接：引擎按 TX/RX 引脚对认出固件开的是哪路串口，只给 tx 时线路认不出来，板子什么也收不到。
+ *        rx 可不接（只接主控 TX → 板子 RX）：指令照样执行，“OK”没有线可走，主控收不到。
  *        未核实：脉冲周期（手册没写，frameUs 默认 20000）、"OK" 后面有没有换行（只发两个字母）、OK 在 T 之后还是 D 之后（取 T）、上一条没走完时来的新指令是排队还是顶替（取排队，并计 unmodeled）。
  *        没做，计 unmodeled：动作组 G…F…（内容存在板上 Flash）、缺 T 或 D 的写法、超出范围的数值。手柄、MPU6500、IN1–IN6 触发与电脑软件的设置不建模。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -37,7 +37,7 @@ function parse(line) {
 }
 
 export const serialServoBoard = {
-  type: 'serial-servo-board', needs: ['uart'], pins: ['tx', 'rx'], optionalPins: OUTPUT_PINS, actions: [],
+  type: 'serial-servo-board', needs: ['uart'], pins: ['tx'], optionalPins: ['rx', ...OUTPUT_PINS], actions: [],
   params: {
     baud: { ...int(4800, 115200, 9600), check: (v) => BAUDS.includes(v), hint: BAUDS.join(' | ') },
     zeroBased: { ...flag(false), check: (v) => v === false, hint: 'false; the manual numbers the channels 1..32' },

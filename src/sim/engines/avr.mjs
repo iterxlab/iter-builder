@@ -209,6 +209,10 @@ function bootMachine({ avr, flash, profile, fCpu, port, onCdc, eeprom }) {
   return { cpu, inputs, adc, usb };
 }
 
+/* 只接一个方向的外设按接了的那根脚归属；两根都没给不属于任何一路 */
+export const uartIndex = (usart, tx, rx) => ((tx ?? rx) === undefined ? -1
+  : usart.findIndex((u) => (tx === undefined || u.tx === tx) && (rx === undefined || u.rx === rx)));
+
 /** 端口能力：芯片档案里有哪些外设就声明哪些；端口与 simCapabilities 共用这一处。 */
 export function avrCaps(profile) {
   const { twi, spi, adc } = profile.buses;
@@ -244,7 +248,7 @@ function createAvrPort({ avr, flash, profile, fCpu, onCdc, eeprom, aliases, star
     idleTo: (us) => { idleUs = Math.max(idleUs, us); },
     i2cIndex: (sda, scl) => (twi?.sda === sda && twi?.scl === scl ? 0 : -1),
     spiIndex: (sck, mosi) => (spi?.sck === sck && (mosi === undefined || spi.mosi === mosi) ? 0 : -1),
-    uartIndex: (tx, rx) => usart.findIndex((u) => u.rx === rx && (tx === undefined || u.tx === tx)),
+    uartIndex: (tx, rx) => uartIndex(usart, tx, rx),
     /* 固件的 Serial 走 USB 的芯片（32U4），控制台输入进 CDC 端点；其余进第一路 USART */
     console: (bytes) => { if (m?.usb) m.usb.write(bytes); else if (usart[0]) port.uart[0].write(bytes); },
     step(targetUs) {

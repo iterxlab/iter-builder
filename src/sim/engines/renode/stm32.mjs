@@ -197,9 +197,11 @@ export function renderPlatform(stockText, series, clocks) {
 }
 
 /** 这组引脚属于第几个外设实例；优先匹配主引脚（第 0 项，如 F103 PC10/PC11 优先归 usart4、PB3/PB5 优先归 spi3），其次匹配重映射；不在复用表里返回 -1。 */
-/* a 不接（只用一个方向的 UART / 无 MOSI 的 SPI 外设）时只按 b 归属 */
+/* 有一根不接（只用一个方向的 UART / 无 MOSI 的 SPI 外设）时只按另一根归属；两根都没给不属于任何一个 */
 export function busIndex(table, a, keyA, b, keyB) {
-  const primary = table.findIndex((bus) => (a === undefined || bus[keyA][0] === a) && bus[keyB][0] === b);
+  const wired = [[a, keyA], [b, keyB]].filter(([pin]) => pin !== undefined);
+  if (!wired.length) return -1;
+  const primary = table.findIndex((bus) => wired.every(([pin, key]) => bus[key][0] === pin));
   if (primary >= 0) return primary;
-  return table.findIndex((bus) => (a === undefined || bus[keyA].includes(a)) && bus[keyB].includes(b));
+  return table.findIndex((bus) => wired.every(([pin, key]) => bus[key].includes(pin)));
 }

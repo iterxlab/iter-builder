@@ -117,7 +117,10 @@ export function createEsp8266Port({ aliases = new Map(), variant = '', seed, hw 
     link.feed = (byte) => { link.rx.push(byte); return true; };
     return link;
   }, uartLines);
-  port.uartLines = uartLines;
+  /* 固件从 UART1 发出的字节：TX 固定在 GPIO2，接在这根脚上的线都听得到 */
+  port.uart1Sent = (bytes) => {
+    for (const [pins, link] of uartLines) if (pins.split('|')[0] === 'GPIO2') { link.opened = true; link.send(bytes); }
+  };
 
   port.boot = new BootFacts({ nowUs: () => port.nowUs(), emit: (kind, data) => port.lifecycle(kind, data) });
   port.onBoot(() => port.boot.start());
