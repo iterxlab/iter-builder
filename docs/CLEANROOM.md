@@ -108,6 +108,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 
 - `input/rcwl9610.mjs`：无锡日晨物联《RCWL-9610》资料 V3.0（p.4、p.6、p.7）。HC-SR04+ 模块用这颗芯片是按供电范围与四种模式推得，没有原理图可核。
 - `input/quadrature-encoder.mjs`：Avago《AEDR-8300 Series Encoders》AV02-0088EN（p.2–p.5）。
+- `input/ir-tracker.mjs`：供应商对“八路模拟循迹模块（IR 红外功能关闭输入）”的公开商品资料（引脚表与“IR引脚为关闭红外功能，低电平有效”一句）；没有原理图与数据手册。
 
 ## git 历史
 
