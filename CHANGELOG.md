@@ -32,6 +32,7 @@
 - **Feature: `switch-actuator` adds the kinds `pump`, `solenoid`, `valve` and `atomizer`.** They are on/off loads like the existing kinds. An atomizer disc driven directly at ultrasonic frequency is reported as `unmodeled` instead of being passed off as a switch; `state.unmodeled` is new. HOST_CONTRACT §12.
 - **Feature: new device `pwm-fan`**, a 4-wire PWM fan with a tachometer output, after the Intel 4-Wire PWM Controlled Fans Specification Rev 1.3: full speed without a control signal, two open-drain pulses per revolution, and a report when the PWM frequency is outside 21–28 kHz. HOST_CONTRACT §12.
 - **Feature: new device `linear-actuator`**, a lead-screw DC actuator with end-of-stroke switches and an optional position potentiometer, after the Actuonix P16 datasheet. It holds its position without drive or power. HOST_CONTRACT §12.
+- **Feature: new device `pwm-esc`**, a brushless ESC on 1000–2000 µs servo pulses, after the BLHeli_S manual Rev 16.x: it arms on zero throttle, runs one-way or bidirectional, and reports throttle calibration and the Oneshot / Multishot / DShot protocols as not modeled. HOST_CONTRACT §12.
 
 ## 0.3.0 (2026-12-10)
 
