@@ -134,7 +134,8 @@ test('Windows: a non-ASCII ITERB_HOME with spaces runs through one stable ASCII 
   const ctx = await createContext({ env: w.env, quiet: true });
   const alias = ctx.env.ITERB_HOME;
   assert.ok(isAscii(alias), alias);
-  assert.equal(path.dirname(path.dirname(alias)), w.temp, 'first candidate root is the current user TEMP');
+  /* 候选根按合同取 TEMP 的长路径；测试的 TEMP 可能是 8.3 短名写法（C:\Users\RUNNER~1），期望值同样取真实路径 */
+  assert.equal(path.dirname(path.dirname(alias)), await fs.realpath(w.temp), 'first candidate root is the current user TEMP');
   assert.match(path.basename(path.dirname(alias)), /^ix-fw-[0-9a-f]{16}$/);
   assert.equal(path.basename(alias), ALIAS_NAME);
   assert.equal(ctx.hostPaths.logical, w.home);
