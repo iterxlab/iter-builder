@@ -2,7 +2,7 @@
  * [INPUT]: 无依赖。依据：飞特《Serial Bus Smart Control servo Communication Protocol Manual》V1.01（2019-02-19）p.2 报文与校验（Dynamixel 1.0 同形）；
  *          ROBOTIS e-Manual《DYNAMIXEL Protocol 1.0》《DYNAMIXEL Protocol 2.0》（网页，没有页码，2026-12-25 读取）：Instruction / Status Packet、Byte Stuffing、Byte to Byte Time 1.5 ms。
  *          CRC-16 的多项式 0x8005、初值 0 由 2.0 页面上打印的报文逐条核对得出（test/sim/bus-servo.test.mjs）。
- * [OUTPUT]: 对外提供 packet1、packet2：{receiver(emit) → feed(byte, gapUs)，status(id, error, data) → 字节, broadcast}；emit({id, instruction, params, valid})。
+ * [OUTPUT]: 对外提供 packet1、packet2：{receiver(emit) → feed(byte, gapUs)，status(id, error, data) → 字节}；emit({id, instruction, params, valid})。
  * [POS]: sim/devices/uart/bus-servo 的报文层，只管字节与校验，不懂寄存器。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */

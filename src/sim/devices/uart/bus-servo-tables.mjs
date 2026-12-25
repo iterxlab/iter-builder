@@ -4,7 +4,7 @@
  *          飞特产品规格书：STS3215 A/0（2020-04-10）p.3 空载 52 RPM@7.4 V、p.4 360°/4096；STS3032 A/0（2020-06-08）p.3 111 RPM@6 V、p.4 360°/4096；ST-3215-C046 A/0 p.5 106 RPM、p.7 360°/4096；
  *          SCS0009 A/0 p.3 100 RPM@6 V、p.4 300°/1024；SCS15 V1.0 p.1 0.16 s/60°@6 V、p.2 180°/1024；SCS215 V1.0 p.1 0.14 s/60°@7.4 V、p.2 300°/1024；
  *          ROBOTIS e-Manual 的 AX-12A、AX-18A、MX-28、XL330-M288、XL430-W250、XM430-W210、XC430-W150 各页的 Control Table 与 Specifications（网页，没有页码与版本号，2026-12-25 读取）。
- * [OUTPUT]: 对外提供 CHIPS（型号 → {chip, protocol, rangeDeg, steps, rpm, rows}）、PROTOCOLS（协议 → {bauds, eepromEnd, bigEndian?}）。
+ * [OUTPUT]: 对外提供 CHIPS（型号 → {chips, protocol, rangeDeg, steps, rpm, speedRpm?, bulkRead?, rows}）、PROTOCOLS（协议 → {bauds, eepromEnd, bigEndian?, chip 缺省型号}）。
  * [POS]: sim/devices/uart/bus-servo 的数据；寄存器一行 [地址, 字节数, 名字, 权限, 初值, 最小, 最大]，初值 null 表示手册没给值，读到时计 unmodeled。
  *        规格书只有舵机的量程与转速，没有逐型号的寄存器表：STS3215、STS3032 按 ST 表，SCS0009、SCS15、SCS215 按 SC 表，未核实。
  *        X 系列的型号后缀按表里列的那一款（XM430 是 W210，XC430 是 W150，XL330 是 M288）。
