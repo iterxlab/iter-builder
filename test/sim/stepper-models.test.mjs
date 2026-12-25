@@ -2,7 +2,7 @@
  * [INPUT]: 真实 McuPort、电路合同与外设世界；测试自己推进时钟、自己当 MCU 驱动 STEP/DIR 与 IN1..IN4。
  * [OUTPUT]: 步进驱动离线回归：uln2003-stepper 的磁场矢量和（单相、两相、三相、对边抵消）、八拍半步与四拍整步的位置和方向、
  *           Arduino Stepper 与 AccelStepper 的 IN1,IN3,IN2,IN4 接法、同一时刻的端口写入只算一次、180° 反向计 unmodeled、断电保留位置；
- *           stepper-driver 新芯片（TMC2208/TMC2209 独立 STEP/DIR、TB67S109、LV8729、TB6560）的细分表、使能极性与片内上下拉。
+ *           stepper-driver 新芯片（TMC2208/TMC2209 独立 STEP/DIR、TB67S109、TB6560、TB6600、A3967、LV8729）的细分表、使能极性与片内上下拉。
  * [POS]: test/sim 中无需工具链的步进模型行为测试；依据见 src/sim/devices/output/uln2003.mjs 与 stepper.mjs 文件头。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -149,7 +149,6 @@ test('TMC2208 and TMC2209 standalone STEP/DIR: their own MS2,MS1 tables, floatin
   assert.deepEqual([t9.s().enabled, t9.s().steps], [false, 0], 'STDBY high is standby');
   const entry = describeDevices().find((d) => d.type === 'stepper-driver');
   for (const chip of ['A4988', 'HR4988', 'DRV8825', 'TMC2208', 'TMC2209', 'TMC2226', 'TB67S109AFTG', 'TB6560AHQ', 'ATD5833']) assert.ok(entry.chips.includes(chip), chip);
-  assert.ok(!entry.chips.includes('LV8729'));
 });
 
 test('TB67S109: all-low DMODE is standby, ENABLE and RESET are active high; TB6560: M1/M2 table, CW on DIR low', async () => {
@@ -166,6 +165,54 @@ test('TB67S109: all-low DMODE is standby, ENABLE and RESET are active high; TB65
   assert.equal(t6.s().microsteps, 1);
   t6.pin('B', 1); assert.equal(t6.s().microsteps, 16, 'M2 high M1 low: 4W1-2 phase');
   t6.step(2); assert.deepEqual([t6.s().position, t6.s().direction], [2, 'forward'], 'CW/CCW low = CW');
+});
+
+test('A3967 (EasyDriver): MS1/MS2 are pulled up on the board, so an unwired board runs 1/8; ENABLE, SLEEP and RESET are active low', async () => {
+  const bare = await driver('a3967', {});
+  assert.deepEqual([bare.s().microsteps, bare.s().enabled], [8, true]);
+  const d = await driver('a3967', { en: 'E', sleep: 'Y', reset: 'X', ms1: 'A', ms2: 'B' });
+  for (const [ms1, ms2, microsteps] of [[0, 0, 1], [1, 0, 2], [0, 1, 4], [1, 1, 8]]) {
+    d.pin('A', ms1); d.pin('B', ms2); assert.equal(d.s().microsteps, microsteps, `MS1 ${ms1} MS2 ${ms2}`);
+  }
+  d.pin('E', 0); d.pin('Y', 1); d.pin('X', 1); d.pin('R', 1); d.step(3);
+  assert.deepEqual([d.s().position, d.s().direction, d.s().enabled], [3, 'forward', true]);
+  d.pin('E', 1); d.step(1); assert.deepEqual([d.s().steps, d.s().enabled], [3, false], 'ENABLE high: outputs off');
+  d.pin('E', 0); d.pin('Y', 0); d.step(1); assert.equal(d.s().steps, 3, 'SLEEP low');
+  d.pin('Y', 1); d.pin('X', 0); assert.deepEqual([d.s().position, d.s().enabled], [0, false], 'RESET low: home state');
+});
+
+test('TB6600: M1..M3 table with standby at LLL and HHH, ENABLE active high, RESET active low, CW on CW/CCW low', async () => {
+  const d = await driver('tb6600', { en: 'E', reset: 'X', ms1: 'A', ms2: 'B', ms3: 'C' });
+  d.pin('E', 1); d.pin('X', 1);
+  assert.deepEqual([d.s().standby, d.s().enabled], [true, false], 'M1..M3 pull-downs: LLL standby');
+  for (const [levels, microsteps] of [['001', 1], ['010', 2], ['011', 2], ['100', 4], ['101', 8], ['110', 16]]) {
+    [...levels].forEach((l, i) => d.pin('ABC'[i], Number(l)));
+    assert.deepEqual([d.s().microsteps, d.s().standby, d.s().enabled], [microsteps, false, true], `M1 M2 M3 = ${levels}`);
+  }
+  d.step(2); assert.deepEqual([d.s().position, d.s().direction], [2, 'forward']);
+  d.pin('C', 1); d.step(1); assert.deepEqual([d.s().standby, d.s().steps], [true, 2], 'HHH standby');
+  d.pin('C', 0); d.pin('E', 0); d.step(1); assert.deepEqual([d.s().steps, d.s().enabled], [2, false], 'ENABLE low: outputs off');
+  d.pin('E', 1); d.pin('X', 0); assert.deepEqual([d.s().position, d.s().enabled], [0, false], 'RESET low: initial mode');
+});
+
+test('LV8729 carrier: MD1..MD3 table up to 1/128; the pins no document confirms are named while they are used', async () => {
+  const bare = await driver('lv8729', { ms1: 'A', ms2: 'B', ms3: 'C' });
+  for (const [levels, microsteps] of [['000', 1], ['100', 2], ['010', 4], ['110', 8], ['001', 16], ['101', 32], ['011', 64], ['111', 128]]) {
+    [...levels].forEach((l, i) => bare.pin('ABC'[i], Number(l)));
+    assert.equal(bare.s().microsteps, microsteps, `MD1 MD2 MD3 = ${levels}`);
+  }
+  assert.match(bare.s().unverified, /^DIR/, 'dir is always wired');
+  const d = await driver('lv8729', { en: 'E', sleep: 'Y', reset: 'X' });
+  d.pin('E', 0); d.pin('Y', 1); d.pin('X', 1); d.pin('R', 1); d.step(2);
+  assert.deepEqual([d.s().position, d.s().direction, d.s().enabled], [2, 'forward', true]);
+  assert.match(d.s().unverified, /EN is modelled as low = outputs on/);
+  d.pin('Y', 0); d.step(1); assert.equal(d.s().steps, 2, 'ST low: standby');
+  d.pin('Y', 1); d.pin('X', 0); assert.equal(d.s().position, 0, 'RST low: initial position');
+  const strapped = await world([{ id: 'm', type: 'stepper-driver', chip: 'lv8729', tied: { en: 0 }, pins: { step: 'S', dir: 'R' } }]);
+  assert.match(strapped.state('m').unverified, /EN is modelled/);
+  assert.equal((await driver('a4988', {})).s().unverified, null);
+  const entry = describeDevices().find((e) => e.type === 'stepper-driver');
+  for (const chip of ['A3967SLB', 'LV8729V', 'TB6600HG']) assert.ok(entry.chips.includes(chip), chip);
 });
 
 test('stepper-driver tied: jumpered MS and control pins replace the unwired default, with the same checks as h-bridge', async () => {

@@ -11,6 +11,7 @@
 - **Change: a lock held by a live process is waited for.** Install locks gave up after 10 minutes and build directory locks after 60, even though the holder was still working. The wait now reports who it is waiting for, at the start and every minute. Cache eviction and `gc` still skip busy directories without waiting.
 - **Fix: headless QEMU / Renode runs that broke midway counted as successful.** QEMU exiting non-zero after some serial output, a killed QEMU, a non-zero Renode exit and a Renode script error are now `SIM_FAILED` / `SIM_TIMEOUT` with the serial and full output. QEMU leaving with code 0 (firmware restart under `-no-reboot`) reports `stoppedBy: 'engine-exit'` and the time it really ran.
 - **Fix: extraction ignored links it could not place.** When neither linking nor copying works, or a hard link has no source, installation fails with the reason instead of leaving a tool with missing files. Links that point to other links are placed in any order.
+- **Feature: `stepper-driver` adds `a3967` (EasyDriver), `tb6600` and `lv8729`.** Microstep tables, pull resistors and control polarities follow the Allegro, Toshiba and onsemi datasheets and the EasyDriver v4.5 schematic. No LV8729 carrier schematic is public, so its EN and DIR follow the A4988 pinout convention and `state.unverified` says so. HOST_CONTRACT §12.
 
 ## 0.3.0 (2026-12-10)
 
