@@ -2,7 +2,7 @@
  * [INPUT]: 各引擎的 UART 归属函数（avr / rp2040 的 uartIndex、renode 的 busIndex）、ESP32 与 ESP8266 的端口工厂、McuPort 与外设世界；手动时钟，不需要固件与工具链。
  * [OUTPUT]: UART 只接一个方向的离线回归：只接 MCU TX 时器件照样收到字节，自己写的字节到不了 MCU、也不去驱动别的脚；只接 MCU RX 的器件不变；两脚都不给报错；
  *           ESP32 上同一路串口的 TX 与 RX 分给两个器件时各走各的方向；几路串口都没给同一个方向的脚（-1）时互不相干；setPins 后来补上脚时波特率与已收到的字节不丢。
- * [POS]: test/sim 的 UART 接线证据，npm test 必跑；真实 AVR 固件的证据在 input-serial-devices.firmware.test.mjs，其余引擎没有跑过真实固件。
+ * [POS]: test/sim 的 UART 接线证据，npm test 必跑；真实固件的证据：AVR 在 input-serial-devices.firmware.test.mjs，经典 ESP32 与 ESP8266 在 esp-uart-directions.firmware.test.mjs；RP2040、STM32 没有跑过。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import assert from 'node:assert/strict';
