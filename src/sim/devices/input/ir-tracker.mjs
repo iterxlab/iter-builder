@@ -1,9 +1,10 @@
 /**
- * [INPUT]: 依赖 ../define。依据只有供应商对“八路模拟循迹模块（IR 红外功能关闭输入）”的公开商品资料，没有原理图或数据手册：
+ * [INPUT]: 依赖 ../define。依据是元件库里“八路模拟循迹模块（IR红外功能关闭输入）”条目 IR 脚说明转引的一句话（2026-12-25 经 iterx parts get 读到），没有见到原始页面，也没有原理图或数据手册：
+ *          条目没有给原件链接；它登记的商品页 http://item.taobao.com/item.htm?id=1001509304438 没能打开，所以 IR 的有效电平是二手资料，未核实。条目内容：
  *          供电 3.3–5 V；引脚 VCC、GND、IR、D1–D8；D1–D8 是模拟输出；原句“其中，IR引脚为关闭红外功能，低电平有效。”
  * [OUTPUT]: 对外提供 irTrackerAnalog（ir-tracker-analog）设备定义；发布 tracker 事件。
  * [POS]: sim/devices/input 的多路反射式模拟循迹。各路电压由场景直接给，不从反射率或距离推算。
- *        未核实：IR 悬空或没接时按不关闭处理；关闭的是发射还是整体传感、关闭后 D1–D8 的电压、响应时间资料都没写，
+ *        未核实：IR 低电平关闭（见上）；IR 悬空或没接时按不关闭处理；关闭的是发射还是整体传感、关闭后 D1–D8 的电压、响应时间资料都没写，
  *        所以 darkVolts 没有默认值：不给时一关闭就计 unmodeled，输出保持原值。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -21,7 +22,7 @@ const OUTPUTS = publishes('tracker', {
 export const irTrackerAnalog = {
   type: 'ir-tracker-analog', needs: ['adc', 'gpio-out'], pins: [], optionalPins: ['en', ...CHANNELS.map((n) => `ao${n}`)], actions: ['set'],
   params: {
-    disableLevel: { ...oneOf(['low'], 'low'), hint: 'low (the product data documents an active-low IR pin)' },
+    disableLevel: { ...oneOf(['low'], 'low'), hint: 'low (from a parts-catalogue entry quoting the supplier; the original page was not seen)' },
     darkVolts: { ...num(0, 5), required: false, hint: 'number 0..5: output voltage while the infrared function is off, as measured; undocumented' },
     ...SCENE,
   },

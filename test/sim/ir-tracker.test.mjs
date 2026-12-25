@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 src/sim 的 McuPort、电路合同与世界装配；测试当 MCU 驱动 IR 脚、记录 ADC 引脚上的电压。
- * [OUTPUT]: ir-tracker-analog 离线回归。期望值取自八路模拟循迹模块（IR 红外功能关闭输入）的供应商商品资料：
+ * [OUTPUT]: ir-tracker-analog 离线回归。期望值取自元件库对八路模拟循迹模块的转引（出处与未核实之处见 src/sim/devices/input/ir-tracker.mjs 文件头）：
  *           原句“其中，IR引脚为关闭红外功能，低电平有效。”、D1–D8 为八路模拟输出；关闭后的输出电压资料没给，只能由场景给。
  * [POS]: test/sim 的外设模型证据，npm test 必跑。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
