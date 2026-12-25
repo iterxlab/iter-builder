@@ -44,7 +44,7 @@ function throttleOf(pulse, { minUs, maxUs, neutralUs, deadbandUs, bidirectional 
 }
 
 export const pwmEsc = {
-  type: 'pwm-esc', needs: ['gpio-out', 'edges'], pins: ['signal'], optionalPins: ['dir'],
+  type: 'pwm-esc', needs: ['gpio-out', 'pulses'], pins: ['signal'], optionalPins: ['dir'],
   params: {
     minUs: int(500, 1500, 1000), maxUs: int(1500, 2500, 2000), neutralUs: int(1000, 2000, 1500), deadbandUs: int(0, 200, 30),
     bidirectional: flag(false), requireArming: flag(true), armingMs: int(0, 5000, 100), maxRpm: num(100, 100_000, 10_000),
