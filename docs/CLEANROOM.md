@@ -107,6 +107,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 以下模型是新写的，只依据列出的公开手册、协议文档与供应商公开商品资料；没有打开过任何宿主对本包的补丁，也没有参考 Arduino 库或其他模拟器的实现。手册没写的行为不实现，代码与合同里标“未核实”或计 `unmodeled`。
 
 - `input/rcwl9610.mjs`：无锡日晨物联《RCWL-9610》资料 V3.0（p.4、p.6、p.7）。HC-SR04+ 模块用这颗芯片是按供电范围与四种模式推得，没有原理图可核。
+- `input/quadrature-encoder.mjs`：Avago《AEDR-8300 Series Encoders》AV02-0088EN（p.2–p.5）。
 
 ## git 历史
 
