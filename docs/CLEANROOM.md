@@ -127,6 +127,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 - `pwm-fan`：Intel《4-Wire Pulse Width Modulation (PWM) Controlled Fans Specification》Rev 1.3（September 2005）。
 - `linear-actuator`：Actuonix《Miniature Linear Motion Series · P16》数据手册（Copyright 2016）。
 - `pwm-esc`：《BLHeli_S manual SiLabs》Rev 16.x。解锁保持时间、零油门死区、信号丢失的处置和方向脚没有公开依据，标为未核实。
+- `bldc-hall-driver`：上海居逸《JY01》V3.5（JY01_V3.5_20171020）与《JYQD-V7.3E2》驱动板说明；TI DRV11873 数据手册 SLWS237A（November 2014）。JY01A 没有找到资料，未收。
 
 ## git 历史
 
