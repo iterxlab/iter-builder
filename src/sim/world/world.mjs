@@ -149,7 +149,8 @@ function deviceIo(spec, port, timing, sink, onMark, i2cWatch, busGates, air) {
     },
     i2cBus: () => i2cFor(port, pins.sda, pins.scl),
     spi: (peer) => attachSpi(port, pins, peer, live, spec.id, gate0, gate2, gate3, (level) => io.drive('miso', level), busGates, linked, transportPower),
-    uart: (baud, onByte) => attachUart(port, pins, baud, gate1(onByte)),
+    /* wire：收发共用的引脚键（单线总线舵机的 signal）；不给就用 tx / rx 两根 */
+    uart: (baud, onByte, wire) => attachUart(port, wire ? { tx: pins[wire], rx: pins[wire] } : pins, baud, gate1(onByte)),
     /* Wi-Fi 空口（./wifi-air）：wifi-ap 是热点，站点是固件自己（端口的 wifiLink）或电路里的 Wi-Fi 模组（wifiStation） */
     wifi: (config, onFrame) => wifiAir(port).ap(config, gate1(onFrame)),
     wifiStation: (onFrame) => wifiAir(port).station(gate1(onFrame)),

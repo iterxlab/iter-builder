@@ -114,6 +114,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 - `input/cst816.mjs`：海栎创《CST816S register declaration》（5 页，无版本号）、《CST816D Data Sheet》V1.3（pp.4–7）、《CST816S Datasheet》V1.4。芯片编号值 0xB6 没有手册依据，标“未核实”。
 - `uart/ydlidar-gs2.mjs`：EAI《YDLIDAR GS2 开发手册》V1.6.1（2022-06-17，印刷页 3–10、15、16）与《YDLIDAR GS2 Data Sheet》V1.6（p.4、p.6）。
 - `uart/serial-servo-board.mjs`：RTrobot《Servo Motor Controller Instructions for use》Ver 3.15（p.2、p.4、p.22）。
+- `uart/bus-servo*.mjs`：飞特《Serial Bus Smart Control servo Communication Protocol Manual》V1.01（2019-02-19，pp.2–7）、Waveshare《Communication Protocol User Manual》（pp.10–11，SYNC READ）与文档站 ST / SC 舵机寄存器表、飞特各型号产品规格书、ROBOTIS e-Manual 的 Protocol 1.0 / 2.0 与七个型号页（网页没有页码，2026-12-25 读取）。逐项出处见 `bus-servo-tables.mjs` 文件头。没有看任何厂商或第三方的舵机库源码。
 
 ## git 历史
 

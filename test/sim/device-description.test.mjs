@@ -282,7 +282,9 @@ test('observable metadata describes real device states in the wired world', asyn
       /* 默认八键板必接 io0。仅九路固定曲目允许任接一路。 */
       ...(d.type === 'trigger-player' ? ['io0'] : []),
       /* dc-motor 两端都是可选针（一端可以 tied 在电源轨上），但至少要接一端；这里两端都接 */
-      ...(d.type === 'dc-motor' ? ['m1', 'm2'] : [])];
+      ...(d.type === 'dc-motor' ? ['m1', 'm2'] : []),
+      /* bus-servo 接 tx 与 rx，或只接单线 signal */
+      ...(d.type === 'bus-servo' ? ['tx', 'rx'] : [])];
     const device = { ...wire(d.type, Object.fromEntries(pins.map((pin) => [pin, pin]))), ...configs[d.type] };
     const port = new McuPort({
       engine: 'fixture', caps: d.needs, resolve: (name) => name,

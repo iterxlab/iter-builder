@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 core/errors，./bus 的 SpiBus/UartLink，McuPort。
- * [OUTPUT]: 对外提供 i2cFor、spiFor(port, sck, mosi?)、uartFor：把一组引脚解析成设备可用的总线（SPI 按 SCK 归属，MOSI 可选）；端口提供 watchI2cPins 时，I2C 引脚对同时按电平解码（world/i2c-pins）。
+ * [OUTPUT]: 对外提供 i2cFor、spiFor(port, sck, mosi?)、uartFor：把一组引脚解析成设备可用的总线（SPI 按 SCK 归属，MOSI 可选；UART 的 tx 与 rx 是同一根脚时按单线半双工）；端口提供 watchI2cPins 时，I2C 引脚对同时按电平解码（world/i2c-pins）。
  * [POS]: sim/world 的接线层；硬件外设走事务，同一组引脚上的位翻转（shiftOut、SoftwareSerial、软件 SPI）走位流解码并汇入同一条总线，设备不区分两者；
  *        位流 SPI 按外设逐个解码（自己的片选、MOSI 脚与数据手册的时钟相位），声明了 next() 的外设在 MISO 脚上逐位驱动。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -188,11 +188,32 @@ function sampleFrame(port, tx, startUs, bitUs, sampled, delivered) {
   port.at(startUs + bitUs * 1.5, step);
 }
 
+/* 单线半双工：收发共用一根脚，线上有上拉。只听 MCU 正在驱动时的帧；外设的字节在上一帧停止位结束后立即放开这根线 */
+function softHalfDuplex(port, pin) {
+  const link = new UartLink((us, fn) => port.after(us, fn), port);
+  let sampling = false; let inFlight = 0; let sending = 0;
+  port.wirePull(pin, 1);
+  link.mcuSending = () => inFlight > 0;
+  link.feed = (byte) => {
+    sending++;
+    sendFrame(port, pin, byte, link.byteUs / 10);
+    port.after(link.byteUs, () => { if (--sending === 0) port.drive(pin, null); });
+    return true;
+  };
+  port.onPin(pin, (level, us) => {
+    if (level !== 0 || sampling || port.mcu(pin).out === null) return;
+    sampling = true; inFlight++;
+    const startUs = us ?? port.nowUs();
+    sampleFrame(port, pin, startUs, link.byteUs / 10, () => { sampling = false; }, (byte) => { inFlight--; link.fromMcu(byte, startUs); });
+  });
+  return link;
+}
+
 export function uartFor(port, tx, rx) {
   port.softUarts ??= new Map();
   const key = `${tx}|${rx}`;
   const hardware = port.uartLink(tx, rx);
   if (hardware) return hardware;
-  if (!port.softUarts.has(key)) port.softUarts.set(key, softUart(port, tx, rx));
+  if (!port.softUarts.has(key)) port.softUarts.set(key, tx === rx ? softHalfDuplex(port, tx) : softUart(port, tx, rx));
   return port.softUarts.get(key);
 }

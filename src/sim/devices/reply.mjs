@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 设备的 io（uart、nowUs）与设备自己的 later(us, fn)（断电时由设备取消）。
- * [OUTPUT]: 对外提供 replyPort(io, baud, onByte, later) → write(bytes)（字节立即上线，记下本端发完的时刻）、write.setBaud(rate)、write.charUs()、
+ * [OUTPUT]: 对外提供 replyPort(io, baud, onByte, later, wire?)（wire 是单线半双工的引脚键）→ write(bytes)（字节立即上线，记下本端发完的时刻）、write.setBaud(rate)、write.charUs()、
  *           write.whenQuiet(fn)（端口安静一个字符时间后按排队顺序执行 fn）、write.afterSent(bytes, fn)（等安静后发出 bytes，发完再执行 fn）、write.cancel()（断电时丢掉还没发出的应答）。
  * [POS]: sim/devices 里请求-应答型 UART 器件（AT 模组、透传模组配置态、雷达、气体传感器、语音/播放模组、串口相机）共用的“应答何时开始”规则，只写在这一处。
  *        各器件的手册都只给出最大响应时间或什么都不给（SIM800 系列 AT 手册的 Max Response Time、LD2410/MH-Z19/DFPlayer 等协议文档没有时延），
@@ -15,10 +15,10 @@
 
 const BITS_PER_CHAR = 10;
 
-export function replyPort(io, baud, onByte, later) {
+export function replyPort(io, baud, onByte, later, wire) {
   let charUs = (BITS_PER_CHAR * 1e6) / baud;
   let lastRxUs = -Infinity; let txEndUs = -Infinity;
-  const raw = io.uart(baud, (byte) => { lastRxUs = io.nowUs(); onByte(byte); });
+  const raw = io.uart(baud, (byte) => { lastRxUs = io.nowUs(); onByte(byte); }, wire);
   const write = (bytes) => {
     if (!bytes.length) return;
     txEndUs = Math.max(io.nowUs(), txEndUs) + bytes.length * charUs;
