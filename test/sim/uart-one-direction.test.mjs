@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 各引擎的 UART 归属函数（avr / rp2040 的 uartIndex、renode 的 busIndex）、ESP32 与 ESP8266 的端口工厂、McuPort 与外设世界；手动时钟，不需要固件与工具链。
  * [OUTPUT]: UART 只接一个方向的离线回归：只接 MCU TX 时器件照样收到字节，自己写的字节到不了 MCU、也不去驱动别的脚；只接 MCU RX 的器件不变；两脚都不给报错；
- *           ESP32 上同一路串口的 TX 与 RX 分给两个器件时各走各的方向。
+ *           ESP32 上同一路串口的 TX 与 RX 分给两个器件时各走各的方向；几路串口都没给同一个方向的脚（-1）时互不相干；setPins 后来补上脚时波特率与已收到的字节不丢。
  * [POS]: test/sim 的 UART 接线证据，npm test 必跑；真实 AVR 固件的证据在 input-serial-devices.firmware.test.mjs，其余引擎没有跑过真实固件。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -109,7 +109,7 @@ function esp32() {
   const u32 = (v) => [v & 255, (v >> 8) & 255, (v >> 16) & 255, v >>> 24];
   return {
     port, hostlink, run: (us) => run(port, us),
-    open: (nr, rx, tx, baud) => send('U', [nr, rx, tx, ...u32(baud)]),
+    open: (nr, rx, tx, baud) => send('U', [nr, rx & 0xff, tx & 0xff, ...u32(baud)]),
     print: (nr, text) => send('u', [nr, ...Buffer.from(text)]),
     read: (nr) => { send('a', [nr, 64, 0]); return Buffer.from(written.at(-1).slice(1).trim(), 'hex').toString('latin1'); },
   };
@@ -166,6 +166,71 @@ test('ESP32: power off also drops what a one-direction device still had on the w
   e.open(1, 16, 17, 9600);
   e.run(100_000);
   assert.equal(e.read(1), '');
+});
+
+const byteUs = (baud) => 1e7 / baud;
+
+test('ESP32: two UARTs opened without a TX pin (Serial1.begin(…, rx, -1)) stay apart', () => {
+  const e = esp32();
+  e.open(1, 16, -1, 9600);
+  e.open(2, 18, -1, 115200);
+  const [one, two] = [e.port.uartLink(undefined, 'GPIO16'), e.port.uartLink(undefined, 'GPIO18')];
+  assert.deepEqual([one.byteUs, two.byteUs], [byteUs(9600), byteUs(115200)]);
+  one.write([0x41]); two.write([0x42]);
+  e.run(5000);
+  assert.deepEqual([e.read(1), e.read(2)], ['A', 'B']);
+  one.write([0x43]);
+  e.run(5000);
+  two.close();
+  assert.equal(e.read(1), 'C', 'closing the second UART leaves the first one alone');
+});
+
+test('ESP32: two UARTs opened without an RX pin stay apart', async () => {
+  const e = esp32();
+  const world = await wire(e.port, [board({ tx: 'GPIO17' }), board({ tx: 'GPIO19' }, 'second')]);
+  e.open(1, -1, 17, 9600);
+  e.open(2, -1, 19, 115200);
+  assert.deepEqual([e.port.uartLink('GPIO17', undefined).byteUs, e.port.uartLink('GPIO19', undefined).byteUs], [byteUs(9600), byteUs(115200)]);
+  e.print(1, MOVE);
+  e.run(5000);
+  assert.equal(world.report().board.state.commands, 0, 'still going out at 9600 baud, not at the other UART\'s rate');
+  e.run(300_000);
+  assert.deepEqual([world.report().board.state.commands, world.report().second.state.commands], [1, 0]);
+  assert.deepEqual([e.read(1), e.read(2)], ['', '']);
+});
+
+test('ESP32: a pin added later by setPins keeps the baud rate and the bytes already received', async () => {
+  const e = esp32();
+  const world = await wire(e.port, [board({ tx: 'GPIO17' }), { id: 'peer', type: 'uart-peer', baud: 9600, pins: { tx: 'GPIO21', rx: 'GPIO16' } }]);
+  e.open(1, 16, -1, 9600);
+  world.send({ at: 1, device: 'peer', action: 'send', text: 'hi' }); world.pump();
+  e.run(10_000);
+  e.open(1, -1, 17, 0); // setPins 不带波特率
+  assert.equal(e.read(1), 'hi');
+  assert.equal(e.port.uartLink('GPIO17', 'GPIO16').byteUs, byteUs(9600));
+  e.print(1, MOVE);
+  e.run(5000);
+  assert.equal(world.report().board.state.commands, 0, 'fifteen bytes take 15.6 ms at 9600 baud');
+  e.run(300_000);
+  assert.deepEqual(world.report().board.state.pulses, { 1: 1600 });
+  world.send({ at: 400, device: 'peer', action: 'send', text: 'ok' }); world.pump();
+  e.run(100_000);
+  assert.equal(e.read(1), 'ok', 'each byte is read once');
+});
+
+test('ESP32: a UART with no pins yet sends nowhere and starts working when setPins names them', async () => {
+  const e = esp32();
+  const world = await wire(e.port, [board({ tx: 'GPIO17' }), board({ tx: 'GPIO19' }, 'second')]);
+  e.open(1, -1, -1, 9600);
+  e.open(2, -1, -1, 115200);
+  e.print(1, MOVE);
+  assert.equal(e.read(1), '');
+  e.run(100_000);
+  e.open(1, 16, 17, 0);
+  assert.equal(e.port.uartLink('GPIO17', 'GPIO16').byteUs, byteUs(9600));
+  e.print(1, MOVE);
+  e.run(300_000);
+  assert.deepEqual([world.report().board.state.commands, world.report().second.state.commands], [1, 0]);
 });
 
 /* ---------------------------------------------------------------- ESP8266 */

@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 ../world/bus 的 UartLink；port 给出 nowUs / at / after。
  * [OUTPUT]: 对外提供 createUartLines(port) → {link(tx, rx)（这对引脚上的线，设备与固件共用；设备只接一个方向时另一个是 undefined）, warnings()}。
- *           线比 UartLink 多：rx（固件还没读走的字节）、open(baud)（固件在这对引脚上打开了串口）、close()（关电、固件复位：清空同一路上各条线的收发）。
+ *           线比 UartLink 多：rx（固件还没读走的字节）、open(baud, from)（固件在这对引脚上打开了串口；from 是这路串口换脚之前的线）、close()（关电、固件复位：清空同一路上各条线的收发）。
  * [POS]: sim/esp 的第二路串口线路，port.mjs 建、hostlink.mjs 的 U/u/a/q 帧用。两个方向是两根独立的导线：固件从 TX 脚发出的字节，接在这根脚上的每条线都听得到，
  *        设备写的字节进每个打开了同一根 RX 脚的固件串口；所以只接 TX、只接 RX、TX 与 RX 分给两个设备都照实物走，不要求设备的引脚对与固件的完全相同。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -16,7 +16,8 @@ const shares = (key, a) => (b) => a[key] !== undefined && a[key] === b[key];
 
 class HostUartLine extends UartLink {
   rx = [];
-  opened = false;
+  opened = false; // 固件打开过（运行结束的警告用）
+  users = 0; // 此刻有几路固件串口在用
 
   constructor(port, lines, txPin, rxPin) {
     super((us, fn) => port.after(us, fn), port, { atStop: { maxLagUs: UART_MAX_LAG_US } });
@@ -25,9 +26,9 @@ class HostUartLine extends UartLink {
 
   on(key) { return [...this.lines.values()].filter(shares(key, this)); }
 
-  /* 设备 → 固件：还没有固件串口打开这根 RX 脚时先留在自己的缓冲里（固件随后打开同一对引脚时读得到） */
+  /* 设备 → 固件：此刻没有固件串口用着这根 RX 脚时先留在自己的缓冲里（固件随后打开同一对引脚时读得到） */
   feed = (byte) => {
-    const readers = this.on('rxPin').filter((line) => line.opened);
+    const readers = this.on('rxPin').filter((line) => line.users > 0);
     for (const line of readers.length ? readers : [this]) line.rx.push(byte);
     return true;
   };
@@ -41,12 +42,25 @@ class HostUartLine extends UartLink {
 
   joined() { return new Set([this, ...this.on('txPin'), ...this.on('rxPin')]); }
 
-  open(baud) {
+  /* 换脚：已经收到、还没读走的字节在这路串口的接收缓冲里，跟着过来。波特率给设备的线，不改别的固件串口正在用的线 */
+  open(baud, from = null) {
+    if (from !== this) {
+      this.users++;
+      if (from) from.leave(this);
+    }
     this.opened = true;
-    if (baud) for (const line of this.joined()) line.setBaud(baud);
+    if (baud) for (const line of this.joined()) if (line === this || !line.users) line.setBaud(baud);
   }
 
-  close() { for (const line of this.joined()) { line.reset(); line.rx.length = 0; } }
+  leave(to) {
+    this.users--;
+    if (!this.users) to.rx.unshift(...this.rx.splice(0));
+  }
+
+  close() {
+    this.users = 0;
+    for (const line of this.joined()) { line.reset(); line.rx.length = 0; }
+  }
 
   /* 设备接上了线路，固件却从没在它的脚上打开过串口 */
   silent() { return this.listeners.length > 0 && !this.on(this.txPin === undefined ? 'rxPin' : 'txPin').some((line) => line.opened); }

@@ -203,13 +203,16 @@ export function createHostlink({ port, write, onConsole, window }) {
     bus.stop();
     return reply(out);
   };
-  /* 第二路串口：引脚由固件配置，-1 表示这次不变；设备的线按 TX、RX 各自归属（./uart-lines） */
+  /* 第二路串口：引脚由固件配置，-1 表示这次不变，从没给过的脚就是 undefined（没有这根线）；波特率 0 同样表示不变（setPins）。
+   * 设备的线按 TX、RX 各自归属（./uart-lines）；两根脚都还没给时没有线可用，link 为 null */
   const configureUart = (p) => {
-    const line = uarts.get(p[0]) ?? { rx: -1, tx: -1, link: null };
-    if (signed(p[1]) >= 0) line.rx = p[1];
-    if (signed(p[2]) >= 0) line.tx = p[2];
-    line.link = port.uartLink(gpioName(line.tx), gpioName(line.rx));
-    line.link.open(p.readUInt32LE(3));
+    const line = uarts.get(p[0]) ?? { rx: undefined, tx: undefined, baud: 0, link: null };
+    if (signed(p[1]) >= 0) line.rx = gpioName(p[1]);
+    if (signed(p[2]) >= 0) line.tx = gpioName(p[2]);
+    line.baud = p.readUInt32LE(3) || line.baud;
+    const link = (line.tx ?? line.rx) === undefined ? null : port.uartLink(line.tx, line.rx);
+    link?.open(line.baud, line.link);
+    line.link = link;
     uarts.set(p[0], line);
   };
   const askPulse = (p) => {
@@ -234,10 +237,10 @@ export function createHostlink({ port, write, onConsole, window }) {
     o: (p) => { const r = port.askRead('onewire', gpioName(p[0]), p[1], p[2]); if (r === undefined || r === null) input.line(REPLY_00_LINE); else { onewireBuf[0] = 1; onewireBuf[1] = r & 0xff; reply(onewireBuf); } },
     U: configureUart,
     /* 固件写出的字节：替身只交来“写了什么”，线上的字节时间由 UartLink 按波特率排期 */
-    u: (p) => uarts.get(p[0])?.link.send(p.subarray(1)),
-    a: (p) => reply(uarts.get(p[0])?.link.rx.splice(0, p.readUInt16LE(1)) ?? []),
+    u: (p) => uarts.get(p[0])?.link?.send(p.subarray(1)),
+    a: (p) => reply(uarts.get(p[0])?.link?.rx.splice(0, p.readUInt16LE(1)) ?? []),
     /* flush(false)：固件丢掉已收到、还没读走的字节（uart_flush_input）；线上还在路上的照常到达 */
-    q: (p) => { uarts.get(p[0])?.link.rx.splice(0); },
+    q: (p) => { uarts.get(p[0])?.link?.rx.splice(0); },
     /* 直接写电平就是把这只脚从 PWM 外设收回来 */
     L: (p) => {
       const pin = p[0];
@@ -557,7 +560,7 @@ export function createHostlink({ port, write, onConsole, window }) {
       port.activity.clear(); port.text.reset();
       /* 固件重启（含深睡唤醒）外设复位：I2S 通道没了，时钟随之停 */
       for (const [pin, { source }] of [...port.clocks]) if (source.startsWith('i2s-')) port.clock(pin, null);
-      for (const { link } of uarts.values()) link.close();
+      for (const { link } of uarts.values()) link?.close();
       uarts.clear();
     },
   };
