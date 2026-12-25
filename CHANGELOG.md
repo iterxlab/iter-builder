@@ -30,6 +30,7 @@
 - **Feature: `servo` takes `mode: 'continuous'`** for continuous-rotation servos and reports `rpm`, `revolutions` and `direction`. Neutral point, stop zone (1500 ± 45 µs) and speed defaults follow the Feetech FS90R specification V2.0. Position mode is unchanged. HOST_CONTRACT §12.
 - **Feature: `dc-motor` drives a quadrature encoder.** Set `encoderPpr` and wire `encA` / `encB`; edges come at the instants the motion equation gives, so interrupt counting and pulse timing in firmware match `encoderCounts` and `encoderHz`. Counting convention follows the Pololu 25D datasheet Rev 2.0. HOST_CONTRACT §12.
 - **Feature: `switch-actuator` adds the kinds `pump`, `solenoid`, `valve` and `atomizer`.** They are on/off loads like the existing kinds. An atomizer disc driven directly at ultrasonic frequency is reported as `unmodeled` instead of being passed off as a switch; `state.unmodeled` is new. HOST_CONTRACT §12.
+- **Feature: new device `pwm-fan`**, a 4-wire PWM fan with a tachometer output, after the Intel 4-Wire PWM Controlled Fans Specification Rev 1.3: full speed without a control signal, two open-drain pulses per revolution, and a report when the PWM frequency is outside 21–28 kHz. HOST_CONTRACT §12.
 
 ## 0.3.0 (2026-12-10)
 
