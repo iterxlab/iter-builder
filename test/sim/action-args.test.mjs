@@ -125,7 +125,7 @@ test('analog play: rate and samples are required and typed; a valid waveform pla
 test('button hold: ms must be a duration; press takes no arguments and still works', async () => {
   const BTN = [{ id: 'btn', type: 'button', pins: { pin: 'D2' } }];
   await rejectsBoth(BTN, { device: 'btn', action: 'hold', ms: 'long' }, /action "hold": "ms" must be a number/);
-  await rejectsBoth(BTN, { device: 'btn', action: 'hold', ms: -5 }, /"ms" = -5 is invalid \(number 0\.\.3600000\)/);
+  await rejectsBoth(BTN, { device: 'btn', action: 'hold', ms: -5 }, /"ms" = -5 is invalid \(number 0\.\.\d+\)/);
   const b = await world(BTN);
   b.w.send({ device: 'btn', action: 'hold', ms: 2 }); b.w.pump();
   assert.equal(b.state('btn').pressed, true);
@@ -133,6 +133,24 @@ test('button hold: ms must be a duration; press takes no arguments and still wor
   assert.equal(b.state('btn').pressed, false);
   b.w.send({ device: 'btn', action: 'press' }); b.w.pump();
   assert.deepEqual(b.state('btn'), { pressed: true, presses: 2 });
+});
+
+test('a key can be held for as long as the scenario needs: ten days on button, rotary-encoder and keypad', async () => {
+  const DAY_US = 24 * 60 * 60 * 1_000_000; const ms = 10 * DAY_US / 1000;
+  const cases = [
+    [{ type: 'button', pins: { pin: 'D2' } }, { action: 'hold' }, (s) => s.pressed],
+    [{ type: 'rotary-encoder', pins: { a: 'A', b: 'B', sw: 'S' } }, { action: 'hold' }, (s) => s.pressed],
+    [{ type: 'keypad', keys: ['12'], pins: { r1: 'R1', c1: 'C1', c2: 'C2' } }, { action: 'hold', key: '1' }, (s) => s.pressed.length > 0],
+    [{ type: 'keypad', keys: ['12'], pins: { r1: 'R1', c1: 'C1', c2: 'C2' } }, { action: 'type', keys: '1' }, (s) => s.pressed.length > 0],
+  ];
+  for (const [device, action, pressed] of cases) {
+    const b = await world([{ id: 'k', ...device }]);
+    b.w.send({ device: 'k', ...action, ms }); b.w.pump();
+    b.advance(10 * DAY_US - 1000);
+    assert.equal(pressed(b.state('k')), true, `${device.type} ${action.action}: still held 1 ms before the end`);
+    b.advance(2000);
+    assert.equal(pressed(b.state('k')), false, `${device.type} ${action.action}: released on time`);
+  }
 });
 
 test('keypad: keys must be labels on this keypad, durations numbers; checked before scheduling', async () => {

@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 无依赖。
- * [OUTPUT]: 对外提供参数规格 int、num、oneOf、flag、address、any、text（带 pattern 的字符串）、orModel（不给时按型号取值）、chipsByParam（按参数覆盖多组型号时导出 chips 与 chipsBy）、tied 参数（tiedParam / tiedProblem / tiedAndWired：接在电源轨上、没接 MCU 的输入），动作参数的声明工具（actionArgs 可同时从规格生成参数 JSON Schema；actionValues / listOf / noArgs；JSON_TYPE 与 set 共用），set 参数和状态观测的声明工具（含 publishes / publishedData / publisher：发布事件带的输出与去重的 publish()），以及 dcSpi、playLevels。
+ * [OUTPUT]: 对外提供参数规格 int、num、holdMs（按住多久，不设上限）、oneOf、flag、address、any、text（带 pattern 的字符串）、orModel（不给时按型号取值）、chipsByParam（按参数覆盖多组型号时导出 chips 与 chipsBy）、tied 参数（tiedParam / tiedProblem / tiedAndWired：接在电源轨上、没接 MCU 的输入），动作参数的声明工具（actionArgs 可同时从规格生成参数 JSON Schema；actionValues / listOf / noArgs；JSON_TYPE 与 set 共用），set 参数和状态观测的声明工具（含 publishes / publishedData / publisher：发布事件带的输出与去重的 publish()），以及 dcSpi、playLevels。
  * [POS]: sim/devices 的定义工具；设备用数据声明参数，校验只写一次，由 world/circuit 统一执行；设备模型共用的小型接线与时序原语也在这里。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -8,6 +8,8 @@ const spec = (def, parse, check, hint) => ({ default: def, required: def === und
 
 export const int = (min, max, def) => ({ ...spec(def, Number, (v) => Number.isInteger(v) && v >= min && v <= max, `integer ${min}..${max}`), type: 'number', min, max, integer: true });
 export const num = (min, max, def) => ({ ...spec(def, Number, (v) => Number.isFinite(v) && v >= min && v <= max, `number ${min}..${max}`), type: 'number', min, max });
+/* 手按住多久的毫秒数：场景要多久就多久，上限只到 JSON 数能精确表示的整数（宿主据此读到一个有限的 max） */
+export const holdMs = (def) => num(0, Number.MAX_SAFE_INTEGER, def);
 export const oneOf = (values, def) => ({ ...spec(def, String, (v) => values.includes(v), values.join(' | ')), type: 'enum', values });
 export const flag = (def) => ({ ...spec(def, Boolean, () => true, 'boolean'), type: 'boolean' });
 export const any = (def) => ({ default: def, required: def === undefined });

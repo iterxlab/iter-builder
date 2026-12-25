@@ -13,6 +13,7 @@
 - **Fix: extraction ignored links it could not place.** When neither linking nor copying works, or a hard link has no source, installation fails with the reason instead of leaving a tool with missing files. Links that point to other links are placed in any order.
 - **Feature: `stepper-driver` adds `a3967` (EasyDriver), `tb6600` and `lv8729`.** Microstep tables, pull resistors and control polarities follow the Allegro, Toshiba and onsemi datasheets and the EasyDriver v4.5 schematic. No LV8729 carrier schematic is public, so its EN and DIR follow the A4988 pinout convention and `state.unverified` says so. HOST_CONTRACT §12.
 - **Fix: durations above 24.8 days ended at once.** Node turns a timer longer than 2^31-1 ms into 1 ms, so a headless QEMU run, a serial monitor `timeout` or a subprocess time limit that long stopped immediately. They now wait the whole time.
+- **Change: `hold` has no one-hour cap.** `button`, `rotary-encoder` and `keypad` (`hold` and `type`) accept any non-negative `ms`; the device catalogue reports `max` 9007199254740991.
 
 ## 0.3.0 (2026-12-10)
 

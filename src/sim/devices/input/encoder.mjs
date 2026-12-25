@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 ../define 的 flag、int、num、oneOf、observe、actionArgs、actionValues。
+ * [INPUT]: 依赖 ../define 的 flag、holdMs、int、num、oneOf、observe、actionArgs、actionValues。
  * [OUTPUT]: 对外提供 rotaryEncoder（机械增量旋转编码器带按压开关：Alps EC11 系列、KY-040 模块）设备定义（rotate、press、release、hold；参数不合规格或没接 sw 就按压，在调度前以 SIM_CIRCUIT_INVALID 失败）。
  * [POS]: sim/devices/input 的机械触点输入；A、B 两路都是对公共端 C 的滑动触点，按压开关 D–E 另成一路，接通即把引脚接到 GND 或 VCC，读回电平由固件自己的上下拉决定（同 button）。
  *        依据 Alps Electric 公开产品目录「Encoder 11mm Size Metal Shaft Type EC11 Series」（pp.184–193：Products Line、Products Specifications、Output Wave、Sliding Noise）
@@ -18,7 +18,7 @@
  *        rotate、hold 的参数非法按用法错误失败，什么都不改；没接 sw 时按压类动作也按用法错误失败。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
-import { actionArgs, actionValues, flag, int, num, oneOf, observe } from '../define.mjs';
+import { actionArgs, actionValues, flag, holdMs, int, num, oneOf, observe } from '../define.mjs';
 
 /* 型号差异是数据：每圈定位数、脉冲数、顺时针先变的那一路 */
 const VARIANTS = {
@@ -36,7 +36,7 @@ const ACTION_ARGS = {
     detents: { ...int(-MAX_DETENTS, MAX_DETENTS), check: (v) => Number.isInteger(v) && v !== 0 && Math.abs(v) <= MAX_DETENTS, hint: `non-zero integer -${MAX_DETENTS}..${MAX_DETENTS}` },
     speed: num(0.1, 1000, 10),
   },
-  hold: { ms: num(0, 3_600_000, 50) },
+  hold: { ms: holdMs(50) },
 };
 /* 按压类动作要接了 sw（按压开关）才有意义 */
 const switchWired = (action) => (args, params, pins) => (pins.sw === undefined ? `${action} needs the sw pin wired` : null);

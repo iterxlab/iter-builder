@@ -1,6 +1,6 @@
 /**
- * [INPUT]: 依赖 core/errors 的 fail/EXIT，../define 的 oneOf、num、observe、actionArgs、actionValues。
- * [OUTPUT]: 对外提供 keypad（无源薄膜矩阵键盘：4x4、4x3/3x4、1x4 与自定义键位）设备定义（press {key}、release {key?}、hold {key, ms?}、type {keys, ms?, gap?}；键名不在键位上、时长不是 0..3600000 毫秒的数在调度前以 SIM_CIRCUIT_INVALID 失败）。
+ * [INPUT]: 依赖 core/errors 的 fail/EXIT，../define 的 oneOf、holdMs、observe、actionArgs、actionValues。
+ * [OUTPUT]: 对外提供 keypad（无源薄膜矩阵键盘：4x4、4x3/3x4、1x4 与自定义键位）设备定义（press {key}、release {key?}、hold {key, ms?}、type {keys, ms?, gap?}；键名不在键位上、时长不是不小于 0 的毫秒数时在调度前以 SIM_CIRCUIT_INVALID 失败）。
  * [POS]: sim/devices/input 的无源开关矩阵；依据 Parallax 4x4 Matrix Membrane Keypad (#27899) 数据手册 v1.2 “How it Works”与图 1：
  *        每个键下是一个按钮，一端接一条行线、一端接一条列线，按下即把这两条线导通；没有协议、没有时序，扫描方式全由固件决定。
  *        Adafruit 产品说明给出同一结构：#419 电话键盘 7 针（4 行 3 列）、#3844 4x4 8 针、#1332 1x4 5 针（公共端 + 每键一线，常见接法公共端接地）。
@@ -21,7 +21,7 @@
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { fail, EXIT } from '../../../core/errors.mjs';
-import { actionArgs, actionValues, num, oneOf, observe } from '../define.mjs';
+import { actionArgs, actionValues, holdMs, oneOf, observe } from '../define.mjs';
 
 /* 常见成品的键位（行优先）；市售“3x4”指 3 列 4 行，与 4x3 是同一块电话键盘 */
 const LAYOUTS = {
@@ -58,7 +58,7 @@ const keyGrid = {
 };
 
 /* 动作参数：键名是键位上的标签（数字按字符串比较）；hold 的 ms、type 的每键按住 ms 与键间隔 gap 都是毫秒 */
-const TIMING = { ms: num(0, 3_600_000, 50), gap: num(0, 3_600_000, 50) };
+const TIMING = { ms: holdMs(50), gap: holdMs(50) };
 const HOLD_TIMING = { ms: TIMING.ms };
 const keyLabels = (params) => toGrid(params.keys).flat();
 /* type 的键序列：字符串一字一键，数组每项一个标签，单个标签也可 */
