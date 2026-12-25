@@ -147,6 +147,6 @@ test('directory: low-side-switch has gate/drain, gatePull and freewheel; dc-moto
   assert.deepEqual(ls.params.freewheel, { required: true, hint: 'diode | none' });
   const m = devices.find(({ type }) => type === 'dc-motor');
   assert.deepEqual(m.pins, []);
-  assert.deepEqual(m.optionalPins, ['m1', 'm2']);
+  assert.deepEqual(m.optionalPins, ['m1', 'm2', 'encA', 'encB']);
   assert.deepEqual(m.params.tied, { default: {}, hint: m.params.tied.hint });
 });

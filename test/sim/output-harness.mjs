@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 src/sim 的 McuPort、电路合同与设备世界。
- * [OUTPUT]: bench(devices)：手动时钟的设备世界，set / pwm / pulse 驱动 MCU 脚，out 读网，edges 数一只脚的边沿；near、INVALID 断言工具。
+ * [OUTPUT]: bench(devices)：手动时钟的设备世界，set / pwm / pulse 驱动 MCU 脚，out 读网，volts 读模拟脚，edges 数一只脚的边沿；near、INVALID 断言工具。
  * [POS]: test/sim 电机与输出器件离线测试共用的台架；不需要固件与工具链。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -11,7 +11,7 @@ import { createWorld } from '../../src/sim/world/world.mjs';
 
 export async function bench(devices) {
   let t = 0;
-  const hw = { nowUs: () => t, input: () => {}, boot: () => {}, halt: () => {}, idleTo: () => {} };
+  const hw = { nowUs: () => t, input: () => {}, boot: () => {}, halt: () => {}, idleTo: () => {}, adcPin: (pin) => pin.startsWith('A'), analog: () => {} };
   const port = new McuPort({ engine: 'fake', caps: ['gpio-out', 'gpio-in', 'edges', 'pulses', 'analog'], resolve: (n) => (/^[DA]\d+$/.test(n) ? n : null), hw });
   port.powered = true;
   const events = [];
@@ -22,6 +22,7 @@ export async function bench(devices) {
     state: (id) => w.report()[id].state,
     send: (stimulus) => { w.send(stimulus); w.pump(); },
     out: (pin) => port.level(pin),
+    volts: (pin) => port.analogs.get(pin),
     advance(us) { const end = t + us; while (port.nextDueUs() <= end) { t = port.nextDueUs(); port.fireDue(); } t = end; },
     set: (levels) => { for (const [pin, level] of Object.entries(levels)) port.driver(pin, level, null); },
     /* count 个周期：高 highUs、低 periodUs − highUs */

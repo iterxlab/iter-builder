@@ -122,6 +122,7 @@ TFT_eSPI（2026-11-05 补充；FreeBSD/MIT 混合许可）：只按 `TFT_eSPI.h`
 
 - `h-bridge`：杭州中科微 AT8236-S409-V1.1；富满 TC1508A（S&CIC2159 Version 1.0）与 TC1508S（S&CIC1061）；MX1919 Rev1.0；东莞海歌 HG7881C Ver 1.0；ST L6201/L6202/L6203；屹晶微 EG2104 V1.1。分立 MOS 板没有手册，依据商品页真值表（sharingwin.com 10 A 双路板、qqtrading.com.my XY-160D，后者与 DFRobot DRI0041 手册同表）。
 - `servo` 的连续旋转：Feetech FS90R 产品规格书 V2.0。
+- `dc-motor` 的编码器输出：Pololu 25D Metal Gearmotors 数据手册 Rev 2.0（July 2026）；上拉式输出依据 Pololu 3081 商品页。
 
 ## git 历史
 
