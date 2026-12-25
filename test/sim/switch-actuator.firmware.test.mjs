@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 src/index 的 simulate/createContext 与真实 Arduino GPIO 固件；无第三方库。
- * [OUTPUT]: UNO/C3 上低有效蜂鸣器与高有效继电器的 150 ms、350 ms 工作区间（事件、GPIO 时间线与区间表 runs 断言三方一致）；经典 ESP32 如实标记墙钟。
+ * [OUTPUT]: UNO、C3、经典 ESP32 上低有效蜂鸣器与高有效继电器的 150 ms、350 ms 工作区间（事件、GPIO 时间线与区间表 runs 断言三方一致）。经典 ESP32 与 C3 一样跑 esp-emu、时钟可控；QEMU 只在接 gdb 时用（src/sim/index.mjs 的 engineFor）。
  * [POS]: test/sim 固件级回归；设置 ITERB_E2E=1 启用。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -48,6 +48,7 @@ function pinPulseWidths(edges, pin, active, minimumMs) {
 for (const [board, fqbn, buzzer, relay, duration] of [
   ['UNO', 'arduino:avr:uno', 'D7', 'D8', '900ms'],
   ['ESP32-C3', 'esp32:esp32:esp32c3', 'GPIO7', 'GPIO10', '3s'],
+  ['classic ESP32', 'esp32:esp32:esp32', 'GPIO25', 'GPIO26', '3s'],
 ]) {
   test(`${board}: switch actuators measure the 150 ms and 350 ms firmware pulses`, { skip: !enabled }, async () => {
     // The firmware's pattern: 150 ms on, 30 ms off, 350 ms on.
@@ -73,11 +74,3 @@ for (const [board, fqbn, buzzer, relay, duration] of [
     assert.equal(result.probes[0].values[0].value, 'controlled');
   });
 }
-
-test('classic ESP32: QEMU switch and pin measurements are marked as wall-clock', { skip: !enabled }, async () => {
-  const { result } = await run('esp32:esp32:esp32', 'GPIO25', 'GPIO26', '12s');
-  assert.equal(result.clock.controlled, false);
-  assert.equal(result.devices.buzzer.state.timing, 'wall');
-  assert.equal(result.devices.relay.state.timing, 'wall');
-  assert.equal(result.probes[0].values[0].value, 'wall');
-});
