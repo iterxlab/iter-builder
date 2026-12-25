@@ -15,6 +15,7 @@
 - **Fix: durations above 24.8 days ended at once.** Node turns a timer longer than 2^31-1 ms into 1 ms, so a headless QEMU run, a serial monitor `timeout` or a subprocess time limit that long stopped immediately. They now wait the whole time.
 - **Change: `hold` has no one-hour cap.** `button`, `rotary-encoder` and `keypad` (`hold` and `type`) accept any non-negative `ms`; the device catalogue reports `max` 9007199254740991.
 - **Change: headless ESP runs are no longer cut off by wall time.** esp-emu and the ESP8266 emulator stopped with `stoppedBy: 'wall-limit'` after 30 s plus 30 times the duration, so a slow machine lost the rest of the run. Now only virtual time standing still for 120 s ends the run, as `SIM_TIMEOUT` with the serial so far, the same line the Renode session uses. `stoppedBy: 'wall-limit'` is gone, and `simtime` also reports once at the start (`speed: null`). HOST_CONTRACT §2.1, §3.
+- **Security: an archive could write outside its folder through chained links.** Each link was checked by its text only, so a link placed through an earlier link, a link leaving the stripped root folder, or any link in a `.tar.bz2` / `.tar.xz` unpacked by the system tar could point outside the installation. Links are now resolved step by step as they are on disk, before each one is placed or copied and once more before the package is moved into place; an escape is `ARCHIVE_UNSAFE`.
 
 ## 0.3.0 (2026-12-10)
 

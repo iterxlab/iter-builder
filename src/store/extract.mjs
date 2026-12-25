@@ -1,7 +1,7 @@
 /**
- * [INPUT]: 依赖 node:zlib（gzip/zstd/inflateRaw）、node:fs，core/proc 的 run（仅 bz2/xz 交给系统 tar），core/fsx 的 stagingPath，core/abort。
+ * [INPUT]: 依赖 node:zlib（gzip/zstd/inflateRaw）、node:fs，core/proc 的 run（仅 bz2/xz 交给系统 tar），core/fsx 的 stagingPath，core/abort，./real-paths 的真实路径检查。
  * [OUTPUT]: 对外提供 extractArchive(archive, destDir, {signal?})：解到 destDir，单一根目录自动剥离；signal 取消时逐条目停下、清掉暂存并抛 ABORTED。
- * [POS]: store 的解包层；零依赖 tar/zip 读取器，逐条目校验路径不逃逸，保留可执行位与符号链接。
+ * [POS]: store 的解包层；零依赖 tar/zip 读取器，逐条目校验路径不逃逸，链接按磁盘上的真实位置校验（系统 tar 解出来的也查），保留可执行位与符号链接。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
 import { createReadStream } from 'node:fs';
@@ -15,6 +15,7 @@ import { throwIfAborted } from '../core/abort.mjs';
 import { exists, renameRetry, rmrf, stagingPath } from '../core/fsx.mjs';
 import { run } from '../core/proc.mjs';
 import { toolDetails, toolReason, withFirstError } from '../core/tool-output.mjs';
+import { assertLinksInside, resolveInside, unsafeLink } from './real-paths.mjs';
 
 const WIN = process.platform === 'win32';
 const inflateRawAsync = promisify(zlib.inflateRaw);
@@ -302,7 +303,7 @@ async function unzip(archive, root, links, signal) {
 }
 
 /* ------------------------------------------------------------------ *
- *  链接最后落地：符号链接不准指出 root；Windows 无权限时退化为复制。
+ *  链接最后落地：链接自身的位置与它指向的位置都按已经落地的链接解析，不准离开 root；Windows 无权限时退化为复制。
  *  复制的来源可能是还没落地的另一个链接，所以缺来源的先放一放，直到一轮下来没有进展。
  *  最后仍缺来源的符号链接是归档自带的悬空链接（POSIX 上也只会得到打不开的链接），不算解包失败；硬链接缺来源、复制失败都是安装不完整，直接报错
  * ------------------------------------------------------------------ */
@@ -318,21 +319,30 @@ async function materializeLinks(root, links) {
   if (hard) throw fail('EXTRACT_FAILED', `the archive hard-links ${hard.full} to ${hard.target}, which it does not contain`, { exit: EXIT.ENV, details: { path: hard.full, target: hard.target } });
 }
 
+/* 链接自身与来源的真实位置；建目录、删旧文件、建链接、复制都只用这两个路径 */
+async function realPlace(root, l) {
+  const parent = await resolveInside(root, root, path.relative(root, path.dirname(l.full)));
+  const target = parent && l.target && (l.kind === 'hard'
+    ? await resolveInside(root, root, path.relative(root, l.target))
+    : await resolveInside(root, parent, l.target));
+  if (!target) throw unsafeLink(l.full);
+  return { full: path.join(parent, path.basename(l.full)), target };
+}
+
 /* 落地一个链接；来源还不存在返回 false */
 async function placeLink(root, l) {
-  await fs.mkdir(path.dirname(l.full), { recursive: true });
-  const target = l.kind === 'hard' ? l.target : path.resolve(path.dirname(l.full), l.target);
-  if (!target || !(target === root || target.startsWith(root + path.sep))) {
-    throw fail('ARCHIVE_UNSAFE', `link escapes target: ${l.full}`, { exit: EXIT.VERIFY });
-  }
-  await fs.rm(l.full, { force: true, recursive: true });
+  const { full, target } = await realPlace(root, l);
+  await fs.mkdir(path.dirname(full), { recursive: true });
+  await fs.rm(full, { force: true, recursive: true });
   try {
-    if (l.kind === 'hard') await fs.link(target, l.full);
-    else await fs.symlink(l.target, l.full);
+    if (l.kind === 'hard') await fs.link(target, full);
+    else await fs.symlink(l.target, full);
     return true;
   } catch (linkError) {
     if (!(await exists(target))) return false;
-    try { await fs.cp(target, l.full, { recursive: true, dereference: true }); } catch (e) {
+    /* 复制会跟着来源目录里的链接读文件：先确认它们此刻也都在包里 */
+    if ((await fs.stat(target)).isDirectory()) await assertLinksInside(root, target);
+    try { await fs.cp(target, full, { recursive: true, dereference: true }); } catch (e) {
       throw fail('EXTRACT_FAILED', `cannot place ${l.full}: linking to ${target} failed (${linkError.message}) and so did copying it (${e.message})`, {
         exit: EXIT.ENV, details: { path: l.full, target, link: linkError.code, copy: e.code }, fix: 'free disk space or fix the folder permissions, then retry',
       });
@@ -370,10 +380,12 @@ export async function extractArchive(archive, destDir, { signal } = {}) {
   const staging = stagingPath(destDir);
   await rmrf(staging); await fs.mkdir(staging, { recursive: true });
   try {
-    await extractInto(archive, path.resolve(staging), signal);
+    await extractInto(archive, await fs.realpath(staging), signal);
     throwIfAborted(signal, 'extract');
     const top = (await fs.readdir(staging, { withFileTypes: true })).filter((e) => !e.name.startsWith('._') && e.name !== '__MACOSX');
     const src = top.length === 1 && top[0].isDirectory() ? path.join(staging, top[0].name) : staging;
+    /* 后落地的链接会改变先落地的指向，剥掉单一根目录会改变边界，系统 tar 不经上面的检查：所以提升前整体再查一遍 */
+    await assertLinksInside(await fs.realpath(src));
     await rmrf(destDir); await fs.mkdir(path.dirname(destDir), { recursive: true });
     await renameRetry(src, destDir);
   } finally { await rmrf(staging); }

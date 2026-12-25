@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 依赖 ./fake-platform 的离线假平台，src/api.mjs 的 build / simulate 门面，core/tool-output、core/fsx、core/proc、store/extract、sim/engines 的 qemu / renode，device/monitor；模拟器用 node 脚本顶替。
  * [OUTPUT]: 外部工具失败的表述回归：编译输出再长首条根因也在消息与 details 里、完整输出落盘；没有时限误杀；活着的持有者一直等并说明在等谁；
- *           模拟器中途崩溃不算成功；超过 24.8 天的时长不会立刻到点；解包时放不下的链接直接报错。
+ *           模拟器中途崩溃不算成功；超过 24.8 天的时长不会立刻到点；解包时放不下的链接直接报错，按真实链接走会离开包的链接被拒绝。
  * [POS]: test 的失败表述测试；不联网、不需要真工具链。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -196,6 +196,59 @@ test('when links cannot be created they are copied in any order; a copy that fai
   assert.equal(await fs.readFile(path.join(dest, 'first'), 'utf8'), 'data');
   t.mock.method(fs, 'cp', async () => { throw Object.assign(new Error('ENOSPC: disk full'), { code: 'ENOSPC' }); });
   await assert.rejects(unpack(t, chain), (e) => e.code === 'EXTRACT_FAILED' && /EPERM.*ENOSPC/.test(e.message));
+});
+
+/* 每条都让单个链接按文字看都在包里，按磁盘上的真实链接走才出去 */
+const outside = (dest) => fs.readdir(path.dirname(dest)).then((names) => names.filter((n) => n !== 'a.tar.gz').sort());
+async function rejectsUnsafe(t, entries) {
+  let root;
+  const attempt = async (tt) => { root = await temp(tt, 'unsafe'); const archive = path.join(root, 'a.tar.gz'); await fs.writeFile(archive, zlib.gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]))); return extractArchive(archive, path.join(root, 'out')); };
+  await assert.rejects(attempt(t), { code: 'ARCHIVE_UNSAFE' });
+  assert.deepEqual(await outside(path.join(root, 'out')), [], 'nothing is left or written next to the destination');
+}
+
+test('a link chain that leaves the archive through earlier links is rejected before anything is written outside', { skip: !POSIX }, async (t) => {
+  await rejectsUnsafe(t, [
+    entry('d/file', { body: 'payload' }), entry('other', { body: 'x' }),
+    entry('d/up', { type: '2', link: '..' }), entry('d/up/esc', { type: '2', link: '..' }), entry('d/up/esc/pwned', { type: '1', link: 'd/file' }),
+  ]);
+});
+
+test('a link that is inside the archive but outside the stripped root folder is rejected', { skip: !POSIX }, async (t) => {
+  await rejectsUnsafe(t, [entry('pkg/file', { body: 'x' }), entry('pkg/parent', { type: '2', link: '..' })]);
+});
+
+test('a link redirected outside by a later link is rejected, also before a copy would read through it', { skip: !POSIX }, async (t) => {
+  const redirected = [entry('s/file', { body: 'x' }), entry('other', { body: 'x' }), entry('s/l', { type: '2', link: 'x/../..' }), entry('s/x', { type: '2', link: '.' })];
+  await rejectsUnsafe(t, redirected);
+  const symlink = fs.symlink; let copied = false;
+  t.mock.method(fs, 'symlink', async (target, at) => { if (at.endsWith('copy')) throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return symlink(target, at); });
+  t.mock.method(fs, 'cp', async () => { copied = true; });
+  await rejectsUnsafe(t, [...redirected, entry('copy', { type: '2', link: 's' })]);
+  assert.equal(copied, false, 'the copy never starts');
+});
+
+test('a bz2 archive, unpacked by the system tar, gets the same link check', { skip: !POSIX }, async (t) => {
+  const root = await temp(t, 'bz2'); const archive = path.join(root, 'a.tar.bz2');
+  await fs.mkdir(path.join(root, 'src/pkg'), { recursive: true });
+  await fs.symlink('../../etc', path.join(root, 'src/pkg/escape'));
+  const packed = await run('tar', ['-cjf', archive, '-C', path.join(root, 'src'), 'pkg']);
+  if (packed.code !== 0) { t.skip('system tar has no bzip2'); return; }
+  await assert.rejects(extractArchive(archive, path.join(root, 'out')), { code: 'ARCHIVE_UNSAFE' });
+});
+
+test('links through other links inside the archive still work, also when the store path itself is a link', { skip: !POSIX }, async (t) => {
+  const root = await temp(t, 'inside'); const archive = path.join(root, 'a.tar.gz');
+  await fs.mkdir(path.join(root, 'real')); await fs.symlink('real', path.join(root, 'store'));
+  await fs.writeFile(archive, zlib.gzipSync(Buffer.concat([
+    entry('p/lib/v1/tool', { body: 'tool' }), entry('p/lib/current', { type: '2', link: 'v1' }), entry('p/bin/tool', { type: '2', link: '../lib/current/tool' }),
+    entry('p/lib/current/alias', { type: '1', link: 'p/lib/v1/tool' }), entry('p/dangling', { type: '2', link: 'nowhere/x' }), Buffer.alloc(1024),
+  ])));
+  const dest = path.join(root, 'store', 'out');
+  await extractArchive(archive, dest);
+  assert.equal(await fs.readFile(path.join(dest, 'bin/tool'), 'utf8'), 'tool');
+  assert.equal(await fs.readFile(path.join(dest, 'lib/v1/alias'), 'utf8'), 'tool');
+  assert.equal(await fs.readlink(path.join(dest, 'dangling')), 'nowhere/x');
 });
 
 test('a compile has no time limit: a day on the clock does not kill it, the caller\'s signal does', async (t) => {
