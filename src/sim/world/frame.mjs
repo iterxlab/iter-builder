@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 node:crypto。
- * [OUTPUT]: 对外提供 encodeFrame({format, width, height, bytes}) → {format, width, height, sha256, data}、framePublisher(buildFrame, flags?)（帧事件 = 帧 + 面板开关）、EdgeMeter（周期/占空比；相邻两个完整周期属于同一信号才成立，孤立的毛刺加一次动作不算周期；信号停下之后的一个孤立边沿不让旧周期复活）。
+ * [OUTPUT]: 对外提供 encodeFrame({format, width, height, bytes}) → {format, width, height, sha256, data}、framePublisher(buildFrame, flags?)（帧事件 = 帧 + 面板开关）、EdgeMeter（周期/占空比，expiresUs 是信号没有新边沿时算停的时刻；相邻两个完整周期属于同一信号才成立，孤立的毛刺加一次动作不算周期；信号停下之后的一个孤立边沿不让旧周期复活）。
  * [POS]: sim/world 的数据编码叶子；显示与波形类设备产出的字节统一成可比较（sha256）、可传输（base64）的 JSON 数据，不做任何渲染。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -74,7 +74,10 @@ export class EdgeMeter {
     if (this.rise !== null) this.highUs = us - this.rise;
   }
 
-  active(nowUs) { return this.periodUs !== null && nowUs - this.lastEdgeUs < this.periodUs * STOP_PERIODS; }
+  /* 没有新边沿时，周期信号到这个时刻算停；周期不成立时为 null */
+  get expiresUs() { return this.periodUs === null ? null : this.lastEdgeUs + this.periodUs * STOP_PERIODS; }
+
+  active(nowUs) { return this.periodUs !== null && nowUs < this.expiresUs; }
 
   frequencyHz(nowUs) { return this.active(nowUs) ? +(1e6 / this.periodUs).toFixed(2) : 0; }
 
