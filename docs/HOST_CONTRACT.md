@@ -808,13 +808,14 @@ Arduino-ESP32 4.0.0 使用 IDF 6。Windows 预链接通过平台自带的 `confi
 
 ### 开关执行器与时长
 
-`switch-actuator` 在供电且 GPIO 处于声明的有效电平时工作，证据等级为 `device`。它模拟开关行为，可用于有源蜂鸣器、继电器、振动马达、MOS 开关负载和风扇。电路写法：
+`switch-actuator` 在供电且 GPIO 处于声明的有效电平时工作，证据等级为 `device`。它模拟开关行为，可用于有源蜂鸣器、继电器、振动马达、MOS 开关负载、风扇、泵、电磁铁、电磁阀和雾化片驱动板。电路写法：
 
 ```js
 { id: 'bz', type: 'switch-actuator', pins: { pin: 'GPIO10' }, kind: 'buzzer-active', activeLevel: 'low', minPulseUs: 1000 }
 ```
 
-- `kind` 必填：`buzzer-active`、`relay`、`vibration`、`mosfet-load` 或 `fan`。
+- `kind` 必填：`buzzer-active`、`relay`、`vibration`、`mosfet-load`、`fan`、`pump`、`solenoid`、`valve` 或 `atomizer`。它只说明负载是什么：流量、吸合时间、行程与喷雾量都不建模。
+- `atomizer` 是带振荡电路的雾化片驱动板的开关脚。雾化片靠超声频率工作（Seeed Grove 雾化模块是 105 ±5 kHz），固件直接用 20 kHz 以上的方波推它时，开关模型说不出有没有起雾：每次上电计一次 `unmodeled` 并发 `unmodeled {reason, frequencyHz}`。
 - `activeLevel` 必填：`high` 或 `low`。浮空和掉电都停止工作。
 - `minPulseUs` 是微秒数，默认 0。短于阈值的有效电平不计为工作；达到阈值时确认工作，时长从有效电平开始计算。设备掉电中断计量，重新上电的工作段独立计算，保留此前的累计值。
 

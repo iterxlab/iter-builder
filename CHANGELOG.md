@@ -29,6 +29,7 @@
 - **Feature: `h-bridge` adds AT8236, TC1508A/TC1508S, MX1919, HG7881C, L6201 and EG2104, plus two discrete MOSFET boards** (`discrete-hbridge-2ch`, and `discrete-hbridge-en-2ch` for the XY-160D). Truth tables and pull-downs follow the manufacturers' datasheets; the discrete boards follow their product pages, and `variants.pins[chip].unverified` names the part no source documents. An unconnected EG2104 SD stays off (internal pull-down) and the L6201 ENABLE must be wired or tied. HOST_CONTRACT §12.
 - **Feature: `servo` takes `mode: 'continuous'`** for continuous-rotation servos and reports `rpm`, `revolutions` and `direction`. Neutral point, stop zone (1500 ± 45 µs) and speed defaults follow the Feetech FS90R specification V2.0. Position mode is unchanged. HOST_CONTRACT §12.
 - **Feature: `dc-motor` drives a quadrature encoder.** Set `encoderPpr` and wire `encA` / `encB`; edges come at the instants the motion equation gives, so interrupt counting and pulse timing in firmware match `encoderCounts` and `encoderHz`. Counting convention follows the Pololu 25D datasheet Rev 2.0. HOST_CONTRACT §12.
+- **Feature: `switch-actuator` adds the kinds `pump`, `solenoid`, `valve` and `atomizer`.** They are on/off loads like the existing kinds. An atomizer disc driven directly at ultrasonic frequency is reported as `unmodeled` instead of being passed off as a switch; `state.unmodeled` is new. HOST_CONTRACT §12.
 
 ## 0.3.0 (2026-12-10)
 

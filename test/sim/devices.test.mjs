@@ -148,7 +148,7 @@ test('switch actuator qualifies active pulses and measures them from the input e
     devices: [{ id: 'bz', type: 'switch-actuator', pins: { pin: 'A' }, kind: 'buzzer-active', activeLevel: 'low', minPulseUs: 1000 }],
     stimuli: [{ at: 4, device: 'bz', power: false }, { at: 8, device: 'bz', power: true }],
   });
-  assert.deepEqual(b.state('bz'), { on: false, onCount: 0, onMs: 0, lastOnMs: null, longestOnMs: 0, totalOnMs: 0, lastOnAtMs: null, lastOffAtMs: null, intervals: [], intervalsDropped: 0, timing: 'controlled' });
+  assert.deepEqual(b.state('bz'), { on: false, onCount: 0, onMs: 0, lastOnMs: null, longestOnMs: 0, totalOnMs: 0, lastOnAtMs: null, lastOffAtMs: null, intervals: [], intervalsDropped: 0, timing: 'controlled', unmodeled: 0 });
   b.port.driver('A', 0, null);
   b.advance(500);
   b.port.driver('A', 1, null);
@@ -158,14 +158,14 @@ test('switch actuator qualifies active pulses and measures them from the input e
   b.advance(999);
   assert.equal(b.state('bz').on, false, 'pending pulse is still off');
   b.advance(1);
-  assert.deepEqual(b.state('bz'), { on: true, onCount: 1, onMs: 1, lastOnMs: null, longestOnMs: 1, totalOnMs: 1, lastOnAtMs: 1.5, lastOffAtMs: null, intervals: [{ atMs: 1.5, ms: 1, ongoing: true }], intervalsDropped: 0, timing: 'controlled' });
+  assert.deepEqual(b.state('bz'), { on: true, onCount: 1, onMs: 1, lastOnMs: null, longestOnMs: 1, totalOnMs: 1, lastOnAtMs: 1.5, lastOffAtMs: null, intervals: [{ atMs: 1.5, ms: 1, ongoing: true }], intervalsDropped: 0, timing: 'controlled', unmodeled: 0 });
   b.advance(1500);
-  assert.deepEqual(b.state('bz'), { on: false, onCount: 1, onMs: 0, lastOnMs: 2.5, longestOnMs: 2.5, totalOnMs: 2.5, lastOnAtMs: 1.5, lastOffAtMs: 4, intervals: [{ atMs: 1.5, ms: 2.5 }], intervalsDropped: 0, timing: 'controlled' });
+  assert.deepEqual(b.state('bz'), { on: false, onCount: 1, onMs: 0, lastOnMs: 2.5, longestOnMs: 2.5, totalOnMs: 2.5, lastOnAtMs: 1.5, lastOffAtMs: 4, intervals: [{ atMs: 1.5, ms: 2.5 }], intervalsDropped: 0, timing: 'controlled', unmodeled: 0 });
   b.advance(4500);
   assert.equal(b.state('bz').on, false, 'reapplying power starts a new qualification interval');
   b.advance(1500);
   b.port.driver('A', null, null);
-  assert.deepEqual(b.state('bz'), { on: false, onCount: 2, onMs: 0, lastOnMs: 2, longestOnMs: 2.5, totalOnMs: 4.5, lastOnAtMs: 8, lastOffAtMs: 10, intervals: [{ atMs: 1.5, ms: 2.5 }, { atMs: 8, ms: 2 }], intervalsDropped: 0, timing: 'controlled' });
+  assert.deepEqual(b.state('bz'), { on: false, onCount: 2, onMs: 0, lastOnMs: 2, longestOnMs: 2.5, totalOnMs: 4.5, lastOnAtMs: 8, lastOffAtMs: 10, intervals: [{ atMs: 1.5, ms: 2.5 }, { atMs: 8, ms: 2 }], intervalsDropped: 0, timing: 'controlled', unmodeled: 0 });
 });
 
 test('LED and pin probes share elapsed-time accounting and exclude floating time', async () => {
