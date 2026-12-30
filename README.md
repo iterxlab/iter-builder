@@ -412,7 +412,8 @@ TFT_eSPI writes SPI registers directly, so its panel receives no data (reported,
 
 ## Requirements
 
-Node.js ≥ 20.19.0 (22 LTS recommended; `avr8js` requires `>= 20.19.0`). `tar` for `.tar.bz2/.tar.xz` packages (built into macOS and Windows 10+, `xz-utils bzip2` on Linux).
+Node.js ≥ 20.19.0 (22 LTS recommended; `avr8js` requires `>= 20.19.0`). System `tar` handles `.tar.xz` and `.tar.bz2` packages (install `xz-utils bzip2` on Linux).
+On Windows, if system `tar` lacks built-in bzip2 support, iterb streams modern `.tar.bz2` and `.tbz2` packages through its own decoder. No separate `bzip2.exe` is needed.
 `.zip`, `.tar.gz` and `.tar.zst` are extracted in-process.
 
 ## License

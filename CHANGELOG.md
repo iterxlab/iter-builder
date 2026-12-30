@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Fix Windows installs of STM32 and other bzip2 packages.** When system `tar` lacks built-in bzip2, iterb now decodes modern `.tar.bz2` and `.tbz2` archives in bounded chunks, checks block and stream CRCs and applies the existing tar path and link checks. Native extraction errors still surface. The shared tar reader now counts PAX metadata in bytes and rejects invalid record lengths.
 - **Fix: ESP8266 uploads that failed were reported as successful.** `tools/upload.py` in the esp8266 core 3.1.0 – 3.1.2 (the latest release) prints esptool's exception and still exits 0, so a wrong chip or a port that cannot be opened looked like a finished upload. iterb now runs the same script with esptool's exceptions recorded and fails with `UPLOAD_FAILED` when one was raised. Upstream fixed the script in esp8266/Arduino#9186, not released yet.
 - **Fix: failed nRF52 uploads were reported as successful.** `adafruit-nrfutil dfu serial` returns 0 after `Failed to upgrade target. Error is: …`; that line is now `UPLOAD_FAILED`.
 - **Feature: `upload()` returns the tool's complete output on success.** New fields `stdout`, `stderr` (and `droppedBytes`), plus `data.stdout` / `data.stderr` for the data image. Existing fields are unchanged. Warnings such as "This chip doesn't appear to be a …" are no longer lost.

@@ -21,6 +21,7 @@ iterb dev    MySketch -b uno --sim                # 保存即编译 + 仿真（�
 
 ## 设计要点
 
+- **Windows 解包**。系统 `tar` 缺少内置 bzip2 时，iterb 自行解压 `.tar.bz2` 和 `.tbz2`。安装 STM32 无需另装 `bzip2.exe`。解包时检查路径和数据完整性。校验失败时保留原安装。
 - **没有芯片专用代码**：所有芯片差异来自平台自带配方，按 Arduino 平台规范执行；加板卡 = 加一个索引 URL（`ITERB_INDEXES`）。
 - **与 arduino-cli 逐字节一致**：AVR、ESP32（含 S3/C3/C6）、ESP8266、SAMD、SAM、Renesas RA、STM32 的固件与链接映射全部核对一致；
   UNO Blink 在三平台都是 `fca1d74f…84c3`，本机 `npm run test:e2e` 可随时复证。

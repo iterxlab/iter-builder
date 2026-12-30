@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 node:zlib（gzip/zstd/inflateRaw）、node:fs，core/proc 的 run（仅 bz2/xz 交给系统 tar），core/fsx 的 stagingPath，core/abort，./real-paths 的真实路径检查。
+ * [INPUT]: 依赖 node:zlib、node:fs、core/proc 的 run、core/fsx 的 stagingPath、core/abort 与 ./real-paths。Windows 系统 tar 未内置 bzip2 时，由 ./bzip2 把字节流交给同一套 untar。
  * [OUTPUT]: 对外提供 extractArchive(archive, destDir, {signal?})：解到 destDir，单一根目录自动剥离；signal 取消时逐条目停下、清掉暂存并抛 ABORTED。
  * [POS]: store 的解包层；零依赖 tar/zip 读取器，逐条目校验路径不逃逸，链接按磁盘上的真实位置校验（系统 tar 解出来的也查），保留可执行位与符号链接。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -18,6 +18,7 @@ import { toolDetails, toolReason, withFirstError } from '../core/tool-output.mjs
 import { assertLinksInside, resolveInside, unsafeLink } from './real-paths.mjs';
 
 const WIN = process.platform === 'win32';
+const SYSTEM_TAR = WIN ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
 const inflateRawAsync = promisify(zlib.inflateRaw);
 const SMALL_TAR_BYTES = 256 * 1024;
 const SMALL_ZIP_BYTES = 1024 * 1024;
@@ -62,12 +63,27 @@ class Reader {
 const str = (b, s, n) => b.subarray(s, s + n).toString('utf8').replace(/\0.*$/s, '');
 const oct = (b, s, n) => parseInt(str(b, s, n).trim() || '0', 8);
 
-function parsePax(text) {
+const invalidTar = (reason) => fail('ARCHIVE_INVALID', `invalid tar archive: ${reason}`, { exit: EXIT.VERIFY });
+
+/* PAX 的记录长度包含长度字段和换行，按字节计数。只保留当前条目需要的路径字段。 */
+function parsePax(bytes) {
   const out = {};
-  for (let i = 0; i < text.length;) {
-    const sp = text.indexOf(' ', i); const len = parseInt(text.slice(i, sp), 10);
-    const rec = text.slice(sp + 1, i + len - 1); const eq = rec.indexOf('=');
-    out[rec.slice(0, eq)] = rec.slice(eq + 1); i += len;
+  for (let i = 0; i < bytes.length;) {
+    const sp = bytes.indexOf(32, i);
+    if (sp <= i) throw invalidTar('PAX length');
+    const digits = bytes.toString('latin1', i, sp);
+    if (!/^[0-9]+$/.test(digits)) throw invalidTar('PAX length');
+    const len = Number(digits);
+    const end = i + len;
+    if (!Number.isSafeInteger(len) || end <= sp + 3 || end > bytes.length || bytes[end - 1] !== 10) {
+      throw invalidTar('PAX record');
+    }
+    const rec = bytes.toString('utf8', sp + 1, end - 1);
+    const eq = rec.indexOf('=');
+    if (eq < 1) throw invalidTar('PAX key');
+    const key = rec.slice(0, eq);
+    if (key === 'path' || key === 'linkpath') out[key] = rec.slice(eq + 1);
+    i = end;
   }
   return out;
 }
@@ -81,12 +97,13 @@ async function ensureDir(dir, madeDirs) {
   await p;
 }
 
-async function untar(iterable, root, links, signal) {
+async function untar(iterable, root, links, signal, verifyHeaders = false) {
   const reader = new Reader(iterable);
   const madeDirs = new Map([[root, true]]);
   const pendingWrites = new Set();
   const byPath = new Map();
   let writeError = null;
+  let hasEntry = false;
   let pax = {}; let longName = null; let longLink = null;
 
   const scheduleWrite = async (full, data, perm) => {
@@ -115,14 +132,28 @@ async function untar(iterable, root, links, signal) {
       if (writeError) throw writeError;
       throwIfAborted(signal, 'extract');
       const h = await reader.read(512);
-      if (h.length < 512 || h.every((x) => x === 0)) { await flushWrites(); return; }
+      if (verifyHeaders && h.length < 512) throw invalidTar('truncated header');
+      if (h.length < 512 || h.every((x) => x === 0)) {
+        if (verifyHeaders && !hasEntry) throw invalidTar('empty package');
+        await flushWrites(); return;
+      }
       const type = String.fromCharCode(h[156] || 48);
       const size = oct(h, 124, 12); const pad = (512 - (size % 512)) % 512;
+      if (verifyHeaders) {
+        // tar 校验和字段本身按八个空格求和。
+        let sum = 0;
+        for (let i = 0; i < h.length; i++) sum += i >= 148 && i < 156 ? 32 : h[i];
+        if (sum !== oct(h, 148, 8) || !Number.isSafeInteger(size) || size < 0) throw invalidTar('entry header');
+      }
       if ('xgLK'.includes(type)) {
-        const body = (await reader.read(size)).toString('utf8'); await reader.drain(pad);
+        if (type === 'g') { await reader.drain(size + pad); continue; }
+        if (verifyHeaders && size > SMALL_TAR_BYTES) throw invalidTar('metadata exceeds buffer');
+        const body = await reader.read(size);
+        if (body.length !== size) throw invalidTar('truncated metadata');
+        await reader.drain(pad);
         if (type === 'x') pax = parsePax(body);
-        if (type === 'L') longName = body.replace(/\0.*$/s, '');
-        if (type === 'K') longLink = body.replace(/\0.*$/s, '');
+        if (type === 'L') longName = str(body, 0, size);
+        if (type === 'K') longLink = str(body, 0, size);
         continue;
       }
       const prefix = str(h, 345, 155);
@@ -132,6 +163,7 @@ async function untar(iterable, root, links, signal) {
       if (/^(\.\/?)?$/.test(name)) { await reader.drain(size + pad); continue; } /* "./" 根目录条目 */
       const full = safeJoin(root, name);
       if (!full) throw fail('ARCHIVE_UNSAFE', `archive entry escapes target: ${name}`, { exit: EXIT.VERIFY });
+      hasEntry = true;
       if (type === '0' || type === '7') {
         const perm = oct(h, 100, 8) & 0o111 ? 0o755 : 0o644;
         if (size <= SMALL_TAR_BYTES) {
@@ -352,7 +384,7 @@ async function placeLink(root, l) {
 }
 
 async function systemTar(archive, root, signal) {
-  const tar = WIN ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+  const tar = SYSTEM_TAR;
   const r = await run(tar, ['-xf', archive, '-C', root], { timeoutMs: 30 * 60_000, signal });
   throwIfAborted(signal, 'extract');
   if (r.code !== 0) {
@@ -363,6 +395,20 @@ async function systemTar(archive, root, signal) {
   }
 }
 
+/* 老版 Windows tar 会从 PATH 调用 bzip2 -d。先查内建能力，避免依赖用户机器上的可执行文件。 */
+async function windowsBzip2Tar(archive, root, links, signal) {
+  const info = await run(SYSTEM_TAR, ['--version'], { timeoutMs: 5000, signal });
+  throwIfAborted(signal, 'extract');
+  if (info.code === 0 && /\bbz2lib\//i.test(info.stdout)) return systemTar(archive, root, signal);
+  const { readBzip2 } = await import('./bzip2.mjs');
+  const stream = readBzip2(archive, signal);
+  try {
+    await untar(stream, root, links, signal, true);
+    // tar 的结束标记早于压缩流尾部，必须读完并验证 CRC 再提升暂存目录。
+    for await (const _ of stream) throwIfAborted(signal, 'extract');
+  } finally { await stream.return(); }
+}
+
 async function extractInto(archive, root, signal) {
   const name = archive.toLowerCase(); const links = [];
   if (name.endsWith('.zip')) await unzip(archive, root, links, signal);
@@ -370,6 +416,7 @@ async function extractInto(archive, root, signal) {
   /* .tar.zst 与裸 .zst（实为 zstd 压缩的 tar，如 Silicon Labs 核心）：Node 22.15+ 进程内解，否则交系统 tar */
   else if (/\.(tar\.)?zst$/.test(name) && zlib.createZstdDecompress) await untar(createReadStream(archive).pipe(zlib.createZstdDecompress()), root, links, signal);
   else if (name.endsWith('.tar')) await untar(createReadStream(archive), root, links, signal);
+  else if (WIN && /\.(tar\.bz2|tbz2)$/.test(name)) await windowsBzip2Tar(archive, root, links, signal);
   else if (/\.(tar\.(bz2|xz|zst)|tbz2|txz|zst)$/.test(name)) await systemTar(archive, root, signal);
   else throw fail('ARCHIVE_UNSUPPORTED', `unsupported archive format: ${path.basename(archive)}`, { exit: EXIT.ENV });
   await materializeLinks(root, links);

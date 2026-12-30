@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 src/store/{indexes,hosts,download,extract,install}.mjs、src/arduino/context.mjs、src/context.mjs、core/fsx 的锁，node:zlib 现场造 tar.gz / zip 夹具，假 fetch。
- * [OUTPUT]: 版本比较、宿主回退、校验和格式、零依赖解包（含符号链接、可执行位、路径穿越拒绝）、取消中的下载（及时 ABORTED、不留 .part/锁）、
+ * [OUTPUT]: 版本比较、宿主回退、校验和格式、零依赖解包（含 PAX 字节长度、符号链接、可执行位、路径穿越拒绝）、取消中的下载（及时 ABORTED、不留 .part/锁）、
  *           整文件流式哈希校验零二次读盘与 206 续传 / 416 回退 hashFile 复验、断点续传（镜像中断由下一个源 Range 接续、全部源网络失败保留 .part 下次续、校验不符作废）、HTTP 429/408 重试与 404 不重试、内部超时格式化为 timed out、
  *           ensureTools / ensureReferencedTools 多工具受控并发安装与去重、
  *           锁回收（死进程的锁与暂存被回收、活进程的锁照常阻塞并以 STORE_LOCK_BUSY 失败、等锁可取消、回收不会放进两个持有者）的回归。
@@ -106,6 +106,30 @@ test('tar.gz: path traversal and escaping links are rejected', async () => {
   const link = path.join(dir, 'l.tar.gz');
   await fs.writeFile(link, tarball([tarEntry('pkg/x', Buffer.alloc(0), { type: '2', link: '../../etc/passwd' })]));
   await assert.rejects(extractArchive(link, path.join(dir, 'o2')), { code: 'ARCHIVE_UNSAFE' });
+});
+
+test('tar: PAX records use UTF-8 byte lengths and the same path checks as regular entries', async (t) => {
+  const dir = await tmp();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const archive = path.join(dir, 'pax.tar.gz');
+  const dest = path.join(dir, 'out');
+  const extract = async (record) => {
+    await fs.writeFile(archive, tarball([
+      tarEntry('PaxHeader', Buffer.from(record), { type: 'x' }),
+      tarEntry('fallback', Buffer.from('ok')),
+    ]));
+    return extractArchive(archive, dest);
+  };
+  const name = '板'.repeat(40) + '.txt';
+  await extract('18 comment=中文\n138 path=pkg/' + name + '\n');
+  assert.equal(await fs.readFile(path.join(dest, name), 'utf8'), 'ok');
+  for (const record of ['0 path=a\n', '-1 path=a\n', '+12 path=ab\n', '999 path=a\n', '10 path=a!']) {
+    await assert.rejects(extract(record), { code: 'ARCHIVE_INVALID' });
+  }
+  for (const record of ['13 path=..\\a\n', '13 path=C:\\a\n', '17 path=\\\\host\\x\n']) {
+    await assert.rejects(extract(record), { code: 'ARCHIVE_UNSAFE' });
+  }
+  assert.equal(await fs.readFile(path.join(dest, name), 'utf8'), 'ok');
 });
 
 test('zip: deflate entries extract with the root stripped', async () => {
