@@ -1,5 +1,5 @@
 /**
- * [INPUT]: 依赖 store/install 的 locatePlatform/ensurePlatform/resolveTools/ensureTools/locateAnyTools，./platform 与 ./properties。
+ * [INPUT]: 依赖 store/install 的 locatePlatform/ensurePlatform/resolveTools/ensureTools/locateAnyTools，./platform、./properties 与 ./macos-python 的宿主工具定位。
  * [OUTPUT]: 对外提供 resolveBoard(ctx, fqbn, opts) → BoardContext {fqbn, props, platform, corePlatform, menus, tools}（opts.install=false 仅查本地已装平台，不触发下载）、
  *           referencedTools(board, keys)（配方键引用、尚未解析的工具，不安装）、ensureReferencedTools(ctx, board, keys)。
  * [POS]: arduino 的构建上下文装配器；平台 + 引用核心 + 板卡菜单 + 宿主覆盖 + 运行时 + 工具路径合成一张属性表。
@@ -9,6 +9,7 @@
 import path from 'node:path';
 import { fail, EXIT } from '../core/errors.mjs';
 import { ensurePlatform, ensureTools, locateAnyTools, locatePlatform, resolveTools } from '../store/install.mjs';
+import { prepareMacPython } from './macos-python.mjs';
 import { loadPlatformFiles, parseFqbn, formatFqbn } from './platform.mjs';
 import { HOST, PropertyMap, applyHost, boardProperties, menuOptions } from './properties.mjs';
 
@@ -125,6 +126,7 @@ export async function resolveBoard(ctx, fqbn, opts = {}) {
  * @param {string[]} keys 要用到的属性键（如全部 recipe.*、tools.avrdude.*）
  */
 export async function ensureReferencedTools(ctx, board, keys) {
+  if (process.platform === 'darwin') await prepareMacPython(board.props, keys, ctx.signal);
   const wanted = referencedTools(board, keys);
   const entries = [...wanted.entries()];
   const installed = await ensureTools(ctx, entries.map(([, dep]) => dep));

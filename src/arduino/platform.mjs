@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 依赖 ./properties 的解析器，node:fs。
- * [OUTPUT]: 对外提供 COMMON_BOARDS、expandBoard（短名 → FQBN）、parseFqbn、formatFqbn、loadPlatformFiles、loadPlatformUsbProps、listBoards、listPlatformBoards、matchBoardsByUsb。
+ * [OUTPUT]: 对外提供 COMMON_BOARDS、expandBoard（短名 → FQBN）、parseFqbn、formatFqbn、loadPlatformProperties（体检和构建共用平台覆盖）、loadPlatformFiles、loadPlatformUsbProps、listBoards、listPlatformBoards、matchBoardsByUsb。
  * [POS]: arduino 的平台文件层；读 platform.txt(+local)/boards.txt(+local)，列板卡、校验菜单、按 USB VID/PID 识别板卡。
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -62,12 +62,21 @@ async function readProps(file, prefix = '') {
   return txt === null ? new Map() : parseProperties(txt, prefix);
 }
 
+/** 只读平台配方。体检无需解析每块板的菜单。 */
+export async function loadPlatformProperties(dir) {
+  const [p, pl] = await Promise.all([
+    readProps(path.join(dir, 'platform.txt')),
+    readProps(path.join(dir, 'platform.local.txt')),
+  ]);
+  for (const [k, v] of pl) p.set(k, v);
+  return p;
+}
+
 /** 平台目录 → {platform, boards} 两张属性表（*.local.txt 覆盖在后；给 boardId 时仅解析该板前缀键，免建十万级 boards Map）。 */
 export async function loadPlatformFiles(dir, { boardId } = {}) {
   const prefix = boardId ? `${boardId}.` : '';
-  const [p, pl, bTxt, blTxt] = await Promise.all([
-    readProps(path.join(dir, 'platform.txt')),
-    readProps(path.join(dir, 'platform.local.txt')),
+  const [p, bTxt, blTxt] = await Promise.all([
+    loadPlatformProperties(dir),
     readTextOptional(path.join(dir, 'boards.txt')),
     readTextOptional(path.join(dir, 'boards.local.txt')),
   ]);
@@ -76,7 +85,6 @@ export async function loadPlatformFiles(dir, { boardId } = {}) {
   if (!b.size && (!boardId || bTxt === null || !parseProperties(bTxt).size)) {
     throw fail('PLATFORM_BROKEN', `no boards.txt in ${dir}`, { exit: EXIT.ENV, fix: 'iterb install <platform> --force' });
   }
-  if (pl.size) for (const [k, v] of pl) p.set(k, v);
   if (bl.size) for (const [k, v] of bl) b.set(k, v);
   return { platform: p, boards: b };
 }
